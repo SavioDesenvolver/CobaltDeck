@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="pt-BR" data-theme="navy">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Painel do servidor</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230a1a38'/%3E%3Cpath d='M4 19l5-1 4-9 5 14 4-9 6 2' fill='none' stroke='%234aa8ff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <script src="/js/theme.js"></script>
+  <link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+  <div id="app" hidden>
+    <nav class="rail" aria-label="Seções do painel">
+      <a class="brand" href="#/overview" aria-label="Painel, ir para a visão geral">
+        <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M3 19l5-1 4-9 5 14 4-9 6 2" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span id="brand-host">Painel</span>
+      </a>
+      <ul>
+        <li><a href="#/overview" data-route="overview"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13h4l3-8 4 15 3-7h4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Visão geral</span></a></li>
+        <li><a href="#/disks" data-route="disks"><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="6" rx="8" ry="3" fill="none" stroke="currentColor" stroke-width="2"/><path d="M4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6" fill="none" stroke="currentColor" stroke-width="2"/></svg><span>Discos</span></a></li>
+        <li><a href="#/files" data-route="files"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg><span>Arquivos</span></a></li>
+        <li><a href="#/terminal" data-route="terminal"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3" fill="none" stroke="currentColor" stroke-width="2"/><path d="M7 10l3 2.5L7 15M12.5 15H17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Terminal</span></a></li>
+        <li><a href="#/settings" data-route="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="16" cy="7" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="8" cy="17" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/></svg><span>Configurações</span></a></li>
+      </ul>
+    </nav>
+
+    <div class="main-col">
+      <header class="topbar">
+        <h1 id="page-title">Visão geral</h1>
+        <div class="topbar-tools">
+          <span class="live" id="live" role="status"><i></i><span>Conectando</span></span>
+          <div class="themes" role="group" aria-label="Tema">
+            <button type="button" data-theme-btn="navy" aria-label="Tema azul escuro" title="Azul escuro"></button>
+            <button type="button" data-theme-btn="light" aria-label="Tema claro" title="Claro"></button>
+            <button type="button" data-theme-btn="black" aria-label="Tema preto" title="Preto"></button>
+          </div>
+          <!-- Cor principal rápida: visível em qualquer tela -->
+          <div class="accent-quick" id="accent-quick" aria-label="Cor principal" title="Cor principal (salva no seu usuário)">
+            <button type="button" class="accent-quick-dot" id="accent-quick-btn" aria-haspopup="true" aria-expanded="false" aria-label="Mudar cor principal"></button>
+            <div class="accent-quick-menu" id="accent-quick-menu" role="menu" hidden>
+              <div class="accent-quick-swatches" id="accent-quick-swatches"></div>
+              <label class="accent-quick-custom">
+                <input type="color" id="accent-quick-color" aria-label="Outra cor">
+                <span>Outra cor</span>
+              </label>
+              <button type="button" class="accent-quick-reset" id="accent-quick-reset">↺ Padrão</button>
+            </div>
+          </div>
+          <span class="who" id="who"></span>
+          <button type="button" class="btn ghost" id="logout">Sair</button>
+        </div>
+      </header>
+      <main id="view" tabindex="-1"></main>
+    </div>
+  </div>
+
+  <div id="login" class="login" hidden>
+    <form id="login-form" class="login-card" autocomplete="on">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M3 19l5-1 4-9 5 14 4-9 6 2" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <h2>Entrar no painel</h2>
+      <p class="muted">Use seu usuário e senha do Debian.</p>
+      <label>Usuário<input name="username" autocomplete="username" required autofocus></label>
+      <label>Senha<input name="password" type="password" autocomplete="current-password" required></label>
+      <p class="form-error" id="login-error" role="alert"></p>
+      <button class="btn primary" type="submit">Entrar</button>
+    </form>
+  </div>
+
+  <div id="modal" class="modal" hidden></div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/js/app.js" defer></script>
+</body>
+</html>

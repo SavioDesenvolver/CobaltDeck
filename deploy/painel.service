@@ -1,0 +1,17 @@
+[Unit]
+Description=Painel do servidor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/painel
+ExecStart=/opt/painel/venv/bin/python run.py
+EnvironmentFile=-/etc/painel/painel.env
+Restart=on-failure
+RestartSec=3
+# Roda como root porque o login usa PAM (/etc/shadow) e o terminal e os arquivos
+# precisam assumir o usuário que entrou. Não exponha a porta na internet.
+
+[Install]
+WantedBy=multi-user.target

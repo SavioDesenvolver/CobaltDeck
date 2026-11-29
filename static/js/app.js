@@ -1,0 +1,2501 @@
+'use strict';
+
+(() => {
+  // ------------------------------------------------------------------------
+  // Utilidades
+  // ------------------------------------------------------------------------
+  const $ = (sel, el = document) => el.querySelector(sel);
+  const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
+  const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+  ));
+  const nf1 = new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 1 });
+  const nf0 = new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 0 });
+  const clamp = (v, lo = 0, hi = 1) => Math.min(hi, Math.max(lo, v));
+
+  function fmtBytes(n) {
+    if (n == null) return '—';
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+    let i = 0;
+    let v = Math.abs(n);
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i += 1; }
+    return `${i === 0 ? nf0.format(v) : nf1.format(v)} ${units[i]}`;
+  }
+  const fmtRate = (n) => `${fmtBytes(n)}/s`;
+  function fmtUptime(sec) {
+    const d = Math.floor(sec / 86400);
+    const h = Math.floor((sec % 86400) / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    if (d) return `${d} d ${h} h`;
+    if (h) return `${h} h ${m} min`;
+    return `${m} min`;
+  }
+  const plural = (n, one, many) => `${nf0.format(n)} ${n === 1 ? one : many}`;
+  const setText = (el, text) => { if (el && el.textContent !== text) el.textContent = text; };
+
+  let toastTimer;
+  function toast(message, isError = false) {
+    const el = $('#toast');
+    el.textContent = message;
+    el.classList.toggle('error', isError);
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), isError ? 5000 : 2600);
+  }
+
+  async function api(path, options = {}) {
+    const res = await fetch(path, {
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      ...options,
+    });
+    if (res.status === 401 && !path.endsWith('/login')) {
+      showLogin();
+      throw new Error('Sessão expirada. Entre de novo.');
+    }
+    if (!res.ok) {
+      let message = `Erro ${res.status}`;
+      try {
+        const body = await res.json();
+        if (typeof body.detail === 'string') message = body.detail;
+      } catch { /* resposta sem JSON */ }
+      throw new Error(message);
+    }
+    return res.json();
+  }
+
+  // ------------------------------------------------------------------------
+  // Estado compartilhado
+  // ------------------------------------------------------------------------
+  const store = { active: false, user: '', home: '/', sys: null, hist: [], last: null, accent: null };
+  const hooks = { sample: [], hello: [] };
+  let viewCleanup = [];
+
+  // ------------------------------------------------------------------------
+  // Tema
+  // ------------------------------------------------------------------------
+  const THEMES = [
+    { id: 'navy', label: 'Azul escuro' },
+    { id: 'light', label: 'Claro' },
+    { id: 'black', label: 'Preto' },
+  ];
+  const currentTheme = () => document.documentElement.dataset.theme || 'navy';
+  function setTheme(id) {
+    document.documentElement.dataset.theme = id;
+    try { localStorage.setItem('painel-theme', id); } catch { /* sem armazenamento */ }
+    $$('[data-theme-btn]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.themeBtn === id)));
+    $$('.theme-pick').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.t === id)));
+    applyAccent(store.accent);
+  }
+
+  // Cor principal: guardada por usuário no servidor e aplicada sobre qualquer tema.
+  const ACCENTS = [
+    { hex: '#4aa8ff', label: 'Azul' },
+    { hex: '#36d6c0', label: 'Turquesa' },
+    { hex: '#38d49a', label: 'Verde' },
+    { hex: '#a595ff', label: 'Violeta' },
+    { hex: '#ff6fae', label: 'Rosa' },
+    { hex: '#ffb64a', label: 'Laranja' },
+    { hex: '#ff6b7a', label: 'Vermelho' },
+  ];
+  const ACCENT_VARS = ['--accent', '--accent-ink', '--c-cpu', '--c-down'];
+  const rgbOf = (hex) => { const n = parseInt(hex.slice(1), 16); return [n >> 16, (n >> 8) & 255, n & 255]; };
+  const toHex = (rgb) => `#${rgb.map((v) => Math.round(v).toString(16).padStart(2, '0')).join('')}`;
+  function applyAccent(hex) {
+    store.accent = hex;
+    const root = document.documentElement;
+    if (!hex) {
+      ACCENT_VARS.forEach((v) => root.style.removeProperty(v));
+    } else {
+      // No tema claro as cores vivas perdem contraste; escurece um pouco.
+      const rgb = rgbOf(hex).map((v) => (currentTheme() === 'light' ? v * 0.72 : v));
+      const color = toHex(rgb);
+      const lum = (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255;
+      root.style.setProperty('--accent', color);
+      root.style.setProperty('--c-cpu', color);
+      root.style.setProperty('--c-down', color);
+      root.style.setProperty('--accent-ink', lum > 0.55 ? '#04122b' : '#ffffff');
+    }
+    colorCache.clear();
+    charts.forEach((c) => c.draw());
+    // Atualiza o ponto de cor na topbar e eventuais botões na tela de Configurações
+    const dot = $('#accent-quick-btn');
+    if (dot) dot.style.background = hex || getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#4aa8ff';
+    $$('.accent-btn').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.accent === hex)));
+    const sAcc = $('#s-accent');
+    if (sAcc && document.activeElement !== sAcc) sAcc.value = hex || '#4aa8ff';
+  }
+
+  // ---- Seletor rápido de cor na topbar ------------------------------------
+  function initAccentQuick() {
+    const btn = $('#accent-quick-btn');
+    const menu = $('#accent-quick-menu');
+    const swatches = $('#accent-quick-swatches');
+    const colorInput = $('#accent-quick-color');
+    const resetBtn = $('#accent-quick-reset');
+    if (!btn) return;
+
+    // Preenche os swatches
+    swatches.innerHTML = ACCENTS.map((a) =>
+      `<button type="button" class="aq-swatch" data-hex="${a.hex}" style="background:${a.hex}" title="${a.label}" aria-label="${a.label}"></button>`
+    ).join('');
+
+    function openMenu() {
+      menu.hidden = false;
+      btn.setAttribute('aria-expanded', 'true');
+      colorInput.value = store.accent || '#4aa8ff';
+      markSwatches();
+    }
+    function closeMenu() {
+      menu.hidden = true;
+      btn.setAttribute('aria-expanded', 'false');
+    }
+
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      menu.hidden ? openMenu() : closeMenu();
+    });
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest('#accent-quick')) closeMenu();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeMenu();
+    });
+
+    function markSwatches() {
+      $$('.aq-swatch', swatches).forEach((s) =>
+        s.setAttribute('aria-pressed', String(s.dataset.hex === store.accent))
+      );
+    }
+
+    async function saveAccent(hex) {
+      const before = store.accent;
+      applyAccent(hex);
+      markSwatches();
+      try {
+        await api('/api/preferences', { method: 'POST', body: JSON.stringify({ accent: hex }) });
+        toast(hex ? 'Cor salva no seu usuário' : 'Cor padrão restaurada');
+      } catch {
+        applyAccent(before);
+        markSwatches();
+        toast('Erro ao salvar a cor.', true);
+      }
+    }
+
+    swatches.addEventListener('click', (e) => {
+      const s = e.target.closest('.aq-swatch');
+      if (s) { saveAccent(s.dataset.hex); closeMenu(); }
+    });
+    colorInput.addEventListener('input', (e) => { applyAccent(e.target.value); markSwatches(); });
+    colorInput.addEventListener('change', (e) => { saveAccent(e.target.value); });
+    resetBtn.addEventListener('click', () => {
+      saveAccent(null);
+      closeMenu();
+    });
+  }
+
+  // ------------------------------------------------------------------------
+  // Gráficos em tempo real (canvas, sem bibliotecas)
+  // ------------------------------------------------------------------------
+  const colorCache = new Map();
+  const cssVar = (name) => {
+    if (!colorCache.has(name)) colorCache.set(name, getComputedStyle(document.documentElement).getPropertyValue(name).trim());
+    return colorCache.get(name);
+  };
+  function withAlpha(color, alpha) {
+    const m = /^#([0-9a-f]{6})$/i.exec(color);
+    if (!m) return color;
+    const n = parseInt(m[1], 16);
+    return `rgba(${n >> 16}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
+  }
+  function niceMax(v) {
+    if (v <= 0) return 1;
+    const exp = 10 ** Math.floor(Math.log10(v));
+    const f = v / exp;
+    return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * exp;
+  }
+
+  const charts = new Set();
+
+  class LiveChart {
+    constructor(canvas, opts) {
+      this.canvas = canvas;
+      this.ctx = canvas.getContext('2d');
+      this.o = { window: 90, max: null, fmt: String, glow: false, ...opts };
+      this.rows = [];
+      this.hover = null;
+      this.w = 0;
+      this.h = 0;
+      this.ro = new ResizeObserver(() => this.resize());
+      this.ro.observe(canvas.parentElement);
+      canvas.addEventListener('mousemove', (e) => {
+        this.hover = e.clientX - canvas.getBoundingClientRect().left;
+        this.draw();
+      });
+      canvas.addEventListener('mouseleave', () => { this.hover = null; this.draw(); });
+      charts.add(this);
+      this.resize();
+    }
+
+    destroy() { this.ro.disconnect(); charts.delete(this); }
+
+    feed() { this.rows = store.hist.map(this.o.rowFn); this.draw(); }
+
+    resize() {
+      const rect = this.canvas.parentElement.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      this.w = rect.width;
+      this.h = rect.height;
+      this.canvas.width = Math.max(1, Math.round(rect.width * dpr));
+      this.canvas.height = Math.max(1, Math.round(rect.height * dpr));
+      this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      this.draw();
+    }
+
+    draw() {
+      const { ctx, o } = this;
+      const W = this.w;
+      const H = this.h;
+      if (!W || !H) return;
+      ctx.clearRect(0, 0, W, H);
+      const n = Math.min(this.rows.length, o.window);
+      const rows = this.rows.slice(-n);
+
+      let max = o.max;
+      if (max == null) {
+        let m = 0;
+        for (const r of rows) for (const v of r) m = Math.max(m, v || 0);
+        max = niceMax(m * 1.12);
+      }
+      const padT = 8;
+      const padB = 6;
+      const plotH = H - padT - padB;
+      const step = W / (o.window - 1);
+
+      // Retícula, como numa tela de osciloscópio.
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = cssVar('--grid');
+      ctx.setLineDash([]);
+      for (let i = 0; i <= 4; i += 1) {
+        const y = Math.round(padT + (plotH * i) / 4) + 0.5;
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+      }
+      for (let i = 1; i < 12; i += 1) {
+        const x = Math.round((W * i) / 12) + 0.5;
+        ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, H - padB); ctx.stroke();
+      }
+
+      const xAt = (i) => W - (n - 1 - i) * step;
+      const yAt = (v) => padT + plotH * (1 - clamp((v || 0) / max));
+
+      o.series.forEach((s, si) => {
+        if (!n) return;
+        const color = cssVar(s.color);
+        ctx.beginPath();
+        rows.forEach((r, i) => (i ? ctx.lineTo(xAt(i), yAt(r[si])) : ctx.moveTo(xAt(i), yAt(r[si]))));
+        ctx.save();
+        ctx.lineWidth = 2;
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = color;
+        if (o.glow) { ctx.shadowColor = color; ctx.shadowBlur = 12; }
+        ctx.stroke();
+        ctx.restore();
+        ctx.lineTo(xAt(n - 1), H - padB);
+        ctx.lineTo(xAt(0), H - padB);
+        ctx.closePath();
+        const g = ctx.createLinearGradient(0, padT, 0, H);
+        g.addColorStop(0, withAlpha(color, o.series.length > 1 ? 0.16 : 0.3));
+        g.addColorStop(1, withAlpha(color, 0));
+        ctx.fillStyle = g;
+        ctx.fill();
+      });
+
+      ctx.fillStyle = cssVar('--muted');
+      ctx.font = `11.5px ${getComputedStyle(document.body).fontFamily}`;
+      ctx.textBaseline = 'top';
+      ctx.fillText(o.fmt(max), 8, padT + 3);
+
+      if (this.hover != null && n) {
+        const idx = clamp(Math.round((this.hover - xAt(0)) / step), 0, n - 1);
+        const x = xAt(idx);
+        ctx.strokeStyle = cssVar('--muted');
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, H - padB); ctx.stroke();
+        ctx.setLineDash([]);
+        const lines = [`há ${n - 1 - idx} s`, ...rows[idx].map((v) => o.fmt(v))];
+        const bw = 92;
+        const bh = 8 + lines.length * 16;
+        const bx = x + 10 + bw > W ? x - 10 - bw : x + 10;
+        ctx.fillStyle = cssVar('--surface-2');
+        ctx.strokeStyle = cssVar('--line');
+        ctx.beginPath(); ctx.roundRect(bx, padT + 18, bw, bh, 8); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = cssVar('--text');
+        lines.forEach((t, i) => ctx.fillText(t, bx + 8, padT + 24 + i * 16));
+      }
+    }
+  }
+
+  const refreshCharts = () => charts.forEach((c) => c.feed());
+
+  // ------------------------------------------------------------------------
+  // Modal
+  // ------------------------------------------------------------------------
+  let modalCleanup = null;
+  let modalOpener = null;
+
+  function openModal({ title, subtitle, html, wide = false, onOpen }) {
+    closeModal();
+    modalOpener = document.activeElement;
+    const root = $('#modal');
+    root.innerHTML = `
+      <div class="modal-card${wide ? ' wide' : ''}" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+        <header>
+          <div><h2 id="modal-title">${esc(title)}</h2>${subtitle ? `<p>${esc(subtitle)}</p>` : ''}</div>
+          <button type="button" class="icon-btn" data-close aria-label="Fechar">✕</button>
+        </header>
+        <div class="modal-body">${html}</div>
+      </div>`;
+    root.hidden = false;
+    document.body.style.overflow = 'hidden';
+    $('[data-close]', root).focus();
+    const body = $('.modal-body', root);
+    modalCleanup = onOpen ? onOpen(body) : null;
+    return body;
+  }
+
+  function closeModal() {
+    const root = $('#modal');
+    if (root.hidden) return;
+    if (modalCleanup) modalCleanup();
+    modalCleanup = null;
+    root.hidden = true;
+    root.innerHTML = '';
+    document.body.style.overflow = '';
+    if (modalOpener && document.contains(modalOpener)) modalOpener.focus();
+    modalOpener = null;
+  }
+
+  $('#modal').addEventListener('mousedown', (e) => {
+    if (e.target === e.currentTarget || e.target.closest('[data-close]')) closeModal();
+  });
+  document.addEventListener('keydown', (e) => {
+    const root = $('#modal');
+    if (root.hidden) return;
+    if (e.key === 'Escape') { closeModal(); return; }
+    if (e.key === 'Tab') {
+      const items = $$('button, input, [tabindex="0"], a[href]', root).filter((x) => !x.disabled);
+      if (!items.length) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    }
+  });
+
+  // Ativa elementos com role="button" pelo teclado.
+  function onActivate(root, selector, handler) {
+    root.addEventListener('click', (e) => {
+      const el = e.target.closest(selector);
+      if (el && root.contains(el)) handler(el, e);
+    });
+    root.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      const el = e.target.closest(selector);
+      if (el && el === e.target) { e.preventDefault(); handler(el, e); }
+    });
+  }
+
+  // ------------------------------------------------------------------------
+  // Visão geral
+  // ------------------------------------------------------------------------
+  const fmtPct = (v) => `${nf1.format(v)}%`;
+  const fmtWatts = (v) => `${nf1.format(v)} W`;
+
+  function tileHtml({ id, cls, title, hint, body, label }) {
+    return `
+      <article class="tile ${cls}" ${id ? `data-open="${id}" tabindex="0" role="button" aria-label="${esc(label)}"` : ''}>
+        <header><h2>${esc(title)}</h2><span class="hint" ${hint ? `id="${hint}"` : ''}></span></header>
+        ${body}
+      </article>`;
+  }
+
+  function viewOverview(root) {
+    const sys = store.sys;
+    root.innerHTML = `
+      <section class="strip" aria-label="Informações do sistema">
+        <div><span class="k">Sistema operacional</span><strong id="i-os"></strong></div>
+        <div><span class="k">Kernel</span><strong id="i-kernel"></strong></div>
+        <div><span class="k">Ligado há</span><strong id="i-up"></strong></div>
+        <div><span class="k">Carga média</span><strong id="i-load">—</strong></div>
+        <div><span class="k">Processador</span><strong id="i-cpu"></strong></div>
+      </section>
+      <div class="bento">
+        ${tileHtml({
+          id: 'cpu', cls: 'tile-cpu', title: 'Processador', hint: 'cpu-hint', label: 'Processador, ver processos',
+          body: `<div class="readout"><span class="num" id="cpu-val">0</span><span class="unit">%</span></div>
+                 <div class="scope"><canvas></canvas></div>
+                 <div class="cores" id="cores" aria-hidden="true"></div>`,
+        })}
+        ${tileHtml({
+          id: 'power', cls: 'tile-pow', title: 'Consumo', hint: 'pow-hint', label: 'Consumo em watts, ver detalhes',
+          body: `<div class="readout"><span class="num" id="pow-val">0</span><span class="unit">W</span></div>
+                 <div class="sub" id="pow-src"></div>
+                 <div class="scope"><canvas></canvas></div>`,
+        })}
+        ${tileHtml({
+          id: 'ram', cls: 'tile-ram', title: 'Memória RAM', label: 'Memória RAM, ver processos',
+          body: `<div class="readout"><span class="num" id="ram-val">0</span><span class="unit">%</span></div>
+                 <div class="sub" id="ram-sub"></div>
+                 <div class="scope"><canvas></canvas></div>`,
+        })}
+        ${tileHtml({
+          id: 'net', cls: 'tile-net', title: 'Rede', hint: 'net-hint', label: 'Rede, ver processos e destinos',
+          body: `<div class="net-reads">
+                   <div class="net-read"><span class="label"><i style="background:var(--c-up)"></i>Upload</span>
+                     <div class="readout"><span class="num" id="net-up">0</span><span class="unit" id="net-up-u">B/s</span></div></div>
+                   <div class="net-read"><span class="label"><i style="background:var(--c-down)"></i>Download</span>
+                     <div class="readout"><span class="num" id="net-down">0</span><span class="unit" id="net-down-u">B/s</span></div></div>
+                 </div>
+                 <div class="scope"><canvas></canvas></div>`,
+        })}
+      </div>`;
+
+    const canvases = $$('canvas', root);
+    const mk = (i, opts) => new LiveChart(canvases[i], opts);
+    const made = [
+      mk(0, { series: [{ color: '--c-cpu' }], max: 100, fmt: fmtPct, glow: true, rowFn: (h) => [h.cpu] }),
+      mk(1, { series: [{ color: '--c-pow' }], fmt: fmtWatts, rowFn: (h) => [h.w || 0] }),
+      mk(2, { series: [{ color: '--c-ram' }], max: 100, fmt: fmtPct, rowFn: (h) => [h.ram] }),
+      mk(3, { series: [{ color: '--c-up' }, { color: '--c-down' }], fmt: fmtRate, rowFn: (h) => [h.up, h.down] }),
+    ];
+    made.forEach((c) => c.feed());
+    viewCleanup.push(() => made.forEach((c) => c.destroy()));
+
+    const coresEl = $('#cores', root);
+    let coreBars = [];
+    const fillStatic = () => {
+      const s = store.sys;
+      if (!s) return;
+      const debian = s.debian_version && /debian/i.test(s.os_name) ? ` (${s.debian_version})` : '';
+      setText($('#i-os', root), `${s.os_pretty}${debian}`);
+      setText($('#i-kernel', root), `${s.kernel} ${s.arch}`);
+      setText($('#i-cpu', root), `${s.cpu_model} (${plural(s.cpu_threads, 'thread', 'threads')})`);
+    };
+    fillStatic();
+    hooks.hello.push(fillStatic);
+
+    const update = (m) => {
+      setText($('#cpu-val', root), nf1.format(m.cpu));
+      setText($('#cpu-hint', root), m.temp != null ? `${nf0.format(m.temp)} °C` : '');
+      if (coreBars.length !== m.cores.length) {
+        coresEl.innerHTML = m.cores.map(() => '<span><i></i></span>').join('');
+        coreBars = $$('i', coresEl);
+      }
+      m.cores.forEach((v, i) => { coreBars[i].style.height = `${Math.max(v, 2)}%`; });
+      setText($('#pow-val', root), nf1.format(m.power.w));
+      setText($('#pow-src', root), m.power.label);
+      setText($('#pow-hint', root), m.power.estimated ? 'estimado' : 'medido');
+      setText($('#ram-val', root), nf1.format(m.ram.pct));
+      const swap = m.swap.total ? `Swap: ${fmtBytes(m.swap.used)} de ${fmtBytes(m.swap.total)}` : 'Sem swap';
+      $('#ram-sub', root).innerHTML = `<b>${fmtBytes(m.ram.used)}</b> de ${fmtBytes(m.ram.total)} em uso<br>${esc(swap)}`;
+      const [upV, upU] = fmtRate(m.net.up).split(' ');
+      const [dnV, dnU] = fmtRate(m.net.down).split(' ');
+      setText($('#net-up', root), upV); setText($('#net-up-u', root), upU);
+      setText($('#net-down', root), dnV); setText($('#net-down-u', root), dnU);
+      setText($('#net-hint', root), m.net.nics.join(', '));
+      setText($('#i-load', root), m.load.map((x) => nf1.format(x)).join(' / '));
+      if (store.sys) setText($('#i-up', root), fmtUptime(m.ts - store.sys.boot_time));
+    };
+    if (store.last) update(store.last);
+    hooks.sample.push(update);
+
+    onActivate(root, '[data-open]', (el) => openDetail(el.dataset.open));
+  }
+
+  // ------------------------------------------------------------------------
+  // Janelas de detalhe (CPU, RAM, consumo, rede)
+  // ------------------------------------------------------------------------
+  function openDetail(kind) {
+    if (kind === 'cpu' || kind === 'ram') openProcessModal(kind);
+    else if (kind === 'net') openNetworkModal();
+    else if (kind === 'power') openPowerModal();
+  }
+
+  function makeTable(cols, defaultSort) {
+    const wrap = document.createElement('div');
+    wrap.className = 'table-wrap';
+    wrap.innerHTML = '<table class="tbl"><thead><tr></tr></thead><tbody></tbody></table>';
+    const state = { sort: defaultSort, dir: -1, filter: '', rows: [] };
+    const headRow = $('thead tr', wrap);
+    const body = $('tbody', wrap);
+    cols.forEach((c) => {
+      const th = document.createElement('th');
+      th.textContent = c.t;
+      th.dataset.k = c.k;
+      th.tabIndex = 0;
+      if (c.num) th.className = 'r';
+      headRow.append(th);
+    });
+    const render = () => {
+      const f = state.filter.toLowerCase();
+      const col = cols.find((c) => c.k === state.sort);
+      const val = (r) => (col.val ? col.val(r) : r[col.k]);
+      const rows = state.rows
+        .filter((r) => !f || `${r.name} ${r.cmd} ${r.user} ${r.pid}`.toLowerCase().includes(f))
+        .sort((a, b) => {
+          const x = val(a); const y = val(b);
+          const cmp = typeof x === 'string' ? x.localeCompare(y, 'pt-BR') : (x > y) - (x < y);
+          return cmp * state.dir;
+        });
+      body.innerHTML = rows.map((r) => `<tr>${cols.map((c) => `<td class="${c.num ? 'r' : ''}${c.cls ? ` ${c.cls}` : ''}">${c.cell(r)}</td>`).join('')}</tr>`).join('')
+        || `<tr><td colspan="${cols.length}" class="muted">Nenhum processo encontrado.</td></tr>`;
+      $$('th', headRow).forEach((th) => {
+        if (th.dataset.k === state.sort) th.setAttribute('aria-sort', state.dir < 0 ? 'descending' : 'ascending');
+        else th.removeAttribute('aria-sort');
+      });
+    };
+    const sortBy = (th) => {
+      const k = th.dataset.k;
+      if (state.sort === k) state.dir *= -1; else { state.sort = k; state.dir = -1; }
+      render();
+    };
+    headRow.addEventListener('click', (e) => { const th = e.target.closest('th'); if (th) sortBy(th); });
+    headRow.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { const th = e.target.closest('th'); if (th) { e.preventDefault(); sortBy(th); } }
+    });
+    return {
+      el: wrap,
+      update(rows) { state.rows = rows; render(); },
+      filter(text) { state.filter = text; render(); },
+    };
+  }
+
+  const nameCell = (r) => `<span title="${esc(r.cmd)}">${esc(r.name)}</span><span class="cmd">${esc(r.cmd)}</span>`;
+
+  function poll(fn, ms) {
+    let busy = false;
+    let stopped = false;
+    const tick = async () => {
+      if (busy || stopped) return;
+      busy = true;
+      try { await fn(); } catch { /* o aviso de sessão ou erro já é tratado em api() */ }
+      busy = false;
+    };
+    tick();
+    const id = setInterval(tick, ms);
+    return () => { stopped = true; clearInterval(id); };
+  }
+
+  function openProcessModal(kind) {
+    const isCpu = kind === 'cpu';
+    const cols = [
+      { k: 'name', t: 'Processo', cls: 'name', cell: nameCell },
+      { k: 'pid', t: 'PID', num: true, cell: (r) => r.pid },
+      { k: 'user', t: 'Usuário', cell: (r) => esc(r.user) },
+      isCpu
+        ? { k: 'cpu', t: 'CPU', num: true, cell: (r) => fmtPct(r.cpu) }
+        : { k: 'rss', t: 'Memória', num: true, cell: (r) => fmtBytes(r.rss) },
+      isCpu
+        ? { k: 'mem_pct', t: 'Memória', num: true, cell: (r) => fmtPct(r.mem_pct) }
+        : { k: 'mem_pct', t: '% da RAM', num: true, cell: (r) => fmtPct(r.mem_pct) },
+      { k: 'threads', t: 'Threads', num: true, cell: (r) => r.threads },
+    ];
+    openModal({
+      title: isCpu ? 'Processos por uso de CPU' : 'Processos por uso de memória',
+      subtitle: isCpu ? 'Percentual do processador inteiro, atualizado a cada 2 segundos.' : 'Memória residente de cada processo, atualizada a cada 2 segundos.',
+      wide: true,
+      html: `
+        <div class="detail-top">
+          <div class="scope"><canvas></canvas></div>
+          <div class="stats" id="d-stats"></div>
+        </div>
+        <div class="toolbar"><input type="search" placeholder="Filtrar por nome, usuário ou PID" aria-label="Filtrar processos"><span class="muted" id="d-count"></span></div>
+        <div id="d-table"></div>`,
+      onOpen(body) {
+        const chart = new LiveChart($('canvas', body), isCpu
+          ? { series: [{ color: '--c-cpu' }], max: 100, window: 300, fmt: fmtPct, glow: true, rowFn: (h) => [h.cpu] }
+          : { series: [{ color: '--c-ram' }], max: 100, window: 300, fmt: fmtPct, rowFn: (h) => [h.ram] });
+        chart.feed();
+        const table = makeTable(cols, isCpu ? 'cpu' : 'rss');
+        $('#d-table', body).append(table.el);
+        $('input', body).addEventListener('input', (e) => table.filter(e.target.value));
+
+        const stats = (m) => {
+          $('#d-stats', body).innerHTML = isCpu
+            ? `<div><span class="k">Uso agora</span><strong>${fmtPct(m.cpu)}</strong></div>
+               <div><span class="k">Carga média (1, 5, 15 min)</span><strong>${m.load.map((x) => nf1.format(x)).join(' / ')}</strong></div>
+               <div><span class="k">Temperatura</span><strong>${m.temp != null ? `${nf0.format(m.temp)} °C` : 'sem sensor'}</strong></div>`
+            : `<div><span class="k">Em uso</span><strong>${fmtBytes(m.ram.used)}</strong></div>
+               <div><span class="k">Total</span><strong>${fmtBytes(m.ram.total)}</strong></div>
+               <div><span class="k">Swap</span><strong>${m.swap.total ? `${fmtBytes(m.swap.used)} de ${fmtBytes(m.swap.total)}` : 'desativada'}</strong></div>`;
+        };
+        if (store.last) stats(store.last);
+        hooks.sample.push(stats);
+
+        const stop = poll(async () => {
+          const data = await api(`/api/processes?sort=${kind}&limit=100`);
+          table.update(data.rows);
+          setText($('#d-count', body), `${plural(data.rows.length, 'processo', 'processos')} listados`);
+        }, 2000);
+        return () => {
+          stop();
+          chart.destroy();
+          hooks.sample = hooks.sample.filter((f) => f !== stats);
+        };
+      },
+    });
+  }
+
+  function openPowerModal() {
+    openModal({
+      title: 'Consumo em watts',
+      subtitle: 'Histórico dos últimos 5 minutos.',
+      html: `
+        <div class="detail-top">
+          <div class="scope"><canvas></canvas></div>
+          <div class="stats" id="d-stats"></div>
+        </div>
+        <div class="note" id="d-note"></div>`,
+      onOpen(body) {
+        const chart = new LiveChart($('canvas', body), { series: [{ color: '--c-pow' }], window: 300, fmt: fmtWatts, glow: true, rowFn: (h) => [h.w || 0] });
+        chart.feed();
+        const stats = (m) => {
+          const vals = store.hist.map((h) => h.w || 0);
+          const avg = vals.reduce((a, b) => a + b, 0) / (vals.length || 1);
+          $('#d-stats', body).innerHTML = `
+            <div><span class="k">Agora</span><strong>${fmtWatts(m.power.w)}</strong></div>
+            <div><span class="k">Média no período</span><strong>${fmtWatts(avg)}</strong></div>
+            <div><span class="k">Pico no período</span><strong>${fmtWatts(Math.max(0, ...vals))}</strong></div>`;
+          const note = $('#d-note', body);
+          note.classList.toggle('warn', m.power.estimated);
+          note.textContent = m.power.estimated
+            ? 'Este servidor não expõe um sensor de potência. O valor é uma estimativa pela carga da CPU. Ajuste o consumo em repouso e o máximo em Configurações para aproximar da tomada.'
+            : `Fonte: ${m.power.label}. ${/RAPL/.test(m.power.label) ? 'O RAPL mede só o processador e a memória, não a máquina inteira.' : ''}`;
+        };
+        if (store.last) stats(store.last);
+        hooks.sample.push(stats);
+        return () => { chart.destroy(); hooks.sample = hooks.sample.filter((f) => f !== stats); };
+      },
+    });
+  }
+
+  function openNetworkModal() {
+    openModal({
+      title: 'Rede por processo',
+      subtitle: 'Taxas das conexões TCP e para onde cada processo está falando.',
+      wide: true,
+      html: `
+        <div class="detail-top">
+          <div class="scope"><canvas></canvas></div>
+          <div class="stats" id="d-stats"></div>
+        </div>
+        <div class="toolbar">
+          <label><input type="checkbox" id="d-local"> Incluir conexões locais (127.0.0.1)</label>
+          <span class="muted" id="d-count"></span>
+        </div>
+        <div class="note" id="d-note" hidden></div>
+        <div class="table-wrap"><table class="tbl">
+          <thead><tr><th>Processo</th><th class="r">PID</th><th class="r">Upload</th><th class="r">Download</th><th class="r">Conexões</th><th>Destinos</th></tr></thead>
+          <tbody id="d-body"></tbody></table></div>`,
+      onOpen(body) {
+        const chart = new LiveChart($('canvas', body), { series: [{ color: '--c-up' }, { color: '--c-down' }], window: 300, fmt: fmtRate, rowFn: (h) => [h.up, h.down] });
+        chart.feed();
+        const stats = (m) => {
+          $('#d-stats', body).innerHTML = `
+            <div><span class="k"><span style="color:var(--c-up)">●</span> Upload</span><strong>${fmtRate(m.net.up)}</strong></div>
+            <div><span class="k"><span style="color:var(--c-down)">●</span> Download</span><strong>${fmtRate(m.net.down)}</strong></div>
+            <div><span class="k">Interfaces</span><strong>${esc(m.net.nics.join(', ') || '—')}</strong></div>`;
+        };
+        if (store.last) stats(store.last);
+        hooks.sample.push(stats);
+
+        const expanded = new Set();
+        const tbody = $('#d-body', body);
+        let rows = [];
+        const destLine = (d) => `<div><strong>${esc(d.host || d.ip)}:${d.port}</strong>${d.host ? `<span class="muted">${esc(d.ip)}</span>` : ''}
+          <span>Upload ${fmtRate(d.up)}</span><span>Download ${fmtRate(d.down)}</span>
+          <span class="muted">${plural(d.conns, 'conexão', 'conexões')}</span></div>`;
+        const draw = () => {
+          tbody.innerHTML = rows.map((r) => {
+            const k = String(r.pid ?? r.name);
+            const chips = r.dests.slice(0, 3).map((d) => `<span class="chip">${esc(d.host || d.ip)}<em>:${d.port}</em></span>`).join('');
+            const more = r.dest_count > 3 ? `<span class="chip"><em>+${r.dest_count - 3}</em></span>` : '';
+            const main = `<tr class="expandable" data-k="${esc(k)}" tabindex="0"><td class="name">${esc(r.name)}</td><td class="r">${r.pid ?? '—'}</td>
+              <td class="r">${fmtRate(r.up)}</td><td class="r">${fmtRate(r.down)}</td><td class="r">${r.conns}</td>
+              <td><div class="chips">${chips}${more}</div></td></tr>`;
+            const sub = expanded.has(k) ? `<tr class="sub"><td colspan="6"><div class="dest-list">${r.dests.map(destLine).join('')}</div></td></tr>` : '';
+            return main + sub;
+          }).join('') || '<tr><td colspan="6" class="muted">Nenhuma conexão externa estabelecida agora.</td></tr>';
+        };
+        onActivate(tbody, 'tr.expandable', (tr) => {
+          const k = tr.dataset.k;
+          if (expanded.has(k)) expanded.delete(k); else expanded.add(k);
+          draw();
+        });
+
+        const stop = poll(async () => {
+          const data = await api(`/api/network/processes?local=${$('#d-local', body).checked}`);
+          rows = data.rows;
+          const note = $('#d-note', body);
+          note.hidden = data.rates && data.tool;
+          if (!data.tool) note.textContent = 'O comando ss não foi encontrado. Instale o pacote iproute2 para ver as taxas por processo; abaixo aparecem só os destinos.';
+          else if (!data.rates) note.textContent = 'Não foi possível ler as taxas agora. Mostrando só os destinos.';
+          setText($('#d-count', body), `${plural(rows.length, 'processo', 'processos')} com conexões`);
+          draw();
+        }, 2000);
+        return () => { stop(); chart.destroy(); hooks.sample = hooks.sample.filter((f) => f !== stats); };
+      },
+    });
+  }
+
+  // ------------------------------------------------------------------------
+  // Discos
+  // ------------------------------------------------------------------------
+  const ICON = {
+    hdd: '<svg viewBox="0 0 48 48" aria-hidden="true"><rect x="5" y="9" width="38" height="30" rx="5" fill="none" stroke="currentColor" stroke-width="2.4"/><circle cx="21" cy="24" r="9" fill="none" stroke="currentColor" stroke-width="2.4"/><circle cx="21" cy="24" r="2.4" fill="currentColor"/><path d="M34 13l-5 14" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><circle cx="37" cy="34" r="1.7" fill="currentColor"/></svg>',
+    ssd: '<svg viewBox="0 0 48 48" aria-hidden="true"><rect x="6" y="8" width="36" height="32" rx="5" fill="none" stroke="currentColor" stroke-width="2.4"/><rect x="12" y="14" width="10" height="8" rx="1.6" fill="none" stroke="currentColor" stroke-width="2.2"/><rect x="26" y="14" width="10" height="8" rx="1.6" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="M13 33h22M13 37h5M21 37h5M29 37h6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>',
+    nvme: '<svg viewBox="0 0 48 48" aria-hidden="true"><rect x="5" y="14" width="39" height="20" rx="3" fill="none" stroke="currentColor" stroke-width="2.4"/><path d="M5 19.5h4.5M5 24h4.5M5 28.5h4.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><rect x="15" y="19" width="8" height="10" rx="1.6" fill="none" stroke="currentColor" stroke-width="2.2"/><rect x="27" y="19" width="8" height="10" rx="1.6" fill="none" stroke="currentColor" stroke-width="2.2"/><circle cx="40" cy="24" r="1.9" fill="currentColor"/></svg>',
+    usb: '<svg viewBox="0 0 48 48" aria-hidden="true"><rect x="8" y="16" width="27" height="16" rx="4" fill="none" stroke="currentColor" stroke-width="2.4"/><rect x="35" y="19.5" width="8" height="9" rx="1.8" fill="none" stroke="currentColor" stroke-width="2.4"/><path d="M14 22h7M14 26h7" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><circle cx="29" cy="24" r="1.7" fill="currentColor"/></svg>',
+    virtual: '<svg viewBox="0 0 48 48" aria-hidden="true"><path d="M24 6l15 8.5v19L24 42 9 33.5v-19z" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"/><path d="M9 14.5l15 8.5 15-8.5M24 23v19" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"/></svg>',
+    pool: '<svg viewBox="0 0 48 48" aria-hidden="true"><ellipse cx="24" cy="12" rx="15" ry="6" fill="none" stroke="currentColor" stroke-width="2.4"/><path d="M9 12v12c0 3.3 6.7 6 15 6s15-2.7 15-6V12M9 24v12c0 3.3 6.7 6 15 6s15-2.7 15-6V24" fill="none" stroke="currentColor" stroke-width="2.4"/></svg>',
+  };
+
+  const STATE_LABEL = { online: 'Saudável', degraded: 'Degradado', syncing: 'Sincronizando', faulty: 'Com falha', offline: 'Offline', unknown: 'Desconhecido' };
+  const ROLE_LABEL = { raid: 'membro de RAID', zfs: 'membro de ZFS', lvm: 'volume físico LVM', luks: 'criptografada (LUKS)' };
+
+  function levelLabel(p) {
+    const l = p.level || '';
+    if (p.type === 'zfs') {
+      if (/^mirror/.test(l)) return l.replace('mirror', 'Espelho');
+      if (/^raidz/.test(l)) return l.replace('raidz', 'RAID-Z');
+      if (/^draid/.test(l)) return l.replace('draid', 'dRAID');
+    }
+    return l;
+  }
+  function poolStateText(p) {
+    const base = STATE_LABEL[p.state] || p.state;
+    return p.sync && p.sync.percent != null ? `${base} ${nf0.format(p.sync.percent)}%` : base;
+  }
+  const capClass = (ratio) => (ratio >= 0.95 ? 'full' : ratio >= 0.85 ? 'high' : '');
+
+  function diskCard(d) {
+    const pool = d.pools[0];
+    const state = pool ? (pool.role === 'faulty' ? 'bad' : 'ok') : 'ok';
+    const tags = [`<span class="tag kind">${esc(d.kind_label)}</span>`];
+    if (d.temp != null) tags.push(`<span class="tag ${d.temp >= 55 ? 'hot' : ''}">${nf0.format(d.temp)} °C</span>`);
+    if (d.health === 'ok') tags.push('<span class="tag good">SMART ok</span>');
+    if (d.health === 'fail') tags.push('<span class="tag bad">SMART com falha</span>');
+    if (d.removable) tags.push('<span class="tag">Removível</span>');
+    if (pool && pool.role === 'faulty') tags.push('<span class="tag bad">Com falha no RAID</span>');
+    if (pool && pool.role === 'spare') tags.push('<span class="tag">Reserva</span>');
+
+    let usage;
+    if (pool) {
+      const names = d.pools.map((p) => p.id.split(':')[1]).join(', ');
+      usage = `<div class="cap"><div class="bar"><i style="width:100%;opacity:.35"></i></div>
+        <span class="sub member"><span>Membro de</span><b>${esc(names)}</b>${pool.vdev ? `<span>(${esc(pool.vdev)})</span>` : ''}</span></div>`;
+    } else if (d.fs_total) {
+      const r = d.fs_used / d.fs_total;
+      usage = `<div class="cap"><div class="bar ${capClass(r)}"><i style="width:${(r * 100).toFixed(1)}%"></i></div>
+        <span class="sub"><span><b>${fmtBytes(d.fs_used)}</b> usados</span><span>de ${fmtBytes(d.fs_total)}</span></span></div>`;
+    } else {
+      usage = '<div class="cap"><span class="sub">Sem sistema de arquivos montado</span></div>';
+    }
+    return `
+      <div class="disk k-${esc(d.kind)}" role="button" tabindex="0" data-disk="${esc(d.id)}" data-state="${state}"
+           aria-label="Disco ${esc(d.id)}, ${esc(d.kind_label)}, ${fmtBytes(d.size)}. Ver detalhes">
+        <div class="disk-top">
+          <span class="disk-ico">${ICON[d.kind] || ICON.hdd}</span>
+          <span><span class="disk-name">${esc(d.id)}</span><br><span class="disk-model">${esc(d.model || d.path)}</span></span>
+          <span class="disk-size">${fmtBytes(d.size)}</span>
+        </div>
+        <div class="tags">${tags.join('')}</div>
+        ${usage}
+        <div class="disk-io" data-io="${esc(d.id)}"><span>Leitura —</span><span>Escrita —</span></div>
+      </div>`;
+  }
+
+  function poolGroup(p, members) {
+    const ratio = p.total ? p.used / p.total : null;
+    const cap = ratio != null
+      ? `<div class="cap"><div class="bar ${capClass(ratio)}"><i style="width:${(ratio * 100).toFixed(1)}%"></i></div>
+           <span class="sub"><span><b>${fmtBytes(p.used)}</b> usados</span><span>de ${fmtBytes(p.total)}</span></span></div>`
+      : `<div class="cap"><span class="sub"><span>Capacidade</span><span><b>${fmtBytes(p.size)}</b></span></span></div>`;
+    return `
+      <section class="pool" data-pool-group="${esc(p.id)}">
+        <svg class="links" aria-hidden="true"></svg>
+        <div class="pool-head" role="button" tabindex="0" data-pool="${esc(p.id)}" aria-label="Pool ${esc(p.name)}. Ver detalhes">
+          <span class="pool-ico">${ICON.pool}</span>
+          <div>
+            <div class="pool-title"><strong>${esc(p.name)}</strong><span class="badge">${esc(levelLabel(p))}</span><span class="state ${esc(p.state)}">${esc(poolStateText(p))}</span></div>
+            <div class="pool-meta"><span>${esc(p.type_label)}</span><span>${plural(p.members.length, 'disco', 'discos')}</span>${p.mountpoint ? `<span>Montada em ${esc(p.mountpoint)}</span>` : ''}</div>
+          </div>
+          ${cap}
+        </div>
+        <div class="pool-members">${members.map(diskCard).join('')}</div>
+      </section>`;
+  }
+
+  function layoutLinks() {
+    $$('.pool').forEach((pool) => {
+      const svg = $('.links', pool);
+      const head = $('.pool-head', pool);
+      const pr = pool.getBoundingClientRect();
+      const hr = head.getBoundingClientRect();
+      const x0 = hr.left + hr.width / 2 - pr.left;
+      const y0 = hr.bottom - pr.top;
+      svg.setAttribute('viewBox', `0 0 ${pr.width} ${pr.height}`);
+      const syncing = pool.dataset.sync === '1';
+      let out = `<circle class="node" cx="${x0}" cy="${y0}" r="4.5"/>`;
+      $$('.disk', pool).forEach((el) => {
+        const r = el.getBoundingClientRect();
+        const x1 = r.left + r.width / 2 - pr.left;
+        const y1 = r.top - pr.top;
+        const ym = (y0 + y1) / 2;
+        const cls = el.dataset.state === 'bad' ? 'link bad' : syncing ? 'link syncing' : 'link';
+        out += `<path class="${cls}" d="M${x0},${y0} C${x0},${ym} ${x1},${ym} ${x1},${y1}"/><circle class="node" cx="${x1}" cy="${y1}" r="4.5"/>`;
+      });
+      svg.innerHTML = out;
+    });
+  }
+
+  function renderInventory(inv, body) {
+    if (inv.error) { body.innerHTML = `<div class="note warn">${esc(inv.error)}</div>`; return; }
+    if (!inv.disks.length) { body.innerHTML = '<div class="note">Nenhum disco encontrado.</div>'; return; }
+    const byId = new Map(inv.disks.map((d) => [d.id, d]));
+    const placed = new Set();
+    let html = '';
+    inv.pools.forEach((p) => {
+      const members = inv.disks.filter((d) => d.pools[0] && d.pools[0].id === p.id);
+      members.forEach((d) => placed.add(d.id));
+      html += poolGroup(p, members);
+    });
+    const loose = inv.disks.filter((d) => !placed.has(d.id) && byId.has(d.id));
+    if (loose.length) {
+      html += `${inv.pools.length ? '<h2 class="section-title">Discos avulsos</h2>' : ''}<div class="disk-grid">${loose.map(diskCard).join('')}</div>`;
+    }
+    body.innerHTML = html;
+    $$('.pool', body).forEach((el) => {
+      const p = inv.pools.find((x) => x.id === el.dataset.poolGroup);
+      el.dataset.sync = p && p.state === 'syncing' ? '1' : '0';
+    });
+    layoutLinks();
+  }
+
+  function viewDisks(root) {
+    root.innerHTML = `
+      <div class="page-head"><p id="disks-sub">Lendo os discos do servidor…</p></div>
+      <div class="disks-body" id="disks-body"><div class="skeleton"></div></div>`;
+    const body = $('#disks-body', root);
+    let inv = null;
+    let signature = '';
+    let ioEls = [];
+
+    const updateIo = (m) => {
+      ioEls.forEach((el) => {
+        const v = m.dio && m.dio[el.dataset.io];
+        el.innerHTML = v ? `<span>Leitura ${fmtRate(v[0])}</span><span>Escrita ${fmtRate(v[1])}</span>` : '<span>Leitura —</span><span>Escrita —</span>';
+      });
+    };
+    hooks.sample.push(updateIo);
+
+    const stop = poll(async () => {
+      const data = await api('/api/disks');
+      const sig = JSON.stringify(data, (k, v) => (k === 'ts' ? undefined : v));
+      inv = data;
+      if (sig !== signature) {
+        signature = sig;
+        renderInventory(data, body);
+        ioEls = $$('[data-io]', body);
+        if (store.last) updateIo(store.last);
+        const pools = data.pools.length;
+        setText($('#disks-sub', root), `${plural(data.disks.length, 'disco', 'discos')}${pools ? ` em ${plural(pools, 'pool', 'pools')} e avulsos` : ''}. A lista se atualiza sozinha quando você adiciona ou remove discos.`);
+      }
+    }, 5000);
+
+    const ro = new ResizeObserver(() => layoutLinks());
+    ro.observe(body);
+    viewCleanup.push(() => { stop(); ro.disconnect(); });
+
+    onActivate(body, '[data-disk]', (el) => { const d = inv.disks.find((x) => x.id === el.dataset.disk); if (d) openDiskModal(d); });
+    onActivate(body, '[data-pool]', (el) => { const p = inv.pools.find((x) => x.id === el.dataset.pool); if (p) openPoolModal(p, inv); });
+  }
+
+  function kv(items) {
+    return `<dl class="kv">${items.filter(Boolean).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join('')}</dl>`;
+  }
+
+  function openDiskModal(d) {
+    const parts = d.partitions.map((p) => {
+      const mounts = p.mounts.map((m) => `${esc(m.path)}${m.total ? ` (${fmtBytes(m.used)} de ${fmtBytes(m.total)})` : ''}`).join('<br>');
+      const use = p.mounts[0] && p.mounts[0].total ? `${nf0.format((p.mounts[0].used / p.mounts[0].total) * 100)}%` : '—';
+      return `<tr><td class="name">${esc(p.name)}</td><td class="r">${p.size ? fmtBytes(p.size) : 'disco inteiro'}</td>
+        <td>${esc(p.fstype || '—')}${p.role ? `<span class="cmd">${esc(ROLE_LABEL[p.role] || p.role)}</span>` : ''}</td>
+        <td>${esc(p.label || '—')}</td><td>${mounts || '—'}</td><td class="r">${use}</td></tr>`;
+    }).join('');
+    openModal({
+      title: `Disco ${d.id}`,
+      subtitle: `${d.kind_label}, ${fmtBytes(d.size)}`,
+      wide: true,
+      html: `
+        ${kv([
+          ['Caminho', esc(d.path)],
+          ['Modelo', esc(d.model || '—')],
+          ['Número de série', esc(d.serial || '—')],
+          ['Interface', esc(d.iface || '—')],
+          ['Temperatura', d.temp != null ? `${nf0.format(d.temp)} °C` : 'sem sensor'],
+          ['Saúde (SMART)', d.health === 'ok' ? 'Aprovado' : d.health === 'fail' ? 'Com falha' : 'indisponível (instale o smartmontools)'],
+          d.power_on_hours != null ? ['Tempo ligado', `${nf0.format(d.power_on_hours)} horas`] : null,
+          d.pools.length ? ['Pools', d.pools.map((p) => esc(p.id.split(':')[1])).join(', ')] : null,
+        ])}
+        ${parts ? `<div class="table-wrap"><table class="tbl"><thead><tr><th>Partição</th><th class="r">Tamanho</th><th>Sistema de arquivos</th><th>Rótulo</th><th>Montagem</th><th class="r">Uso</th></tr></thead><tbody>${parts}</tbody></table></div>` : '<div class="note">Este disco não tem partições nem sistema de arquivos.</div>'}`,
+    });
+  }
+
+  function openPoolModal(p, inv) {
+    const roleOf = (d) => (d.pools.find((x) => x.id === p.id) || {}).role;
+    const members = p.members.map((id) => inv.disks.find((d) => d.id === id)).filter(Boolean);
+    const rows = members.map((d) => {
+      const role = roleOf(d);
+      const vdev = (d.pools.find((x) => x.id === p.id) || {}).vdev;
+      return `<tr><td class="name">${esc(d.id)}</td><td>${esc(d.kind_label)}</td><td>${esc(d.model || '—')}</td>
+        <td class="r">${fmtBytes(d.size)}</td><td>${vdev ? esc(vdev) : '—'}</td>
+        <td>${role === 'faulty' ? '<span class="state faulty">Com falha</span>' : role === 'spare' ? 'Reserva' : '<span class="state">Ativo</span>'}</td></tr>`;
+    }).join('');
+    const sync = p.sync && p.sync.percent != null
+      ? `<div class="note warn">${p.type === 'zfs' ? 'Verificação em andamento' : 'Sincronização em andamento'}: ${nf1.format(p.sync.percent)}%${p.sync.finish_min ? `, faltam cerca de ${nf0.format(p.sync.finish_min)} min` : ''}.</div>` : '';
+    const usage = p.total
+      ? `${fmtBytes(p.used)} usados de ${fmtBytes(p.total)} (${nf0.format((p.used / p.total) * 100)}%)`
+      : `${fmtBytes(p.size)} (sem ponto de montagem)`;
+    const poolBtn = p.mountpoint
+      ? `<button type="button" class="btn primary" id="pool-open-files">Abrir arquivos desta pool</button>`
+      : `<span class="muted">Esta pool não tem ponto de montagem no sistema.</span>`;
+    const body = openModal({
+      title: `Pool ${p.name}`,
+      subtitle: `${p.type_label}, ${levelLabel(p)}`,
+      wide: true,
+      html: `
+        ${kv([
+          ['Estado', `<span class="state ${esc(p.state)}">${esc(poolStateText(p))}</span>`],
+          ['Capacidade', usage],
+          p.mountpoint ? ['Montada em', esc(p.mountpoint)] : null,
+          ['Discos', plural(members.length, 'disco', 'discos')],
+        ])}
+        ${sync}
+        <div class="table-wrap"><table class="tbl"><thead><tr><th>Disco</th><th>Tipo</th><th>Modelo</th><th class="r">Tamanho</th><th>Grupo</th><th>Situação</th></tr></thead><tbody>${rows}</tbody></table></div>
+        <div class="toolbar">${poolBtn}</div>`,
+    });
+    const openBtn = $('#pool-open-files', body);
+    if (openBtn) {
+      openBtn.addEventListener('click', () => {
+        closeModal();
+        location.hash = `#/files?path=${encodeURIComponent(p.mountpoint)}`;
+      });
+    }
+  }
+
+  // ------------------------------------------------------------------------
+  // Configurações e telas das próximas fases
+  // ------------------------------------------------------------------------
+  async function viewSettings(root) {
+    root.innerHTML = '<div class="skeleton"></div>';
+    let data;
+    try { data = await api('/api/settings'); } catch (e) { root.innerHTML = `<div class="note warn">${esc(e.message)}</div>`; return; }
+    const { settings, power } = data;
+    root.innerHTML = `
+      <section class="panel">
+        <h2>Aparência</h2>
+        <div class="theme-picks">${THEMES.map((t) => `<button type="button" class="theme-pick" data-t="${t.id}" aria-pressed="${currentTheme() === t.id}"><span class="swatch"></span><b>${t.label}</b></button>`).join('')}</div>
+      </section>
+      <section class="panel">
+        <h2>Cor principal</h2>
+        <p class="muted">Fica salva no usuário <b>${esc(store.user)}</b> e vale em qualquer navegador ou celular em que você entrar.</p>
+        <div class="accent-picks" role="group" aria-label="Cor principal">
+          ${ACCENTS.map((a) => `<button type="button" class="accent-btn" data-accent="${a.hex}" style="--sw:${a.hex}" aria-label="${a.label}" title="${a.label}"></button>`).join('')}
+          <label class="accent-custom" title="Escolher outra cor"><input type="color" id="s-accent" value="#4aa8ff" aria-label="Outra cor"><span>Outra cor</span></label>
+          <button type="button" class="btn ghost" id="s-accent-reset">Voltar ao padrão</button>
+        </div>
+      </section>
+      <section class="panel">
+        <h2>Consumo em watts</h2>
+        <p>Fonte atual: <b>${esc(power ? power.label : 'ainda medindo')}</b></p>
+        <p class="muted">Quando o servidor não tem sensor de potência, o painel estima o consumo pela carga da CPU: o consumo em repouso mais a diferença até o máximo, proporcional ao uso.</p>
+        <div class="fields">
+          <label class="field">Consumo em repouso (W)<input type="number" id="s-idle" min="0" step="0.5"></label>
+          <label class="field">Consumo com a CPU a 100% (W)<input type="number" id="s-max" min="1" step="0.5"></label>
+        </div>
+      </section>
+      <section class="panel">
+        <h2>Rede</h2>
+        <label><input type="checkbox" id="s-dns"> Mostrar o nome do host nos destinos (DNS reverso)</label>
+      </section>
+      <button type="button" class="btn primary" id="s-save">Salvar configurações</button>`;
+    $('#s-idle', root).value = settings.power_idle_w;
+    $('#s-max', root).value = settings.power_max_w;
+    $('#s-dns', root).checked = settings.resolve_dns;
+    onActivate(root, '.theme-pick', (el) => setTheme(el.dataset.t));
+
+    const markAccent = () => {
+      $$('.accent-btn', root).forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.accent === store.accent)));
+      $('#s-accent', root).value = store.accent || '#4aa8ff';
+    };
+    const saveAccent = async (hex) => {
+      const before = store.accent;
+      applyAccent(hex);
+      markAccent();
+      try {
+        await api('/api/preferences', { method: 'POST', body: JSON.stringify({ accent: hex }) });
+        toast(hex ? 'Cor salva no seu usuário' : 'Cor padrão restaurada');
+      } catch (e) {
+        applyAccent(before);
+        markAccent();
+        toast(e.message, true);
+      }
+    };
+    markAccent();
+    onActivate(root, '.accent-btn', (el) => saveAccent(el.dataset.accent));
+    $('#s-accent', root).addEventListener('input', (e) => { applyAccent(e.target.value); $$('.accent-btn', root).forEach((b) => b.setAttribute('aria-pressed', 'false')); });
+    $('#s-accent', root).addEventListener('change', (e) => saveAccent(e.target.value));
+    $('#s-accent-reset', root).addEventListener('click', () => saveAccent(null));
+    $('#s-save', root).addEventListener('click', async () => {
+      try {
+        await api('/api/settings', {
+          method: 'POST',
+          body: JSON.stringify({
+            power_idle_w: Number($('#s-idle', root).value),
+            power_max_w: Number($('#s-max', root).value),
+            resolve_dns: $('#s-dns', root).checked,
+          }),
+        });
+        toast('Configurações salvas');
+      } catch (e) { toast(e.message, true); }
+    });
+  }
+
+  // ------------------------------------------------------------------------
+  // Gerenciador de arquivos (local, pools, SMB/FTP e transferências em 2º plano)
+  // ------------------------------------------------------------------------
+  function viewFiles(root, params) {
+    let cwd = (params && params.get('path')) || store.home || '/';
+    let entries = [];
+    let selected = new Set();
+    let clipboard = null; // {items: [...paths], op: 'copy'|'move'}
+    let placesData = { home: store.home || '/', pools: [], disks: [], mounts: [] };
+    let uploads = [];
+    let serverJobs = [];
+    let xferOpen = false;
+    let xferTimer = null;
+
+    root.innerHTML = `
+      <div class="fm-layout">
+        <aside class="fm-sidebar" id="fm-sidebar" aria-label="Locais e montagens">
+          <div>
+            <div class="fm-side-head"><span class="fm-sidebar-title">Locais</span></div>
+            <ul class="fm-places" id="fm-places-sys"></ul>
+          </div>
+          <div>
+            <div class="fm-side-head"><span class="fm-sidebar-title">Pools e discos</span></div>
+            <ul class="fm-places" id="fm-places-disks"></ul>
+          </div>
+          <div>
+            <div class="fm-side-head">
+              <span class="fm-sidebar-title">Rede (SMB / FTP)</span>
+              <button type="button" class="fm-side-add" id="fm-add-mount" title="Montar SMB ou FTP">+ Montar</button>
+            </div>
+            <ul class="fm-places" id="fm-places-mounts"></ul>
+          </div>
+        </aside>
+        <div class="fm-main">
+          <div class="fm-toolbar">
+            <button type="button" class="fm-btn fm-sidebar-toggle" id="fm-sidebar-btn" title="Locais e rede" aria-label="Abrir locais">
+              <svg viewBox="0 0 20 20"><path d="M3 5h14M3 10h14M3 15h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            </button>
+            <button type="button" class="fm-btn" id="fm-up" title="Pasta pai" aria-label="Subir um nível">
+              <svg viewBox="0 0 20 20"><path d="M10 15V5M5 10l5-5 5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <div class="fm-path-box">
+              <input type="text" class="fm-path-input" id="fm-path-input" spellcheck="false" aria-label="Caminho atual"/>
+            </div>
+            <button type="button" class="fm-btn" id="fm-refresh" title="Atualizar" aria-label="Atualizar pasta">↻</button>
+            <div class="fm-toolbar-sep"></div>
+            <button type="button" class="fm-btn" id="fm-mkdir" title="Nova pasta" aria-label="Nova pasta">
+              <svg viewBox="0 0 20 20"><path d="M3 5a2 2 0 0 1 2-2h3l2 2h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM10 9v4M8 11h4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <label class="fm-btn" title="Enviar arquivos" aria-label="Enviar arquivos">
+              <svg viewBox="0 0 20 20"><path d="M10 14V4M5 9l5-5 5 5M4 16h12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <input type="file" id="fm-upload-input" multiple hidden>
+            </label>
+            <button type="button" class="fm-btn" id="fm-paste" title="Colar aqui (roda no servidor)" hidden>Colar</button>
+            <button type="button" class="fm-btn" id="fm-xfer-btn" title="Transferências no servidor">
+              Transferências <span class="fm-badge-count" id="fm-xfer-badge" hidden>0</span>
+            </button>
+            <span class="fm-status" id="fm-status"></span>
+          </div>
+          <div class="fm-sel-bar" id="fm-sel-bar" hidden>
+            <span id="fm-sel-count"></span>
+            <button type="button" class="fm-btn-sm" id="fm-sel-copy">Copiar</button>
+            <button type="button" class="fm-btn-sm" id="fm-sel-cut">Recortar</button>
+            <button type="button" class="fm-btn-sm primary" id="fm-sel-move-to">Mover / Copiar para…</button>
+            <button type="button" class="fm-btn-sm danger" id="fm-sel-del">Excluir</button>
+            <button type="button" class="fm-btn-sm" id="fm-sel-clear" aria-label="Limpar seleção">✕</button>
+          </div>
+          <div class="fm-entries" id="fm-entries" role="grid" aria-label="Arquivos e pastas">
+            <div class="fm-loading">Carregando…</div>
+          </div>
+          <div class="fm-transfers" id="fm-transfers" hidden>
+            <div class="fm-transfers-head">
+              <span class="fm-transfers-title">Transferências (continuam no servidor mesmo se você fechar o navegador)</span>
+              <button type="button" class="fm-btn-sm" id="fm-xfer-clear">Limpar concluídas</button>
+            </div>
+            <ul id="fm-transfer-list"></ul>
+          </div>
+        </div>
+      </div>`;
+
+    const sidebarEl = $('#fm-sidebar', root);
+    const entriesEl = $('#fm-entries', root);
+    const pathInput = $('#fm-path-input', root);
+    const statusEl = $('#fm-status', root);
+    const selBar = $('#fm-sel-bar', root);
+    const selCount = $('#fm-sel-count', root);
+    const pasteBtn = $('#fm-paste', root);
+    const xferBtn = $('#fm-xfer-btn', root);
+    const xferBadge = $('#fm-xfer-badge', root);
+    const transfersEl = $('#fm-transfers', root);
+    const transferList = $('#fm-transfer-list', root);
+
+    const placeIco = {
+      home: '<svg viewBox="0 0 20 20"><circle cx="10" cy="7" r="3.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M3 18c0-3.9 3.1-7 7-7s7 3.1 7 7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
+      root: '<svg viewBox="0 0 20 20"><path d="M2 10L10 2l8 8v8H13v-5H7v5H2z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>',
+      dir: '<svg viewBox="0 0 20 20"><path d="M3 5a2 2 0 0 1 2-2h3l2 2h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>',
+      pool: '<svg viewBox="0 0 20 20"><ellipse cx="10" cy="5.5" rx="6.5" ry="2.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M3.5 5.5v9c0 1.4 2.9 2.5 6.5 2.5s6.5-1.1 6.5-2.5v-9M3.5 10c0 1.4 2.9 2.5 6.5 2.5s6.5-1.1 6.5-2.5" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>',
+      net: '<svg viewBox="0 0 20 20"><rect x="3" y="3" width="14" height="5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/><rect x="3" y="10" width="14" height="5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10 15v3M5 18h10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+    };
+
+    function markActivePlace() {
+      $$('.fm-place', root).forEach((b) => b.classList.toggle('active', b.dataset.path === cwd));
+    }
+
+    async function loadPlaces() {
+      try {
+        placesData = await api('/api/files/places');
+      } catch {
+        return;
+      }
+      const sysPlaces = [
+        { name: 'Pasta pessoal', path: placesData.home || '/', ico: placeIco.home },
+        { name: 'Raiz /', path: '/', ico: placeIco.root },
+        { name: '/mnt', path: '/mnt', ico: placeIco.dir },
+        { name: '/media', path: '/media', ico: placeIco.dir },
+        { name: '/srv', path: '/srv', ico: placeIco.dir },
+        { name: '/var', path: '/var', ico: placeIco.dir },
+        { name: '/etc', path: '/etc', ico: placeIco.dir },
+        { name: '/tmp', path: '/tmp', ico: placeIco.dir },
+      ];
+      $('#fm-places-sys', root).innerHTML = sysPlaces.map((p) =>
+        `<li><button type="button" class="fm-place" data-path="${esc(p.path)}">${p.ico}<span>${esc(p.name)}</span></button></li>`
+      ).join('');
+
+      const diskItems = [
+        ...(placesData.pools || []).map((p) => ({ name: p.name, sub: p.level, path: p.path })),
+        ...(placesData.disks || []).map((d) => ({ name: d.name, sub: d.kind, path: d.path })),
+      ];
+      $('#fm-places-disks', root).innerHTML = diskItems.length
+        ? diskItems.map((d) =>
+          `<li><button type="button" class="fm-place" data-path="${esc(d.path)}" title="${esc(d.path)}">${placeIco.pool}<span>${esc(d.name)}</span><small>${esc(d.sub || '')}</small></button></li>`
+        ).join('')
+        : '<li class="fm-empty-side">Nenhuma pool montada</li>';
+
+      const mounts = placesData.mounts || [];
+      $('#fm-places-mounts', root).innerHTML = mounts.length
+        ? mounts.map((m) => `
+          <li class="fm-place-row">
+            <button type="button" class="fm-place" data-path="${esc(m.path)}" data-mount-id="${esc(m.id)}" data-mounted="${m.mounted}" title="${esc(m.source)}">
+              ${placeIco.net}<span>${esc(m.name)}</span><small>${esc(m.kind.toUpperCase())}</small>
+            </button>
+            ${m.external ? '' : `<button type="button" class="fm-mount-del" data-unmount="${esc(m.id)}" title="Desmontar / remover" aria-label="Remover ${esc(m.name)}">✕</button>`}
+          </li>`).join('')
+        : '<li class="fm-empty-side">Nenhum SMB/FTP montado</li>';
+
+      markActivePlace();
+    }
+
+    async function navigate(path) {
+      cwd = path;
+      pathInput.value = path;
+      selected.clear();
+      updateSelBar();
+      sidebarEl.classList.remove('open');
+      markActivePlace();
+      entriesEl.innerHTML = '<div class="fm-loading">Carregando…</div>';
+
+      try {
+        const data = await api(`/api/files/list?path=${encodeURIComponent(path)}`);
+        if (data.error) {
+          entriesEl.innerHTML = `<div class="fm-err">${esc(data.error)}</div>`;
+          setText(statusEl, '');
+          return;
+        }
+        cwd = data.path || path;
+        pathInput.value = cwd;
+        markActivePlace();
+        entries = data.entries || [];
+        renderEntries();
+        setText(statusEl, plural(entries.length, 'item', 'itens'));
+      } catch (e) {
+        entriesEl.innerHTML = `<div class="fm-err">${esc(e.message)}</div>`;
+      }
+    }
+
+    function fileIcon(e) {
+      if (e.is_dir) return '<svg viewBox="0 0 20 20"><path d="M3 5a2 2 0 0 1 2-2h3l2 2h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" fill="currentColor" opacity=".22" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>';
+      const m = e.mime || '';
+      if (m.startsWith('image/')) return '<svg viewBox="0 0 20 20"><rect x="2" y="4" width="16" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="7" cy="8.5" r="1.5" fill="currentColor"/><path d="M2 14l4-4 3 3 3-4 4 5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>';
+      if (m.startsWith('video/')) return '<svg viewBox="0 0 20 20"><rect x="2" y="4" width="12" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M14 8l4-2v8l-4-2z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>';
+      if (m.startsWith('audio/')) return '<svg viewBox="0 0 20 20"><path d="M9 15a4 4 0 1 1 0-8v8zm0-8V5l7 2v2l-7 2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>';
+      if (m === 'application/pdf') return '<svg viewBox="0 0 20 20"><rect x="3" y="2" width="14" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M6 8h8M6 11h8M6 14h5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
+      return '<svg viewBox="0 0 20 20"><path d="M4 2h8l4 4v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M12 2v4h4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>';
+    }
+
+    function renderEntries() {
+      if (!entries.length) {
+        entriesEl.innerHTML = '<div class="fm-empty">Pasta vazia</div>';
+        return;
+      }
+      entriesEl.innerHTML = entries.map((e) => {
+        const size = e.is_dir ? '' : fmtBytes(e.size);
+        const mtime = e.mtime ? new Date(e.mtime * 1000).toLocaleString('pt-BR') : '';
+        const sel = selected.has(e.path);
+        return `<div class="fm-row${sel ? ' sel' : ''}" role="row" data-path="${esc(e.path)}" data-isdir="${e.is_dir}" tabindex="0"
+                     aria-label="${esc(e.name)}${e.is_dir ? ', pasta' : ''}" data-name="${esc(e.name)}">
+          <div class="fm-check"><input type="checkbox" aria-label="Selecionar ${esc(e.name)}" ${sel ? 'checked' : ''}></div>
+          <div class="fm-icon">${fileIcon(e)}</div>
+          <div class="fm-name">${esc(e.name)}${e.is_link ? ' <span class="fm-link-badge">↗</span>' : ''}</div>
+          <div class="fm-size">${size}</div>
+          <div class="fm-mtime">${mtime}</div>
+          <div class="fm-actions">
+            ${!e.is_dir ? `<button type="button" class="fm-action-btn" data-action="download" title="Baixar">↓</button>` : ''}
+            ${!e.is_dir && e.viewable ? `<button type="button" class="fm-action-btn" data-action="view" title="Visualizar">👁</button>` : ''}
+            <button type="button" class="fm-action-btn" data-action="moveto" title="Mover ou copiar para…">⇄</button>
+            <button type="button" class="fm-action-btn" data-action="rename" title="Renomear">✎</button>
+            <button type="button" class="fm-action-btn danger" data-action="delete" title="Excluir">✕</button>
+          </div>
+        </div>`;
+      }).join('');
+
+      $$('.fm-check input', entriesEl).forEach((cb) => {
+        cb.addEventListener('change', (ev) => {
+          ev.stopPropagation();
+          const row = cb.closest('.fm-row');
+          const p = row.dataset.path;
+          if (cb.checked) selected.add(p); else selected.delete(p);
+          row.classList.toggle('sel', cb.checked);
+          updateSelBar();
+        });
+      });
+    }
+
+    function updateSelBar() {
+      const n = selected.size;
+      selBar.hidden = n === 0;
+      setText(selCount, `${n} ${n === 1 ? 'selecionado' : 'selecionados'}`);
+      pasteBtn.hidden = !clipboard;
+      if (clipboard) pasteBtn.textContent = `Colar (${clipboard.items.length})`;
+    }
+
+    // ---- Cliques na lista ----
+    entriesEl.addEventListener('click', (e) => {
+      sidebarEl.classList.remove('open');
+      const btn = e.target.closest('[data-action]');
+      if (btn) { e.stopPropagation(); handleAction(btn.dataset.action, btn.closest('.fm-row')); return; }
+      const row = e.target.closest('.fm-row');
+      if (!row || e.target.closest('.fm-check') || e.target.closest('.fm-actions')) return;
+      if (row.dataset.isdir === 'true') navigate(row.dataset.path);
+      else openFilePreview(row.dataset.path, row.dataset.name);
+    });
+    entriesEl.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      const row = e.target.closest('.fm-row');
+      if (!row || e.target !== row) return;
+      e.preventDefault();
+      if (row.dataset.isdir === 'true') navigate(row.dataset.path);
+      else openFilePreview(row.dataset.path, row.dataset.name);
+    });
+
+    async function handleAction(action, row) {
+      const path = row?.dataset.path;
+      const name = row?.dataset.name;
+      if (action === 'download') {
+        const a = document.createElement('a');
+        a.href = `/api/files/download?path=${encodeURIComponent(path)}`;
+        a.download = name;
+        a.click();
+      } else if (action === 'view') {
+        openFilePreview(path, name);
+      } else if (action === 'moveto') {
+        openTransferModal([path]);
+      } else if (action === 'rename') {
+        const newName = prompt(`Renomear "${name}" para:`, name);
+        if (!newName || newName === name) return;
+        try {
+          await api('/api/files/rename', { method: 'POST', body: JSON.stringify({ path, new_name: newName }) });
+          toast('Renomeado.');
+          navigate(cwd);
+        } catch (err) { toast(err.message, true); }
+      } else if (action === 'delete') {
+        if (!confirm(`Excluir "${name}"? Isso não pode ser desfeito.`)) return;
+        try {
+          await api('/api/files/delete', { method: 'POST', body: JSON.stringify({ path }) });
+          toast('Excluído.');
+          navigate(cwd);
+        } catch (err) { toast(err.message, true); }
+      }
+    }
+
+    // ---- Transferências em segundo plano no servidor ----
+    async function enqueueTransfer(op, sources, dstDir) {
+      try {
+        await api('/api/transfers', {
+          method: 'POST',
+          body: JSON.stringify({ op, sources, dst_dir: dstDir }),
+        });
+        toast(op === 'move' ? 'Movimentação iniciada no servidor.' : 'Cópia iniciada no servidor.');
+        xferOpen = true;
+        transfersEl.hidden = false;
+        xferBtn.classList.add('active');
+        refreshTransfers();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    }
+
+    function openTransferModal(sources, defaultOp = 'move') {
+      const dests = [
+        { label: 'Pasta pessoal', path: placesData.home || '/' },
+        ...(placesData.pools || []).map((p) => ({ label: `Pool ${p.name} (${p.level})`, path: p.path })),
+        ...(placesData.disks || []).map((d) => ({ label: `Disco ${d.name}`, path: d.path })),
+        ...(placesData.mounts || []).map((m) => ({ label: `${m.name} (${m.kind.toUpperCase()})`, path: m.path })),
+      ];
+      const body = openModal({
+        title: `Transferir ${plural(sources.length, 'item', 'itens')}`,
+        subtitle: 'A transferência acontece direto no servidor e continua mesmo se você fechar o navegador.',
+        html: `
+          <div class="fields">
+            <label class="field">Operação
+              <select id="xf-op">
+                <option value="move"${defaultOp === 'move' ? ' selected' : ''}>Mover (apaga da origem após copiar)</option>
+                <option value="copy"${defaultOp === 'copy' ? ' selected' : ''}>Copiar (mantém na origem)</option>
+              </select>
+            </label>
+            <label class="field">Caminho de destino
+              <input type="text" id="xf-dst" value="${esc(cwd)}" spellcheck="false">
+            </label>
+          </div>
+          <div>
+            <p class="muted" style="margin-bottom:8px;">Ou escolha um destino rápido:</p>
+            <div class="fm-dest-list">
+              ${dests.map((d) => `<button type="button" class="fm-dest-pick" data-dst="${esc(d.path)}"><span>${esc(d.label)}</span><span class="muted">${esc(d.path)}</span></button>`).join('')}
+            </div>
+          </div>
+          <div class="toolbar">
+            <button type="button" class="btn primary" id="xf-go">Iniciar no servidor</button>
+          </div>`,
+      });
+      $$('.fm-dest-pick', body).forEach((b) => {
+        b.addEventListener('click', () => { $('#xf-dst', body).value = b.dataset.dst; });
+      });
+      $('#xf-go', body).addEventListener('click', async () => {
+        const op = $('#xf-op', body).value;
+        const dst = $('#xf-dst', body).value.trim();
+        if (!dst) return;
+        closeModal();
+        await enqueueTransfer(op, sources, dst);
+      });
+    }
+
+    let prevRunningIds = new Set();
+    async function refreshTransfers() {
+      try {
+        const data = await api('/api/transfers');
+        serverJobs = data.jobs || [];
+      } catch {
+        return;
+      }
+      const running = serverJobs.filter((j) => j.status === 'running' || j.status === 'queued');
+      const runningIds = new Set(running.map((j) => j.id));
+      const finishedOne = [...prevRunningIds].some((id) => !runningIds.has(id));
+      prevRunningIds = runningIds;
+      if (finishedOne) navigate(cwd);
+
+      const activeCount = running.length + uploads.length;
+      xferBadge.hidden = activeCount === 0;
+      setText(xferBadge, String(activeCount));
+      if (activeCount > 0 && !xferOpen) {
+        // Abre automaticamente enquanto houver tarefa ativa
+        transfersEl.hidden = false;
+      }
+      renderTransfers();
+    }
+
+    const JOB_STATUS = { queued: 'Na fila', running: 'Em andamento', done: 'Concluída', error: 'Erro', cancelled: 'Cancelada' };
+    function renderTransfers() {
+      const upHtml = uploads.map((u) => `
+        <li class="fm-transfer ${u.state}">
+          <div class="fm-tf-top">
+            <span class="fm-tf-name">↑ Enviando: ${esc(u.name)}</span>
+            <span class="fm-tf-pct">${esc(u.label)}</span>
+          </div>
+          <div class="fm-tf-bar"><i style="width:${u.pct}%"></i></div>
+        </li>`).join('');
+
+      const jobHtml = serverJobs.map((j) => {
+        const pct = j.bytes_total > 0 ? Math.min(100, Math.round((j.bytes_done / j.bytes_total) * 100)) : (j.status === 'done' ? 100 : 0);
+        const cls = j.status === 'done' ? 'done' : (j.status === 'error' || j.status === 'cancelled') ? 'err' : '';
+        const opLabel = j.op === 'move' ? '⇄ Mover' : '⧉ Copiar';
+        const speed = j.speed_bps ? ` · ${fmtRate(j.speed_bps)}` : '';
+        const progressText = j.bytes_total ? `${fmtBytes(j.bytes_done)} / ${fmtBytes(j.bytes_total)} (${pct}%)${speed}` : (JOB_STATUS[j.status] || j.status);
+        const active = j.status === 'running' || j.status === 'queued';
+        return `
+          <li class="fm-transfer ${cls}">
+            <div class="fm-tf-top">
+              <span class="fm-tf-name">${opLabel}: ${esc(j.label)} → ${esc(j.dst_dir)}</span>
+              <span class="fm-tf-pct">${esc(j.status === 'error' ? (j.error || 'Erro') : (JOB_STATUS[j.status] || j.status))}</span>
+              ${active ? `<button type="button" class="fm-btn-sm danger" data-cancel-job="${esc(j.id)}">Cancelar</button>` : ''}
+            </div>
+            <div class="fm-tf-meta">
+              <span>${esc(j.current_file || '')}</span>
+              <span>${esc(progressText)}</span>
+            </div>
+            <div class="fm-tf-bar"><i style="width:${pct}%"></i></div>
+          </li>`;
+      }).join('');
+
+      transferList.innerHTML = upHtml + jobHtml || '<li class="muted" style="font-size:13px;">Nenhuma transferência no momento.</li>';
+      $$('[data-cancel-job]', transferList).forEach((b) => {
+        b.addEventListener('click', async () => {
+          try { await api(`/api/transfers/${encodeURIComponent(b.dataset.cancelJob)}/cancel`, { method: 'POST' }); refreshTransfers(); }
+          catch (err) { toast(err.message, true); }
+        });
+      });
+    }
+
+    xferBtn.addEventListener('click', () => {
+      xferOpen = !xferOpen;
+      transfersEl.hidden = !xferOpen;
+      xferBtn.classList.toggle('active', xferOpen);
+      if (xferOpen) refreshTransfers();
+    });
+    $('#fm-xfer-clear', root).addEventListener('click', async () => {
+      uploads = uploads.filter((u) => u.state === '');
+      try { await api('/api/transfers', { method: 'DELETE' }); } catch { /* ignora */ }
+      refreshTransfers();
+    });
+
+    // ---- Montar SMB / FTP ----
+    function openMountModal() {
+      const body = openModal({
+        title: 'Montar compartilhamento de rede',
+        subtitle: 'Acesse pastas de outros servidores via SMB (Windows/Samba) ou FTP.',
+        html: `
+          <div class="fields">
+            <label class="field">Protocolo
+              <select id="m-kind">
+                <option value="smb">SMB / CIFS (Samba / Windows)</option>
+                <option value="ftp">FTP / FTPS</option>
+              </select>
+            </label>
+            <label class="field">Nome exibido
+              <input type="text" id="m-name" placeholder="Ex.: NAS da sala">
+            </label>
+            <label class="field">Servidor (IP ou host)
+              <input type="text" id="m-host" placeholder="192.168.1.50" required>
+            </label>
+            <label class="field" id="m-share-wrap">Compartilhamento
+              <input type="text" id="m-share" placeholder="dados">
+            </label>
+            <label class="field">Porta (opcional)
+              <input type="number" id="m-port" placeholder="445">
+            </label>
+            <label class="field">Usuário
+              <input type="text" id="m-user" placeholder="usuario">
+            </label>
+            <label class="field">Senha
+              <input type="password" id="m-pass" placeholder="••••••••">
+            </label>
+            <label class="field" id="m-domain-wrap">Domínio / Workgroup (opcional)
+              <input type="text" id="m-domain" placeholder="WORKGROUP">
+            </label>
+            <label class="field" id="m-base-wrap" hidden>Pasta inicial (FTP)
+              <input type="text" id="m-base" value="/">
+            </label>
+          </div>
+          <label id="m-tls-wrap" hidden><input type="checkbox" id="m-tls"> Usar FTPS (TLS explícito)</label>
+          <p class="form-error" id="m-err" role="alert"></p>
+          <div class="toolbar">
+            <button type="button" class="btn primary" id="m-submit">Conectar e montar</button>
+          </div>`,
+      });
+      const kindEl = $('#m-kind', body);
+      const syncFields = () => {
+        const isFtp = kindEl.value === 'ftp';
+        $('#m-share-wrap', body).hidden = isFtp;
+        $('#m-domain-wrap', body).hidden = isFtp;
+        $('#m-base-wrap', body).hidden = !isFtp;
+        $('#m-tls-wrap', body).hidden = !isFtp;
+        $('#m-port', body).placeholder = isFtp ? '21' : '445';
+      };
+      kindEl.addEventListener('change', syncFields);
+      syncFields();
+
+      $('#m-submit', body).addEventListener('click', async () => {
+        const btn = $('#m-submit', body);
+        const errEl = $('#m-err', body);
+        errEl.textContent = '';
+        btn.disabled = true;
+        try {
+          const res = await api('/api/files/mounts', {
+            method: 'POST',
+            body: JSON.stringify({
+              kind: kindEl.value,
+              name: $('#m-name', body).value,
+              host: $('#m-host', body).value,
+              share: $('#m-share', body).value,
+              port: $('#m-port', body).value ? Number($('#m-port', body).value) : null,
+              username: $('#m-user', body).value,
+              password: $('#m-pass', body).value,
+              domain: $('#m-domain', body).value,
+              tls: $('#m-tls', body).checked,
+              base_path: $('#m-base', body).value || '/',
+            }),
+          });
+          closeModal();
+          toast('Compartilhamento montado!');
+          await loadPlaces();
+          if (res.mount && res.mount.path) navigate(res.mount.path);
+        } catch (err) {
+          errEl.textContent = err.message;
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
+
+    // ---- Barra de seleção & clipboard ----
+    $('#fm-sel-copy', root).addEventListener('click', () => {
+      clipboard = { items: [...selected], op: 'copy' };
+      toast(`${clipboard.items.length} item(s) na área de transferência.`);
+      updateSelBar();
+    });
+    $('#fm-sel-cut', root).addEventListener('click', () => {
+      clipboard = { items: [...selected], op: 'move' };
+      toast(`${clipboard.items.length} item(s) prontos para mover.`);
+      updateSelBar();
+    });
+    $('#fm-sel-move-to', root).addEventListener('click', () => openTransferModal([...selected]));
+    $('#fm-sel-del', root).addEventListener('click', async () => {
+      if (!confirm(`Excluir ${selected.size} item(s)? Isso não pode ser desfeito.`)) return;
+      for (const p of selected) {
+        try { await api('/api/files/delete', { method: 'POST', body: JSON.stringify({ path: p }) }); }
+        catch (e) { toast(e.message, true); }
+      }
+      selected.clear();
+      updateSelBar();
+      toast('Itens excluídos.');
+      navigate(cwd);
+    });
+    $('#fm-sel-clear', root).addEventListener('click', () => {
+      selected.clear();
+      updateSelBar();
+      renderEntries();
+    });
+
+    pasteBtn.addEventListener('click', async () => {
+      if (!clipboard) return;
+      const { op, items } = clipboard;
+      clipboard = null;
+      updateSelBar();
+      await enqueueTransfer(op, items, cwd);
+    });
+
+    // ---- Controles da barra e sidebar ----
+    $('#fm-sidebar-btn', root).addEventListener('click', () => sidebarEl.classList.toggle('open'));
+    $('#fm-add-mount', root).addEventListener('click', openMountModal);
+    $('#fm-refresh', root).addEventListener('click', () => navigate(cwd));
+    $('#fm-mkdir', root).addEventListener('click', async () => {
+      const name = prompt('Nome da nova pasta:');
+      if (!name) return;
+      try {
+        await api('/api/files/mkdir', { method: 'POST', body: JSON.stringify({ path: cwd, name }) });
+        toast('Pasta criada.');
+        navigate(cwd);
+      } catch (e) { toast(e.message, true); }
+    });
+    $('#fm-up', root).addEventListener('click', () => {
+      if (cwd.startsWith('ftp://')) {
+        const rest = cwd.slice(6);
+        const slash = rest.indexOf('/');
+        if (slash === -1) return;
+        const id = rest.slice(0, slash);
+        const rel = rest.slice(slash).replace(/\/+$/, '');
+        const parent = rel.replace(/\/[^/]+$/, '') || '/';
+        navigate(`ftp://${id}${parent}`);
+        return;
+      }
+      navigate(cwd === '/' ? '/' : cwd.replace(/\/+$/, '').replace(/\/[^/]+$/, '') || '/');
+    });
+    pathInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') navigate(pathInput.value.trim() || '/');
+    });
+
+    sidebarEl.addEventListener('click', async (e) => {
+      const delBtn = e.target.closest('[data-unmount]');
+      if (delBtn) {
+        e.stopPropagation();
+        const id = delBtn.dataset.unmount;
+        if (!confirm('Desmontar e remover este compartilhamento?')) return;
+        try {
+          await api(`/api/files/mounts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+          toast('Compartilhamento removido.');
+          loadPlaces();
+        } catch (err) { toast(err.message, true); }
+        return;
+      }
+      const placeBtn = e.target.closest('.fm-place');
+      if (placeBtn) {
+        if (placeBtn.dataset.mountId && placeBtn.dataset.mounted === 'false') {
+          try {
+            await api(`/api/files/mounts/${encodeURIComponent(placeBtn.dataset.mountId)}/remount`, { method: 'POST' });
+            await loadPlaces();
+          } catch (err) { toast(err.message, true); return; }
+        }
+        navigate(placeBtn.dataset.path);
+      }
+    });
+
+    // ---- Upload ----
+    const uploadInput = $('#fm-upload-input', root);
+    async function runUploads(fileList) {
+      const files = [...fileList];
+      if (!files.length) return;
+      xferOpen = true;
+      transfersEl.hidden = false;
+      xferBtn.classList.add('active');
+      for (const file of files) {
+        const rec = { name: file.name, pct: 0, label: '0%', state: '' };
+        uploads.unshift(rec);
+        renderTransfers();
+        try {
+          await uploadFile(file, cwd, (pct) => {
+            rec.pct = pct;
+            rec.label = `${pct}%`;
+            renderTransfers();
+          });
+          rec.pct = 100;
+          rec.label = '✓';
+          rec.state = 'done';
+          renderTransfers();
+          toast(`${file.name} enviado.`);
+        } catch (err) {
+          rec.label = '✕';
+          rec.state = 'err';
+          renderTransfers();
+          toast(`${file.name}: ${err.message}`, true);
+        }
+      }
+      navigate(cwd);
+    }
+    uploadInput.addEventListener('change', async () => {
+      await runUploads(uploadInput.files);
+      uploadInput.value = '';
+    });
+
+    // Drag-and-drop upload
+    entriesEl.addEventListener('dragover', (e) => { e.preventDefault(); });
+    entriesEl.addEventListener('drop', (e) => {
+      e.preventDefault();
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) runUploads(e.dataTransfer.files);
+    });
+
+    function uploadFile(file, dir, onProgress) {
+      return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        const form = new FormData();
+        form.append('file', file);
+        xhr.open('POST', `/api/files/upload?path=${encodeURIComponent(dir)}`);
+        xhr.withCredentials = true;
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable) onProgress(Math.round((ev.loaded / ev.total) * 100));
+        };
+        xhr.onload = () => {
+          if (xhr.status >= 200 && xhr.status < 300) resolve();
+          else {
+            try { reject(new Error(JSON.parse(xhr.responseText).detail || `Erro ${xhr.status}`)); }
+            catch { reject(new Error(`Erro ${xhr.status}`)); }
+          }
+        };
+        xhr.onerror = () => reject(new Error('Falha na rede'));
+        xhr.send(form);
+      });
+    }
+
+    // ---- Preview de arquivo ----
+    function openFilePreview(path, name) {
+      const mime = (entries.find((e) => e.path === path) || {}).mime || '';
+      const viewUrl = `/api/files/view?path=${encodeURIComponent(path)}`;
+      const isText = mime.startsWith('text/') || mime === 'application/json' || mime === 'application/xml' || mime === 'application/javascript';
+      let content;
+      if (mime.startsWith('image/')) {
+        content = `<div class="fm-preview-wrap"><img src="${viewUrl}" alt="${esc(name)}" style="max-width:100%;max-height:70vh;border-radius:8px;"></div>`;
+      } else if (mime.startsWith('video/')) {
+        content = `<div class="fm-preview-wrap"><video controls style="max-width:100%;max-height:70vh;"><source src="${viewUrl}"></video></div>`;
+      } else if (mime.startsWith('audio/')) {
+        content = `<div class="fm-preview-wrap"><audio controls><source src="${viewUrl}"></audio></div>`;
+      } else if (mime === 'application/pdf') {
+        content = `<iframe src="${viewUrl}" style="width:100%;height:70vh;border:0;border-radius:8px;"></iframe>`;
+      } else if (isText) {
+        content = '<pre class="fm-code-preview" id="fm-code-pre">Carregando…</pre>';
+      } else {
+        content = '<div class="fm-preview-wrap muted">Este tipo de arquivo não pode ser visualizado no navegador.</div>';
+      }
+      openModal({
+        title: name,
+        subtitle: mime || 'arquivo',
+        wide: true,
+        html: `${content}
+          <div class="toolbar">
+            <a class="btn primary" href="/api/files/download?path=${encodeURIComponent(path)}" download="${esc(name)}">Baixar</a>
+            <button type="button" class="btn" id="fm-pv-move">Mover / Copiar para…</button>
+          </div>`,
+      });
+      const pvMove = $('#fm-pv-move');
+      if (pvMove) pvMove.addEventListener('click', () => openTransferModal([path]));
+      if (isText) {
+        fetch(viewUrl, { credentials: 'same-origin' })
+          .then((r) => r.text())
+          .then((txt) => { const el = $('#fm-code-pre'); if (el) el.textContent = txt.slice(0, 1_000_000); })
+          .catch(() => {});
+      }
+    }
+
+    // ---- Inicialização ----
+    loadPlaces();
+    navigate(cwd);
+    refreshTransfers();
+    xferTimer = setInterval(refreshTransfers, 1500);
+    viewCleanup.push(() => {
+      clearInterval(xferTimer);
+      entries = [];
+      selected.clear();
+      clipboard = null;
+    });
+  }
+
+  // ------------------------------------------------------------------------
+  // Terminal (emulador VT100/ANSI em JS puro + múltiplas abas)
+  // ------------------------------------------------------------------------
+  const ANSI_16 = [
+    '#1c2028', '#ff6b7a', '#38d49a', '#ffb64a', '#4aa8ff', '#c678dd', '#36d6c0', '#dbe4f0',
+    '#5c667a', '#ff8e99', '#5ee6b3', '#ffd078', '#7ac2ff', '#dd9ff0', '#6ee8d7', '#ffffff',
+  ];
+  function ansi256Color(n) {
+    if (n < 16) return ANSI_16[n];
+    if (n < 232) {
+      const i = n - 16;
+      const r = Math.floor(i / 36);
+      const g = Math.floor((i % 36) / 6);
+      const b = i % 6;
+      const v = (x) => (x ? x * 40 + 55 : 0);
+      return `rgb(${v(r)},${v(g)},${v(b)})`;
+    }
+    const g = (n - 232) * 10 + 8;
+    return `rgb(${g},${g},${g})`;
+  }
+
+  class AnsiScreen {
+    constructor(cols = 80, rows = 24) {
+      this.cols = cols;
+      this.rows = rows;
+      this.scrollback = [];
+      this.altMode = false;
+      this.savedPrimary = null;
+      this.resetGrid();
+      this.state = 0; // 0=normal, 1=ESC, 2=CSI, 3=OSC
+      this.csi = '';
+      this.oscEsc = false;
+    }
+
+    emptyCell() { return { c: ' ', fg: null, bg: null, b: false, d: false }; }
+    blankRow() { return Array.from({ length: this.cols }, () => this.emptyCell()); }
+
+    resetGrid() {
+      this.grid = Array.from({ length: this.rows }, () => this.blankRow());
+      this.r = 0;
+      this.c = 0;
+      this.savedCursor = [0, 0];
+      this.attr = { fg: null, bg: null, b: false, d: false };
+      this.top = 0;
+      this.bot = this.rows - 1;
+    }
+
+    resize(cols, rows) {
+      cols = Math.max(20, cols);
+      rows = Math.max(6, rows);
+      if (cols === this.cols && rows === this.rows) return;
+      this.cols = cols;
+      this.rows = rows;
+      while (this.grid.length < rows) this.grid.push(this.blankRow());
+      if (this.grid.length > rows) {
+        const extra = this.grid.length - rows;
+        if (!this.altMode) {
+          for (let i = 0; i < extra && this.r >= rows; i += 1) {
+            this.scrollback.push(this.grid.shift());
+            this.r -= 1;
+          }
+        }
+        this.grid.length = rows;
+      }
+      this.grid.forEach((row) => {
+        while (row.length < cols) row.push(this.emptyCell());
+        if (row.length > cols) row.length = cols;
+      });
+      this.r = clamp(this.r, 0, rows - 1);
+      this.c = clamp(this.c, 0, cols - 1);
+      this.top = 0;
+      this.bot = rows - 1;
+    }
+
+    scrollUp(lines = 1) {
+      for (let i = 0; i < lines; i += 1) {
+        const removed = this.grid.splice(this.top, 1)[0];
+        if (!this.altMode && this.top === 0) {
+          this.scrollback.push(removed);
+          if (this.scrollback.length > 800) this.scrollback.shift();
+        }
+        this.grid.splice(this.bot, 0, this.blankRow());
+      }
+    }
+
+    scrollDown(lines = 1) {
+      for (let i = 0; i < lines; i += 1) {
+        this.grid.splice(this.bot, 1);
+        this.grid.splice(this.top, 0, this.blankRow());
+      }
+    }
+
+    lf() {
+      if (this.r === this.bot) this.scrollUp(1);
+      else if (this.r < this.rows - 1) this.r += 1;
+    }
+
+    putChar(ch) {
+      if (this.c >= this.cols) {
+        this.c = 0;
+        this.lf();
+      }
+      this.grid[this.r][this.c] = { c: ch, fg: this.attr.fg, bg: this.attr.bg, b: this.attr.b, d: this.attr.d };
+      this.c += 1;
+    }
+
+    feed(str) {
+      for (let i = 0; i < str.length; i += 1) {
+        const ch = str[i];
+        const code = ch.charCodeAt(0);
+        if (this.state === 3) { // OSC
+          if (code === 7 || (this.oscEsc && ch === '\\')) { this.state = 0; this.oscEsc = false; }
+          else this.oscEsc = (code === 27);
+          continue;
+        }
+        if (this.state === 1) { // ESC
+          if (ch === '[') { this.state = 2; this.csi = ''; }
+          else if (ch === ']') { this.state = 3; this.oscEsc = false; }
+          else if (ch === 'M') { if (this.r === this.top) this.scrollDown(1); else if (this.r > 0) this.r -= 1; this.state = 0; }
+          else if (ch === '7') { this.savedCursor = [this.r, this.c]; this.state = 0; }
+          else if (ch === '8') { [this.r, this.c] = this.savedCursor; this.state = 0; }
+          else if (ch === '(' || ch === ')') { i += 1; this.state = 0; }
+          else this.state = 0;
+          continue;
+        }
+        if (this.state === 2) { // CSI
+          if (code >= 0x40 && code <= 0x7e) {
+            this.execCsi(this.csi, ch);
+            this.state = 0;
+          } else {
+            this.csi += ch;
+          }
+          continue;
+        }
+        if (code === 27) { this.state = 1; }
+        else if (ch === '\r') { this.c = 0; }
+        else if (ch === '\n' || code === 11 || code === 12) { this.lf(); }
+        else if (ch === '\b') { if (this.c > 0) this.c -= 1; }
+        else if (ch === '\t') { this.c = Math.min(this.cols - 1, (Math.floor(this.c / 8) + 1) * 8); }
+        else if (code >= 32) { this.putChar(ch); }
+      }
+    }
+
+    execCsi(raw, cmd) {
+      const priv = raw.startsWith('?') || raw.startsWith('>');
+      const clean = priv ? raw.slice(1) : raw;
+      const args = clean ? clean.split(';').map((x) => (x === '' ? 0 : parseInt(x, 10) || 0)) : [];
+      const p1 = (def = 1) => (args[0] || def);
+
+      if (priv) {
+        if ((cmd === 'h' || cmd === 'l') && (args.includes(1049) || args.includes(47))) {
+          const enter = cmd === 'h';
+          if (enter && !this.altMode) {
+            this.savedPrimary = { grid: this.grid, r: this.r, c: this.c, top: this.top, bot: this.bot };
+            this.altMode = true;
+            this.resetGrid();
+          } else if (!enter && this.altMode && this.savedPrimary) {
+            Object.assign(this, this.savedPrimary);
+            this.savedPrimary = null;
+            this.altMode = false;
+          }
+        }
+        return;
+      }
+
+      switch (cmd) {
+        case 'm': this.execSgr(args.length ? args : [0]); break;
+        case 'A': this.r = Math.max(this.top, this.r - p1(1)); break;
+        case 'B': this.r = Math.min(this.bot, this.r + p1(1)); break;
+        case 'C': this.c = Math.min(this.cols - 1, this.c + p1(1)); break;
+        case 'D': this.c = Math.max(0, this.c - p1(1)); break;
+        case 'E': this.r = Math.min(this.bot, this.r + p1(1)); this.c = 0; break;
+        case 'F': this.r = Math.max(this.top, this.r - p1(1)); this.c = 0; break;
+        case 'G': this.c = clamp((args[0] || 1) - 1, 0, this.cols - 1); break;
+        case 'H': case 'f':
+          this.r = clamp((args[0] || 1) - 1, 0, this.rows - 1);
+          this.c = clamp((args[1] || 1) - 1, 0, this.cols - 1);
+          break;
+        case 'J': {
+          const mode = args[0] || 0;
+          if (mode === 2 || mode === 3) {
+            if (mode === 3) this.scrollback = [];
+            this.grid = Array.from({ length: this.rows }, () => this.blankRow());
+          } else if (mode === 0) {
+            for (let x = this.c; x < this.cols; x += 1) this.grid[this.r][x] = this.emptyCell();
+            for (let y = this.r + 1; y < this.rows; y += 1) this.grid[y] = this.blankRow();
+          } else if (mode === 1) {
+            for (let y = 0; y < this.r; y += 1) this.grid[y] = this.blankRow();
+            for (let x = 0; x <= this.c; x += 1) this.grid[this.r][x] = this.emptyCell();
+          }
+          break;
+        }
+        case 'K': {
+          const mode = args[0] || 0;
+          const row = this.grid[this.r];
+          if (mode === 0) for (let x = this.c; x < this.cols; x += 1) row[x] = this.emptyCell();
+          else if (mode === 1) for (let x = 0; x <= this.c; x += 1) row[x] = this.emptyCell();
+          else if (mode === 2) this.grid[this.r] = this.blankRow();
+          break;
+        }
+        case 'P': {
+          const n = p1(1);
+          const row = this.grid[this.r];
+          row.splice(this.c, n);
+          while (row.length < this.cols) row.push(this.emptyCell());
+          break;
+        }
+        case '@': {
+          const n = p1(1);
+          const row = this.grid[this.r];
+          for (let i = 0; i < n; i += 1) row.splice(this.c, 0, this.emptyCell());
+          row.length = this.cols;
+          break;
+        }
+        case 'L': for (let i = 0; i < p1(1); i += 1) { this.grid.splice(this.bot, 1); this.grid.splice(this.r, 0, this.blankRow()); } break;
+        case 'M': for (let i = 0; i < p1(1); i += 1) { this.grid.splice(this.r, 1); this.grid.splice(this.bot, 0, this.blankRow()); } break;
+        case 'r':
+          this.top = clamp((args[0] || 1) - 1, 0, this.rows - 1);
+          this.bot = clamp((args[1] || this.rows) - 1, this.top, this.rows - 1);
+          this.r = 0; this.c = 0;
+          break;
+        case 's': this.savedCursor = [this.r, this.c]; break;
+        case 'u': [this.r, this.c] = this.savedCursor; break;
+        default: break;
+      }
+    }
+
+    execSgr(codes) {
+      for (let i = 0; i < codes.length; i += 1) {
+        const c = codes[i];
+        if (c === 0) this.attr = { fg: null, bg: null, b: false, d: false };
+        else if (c === 1) this.attr.b = true;
+        else if (c === 2) this.attr.d = true;
+        else if (c === 22) { this.attr.b = false; this.attr.d = false; }
+        else if (c >= 30 && c <= 37) this.attr.fg = ANSI_16[c - 30];
+        else if (c === 39) this.attr.fg = null;
+        else if (c >= 40 && c <= 47) this.attr.bg = ANSI_16[c - 40];
+        else if (c === 49) this.attr.bg = null;
+        else if (c >= 90 && c <= 97) this.attr.fg = ANSI_16[c - 90 + 8];
+        else if (c >= 100 && c <= 107) this.attr.bg = ANSI_16[c - 100 + 8];
+        else if (c === 38 || c === 48) {
+          const isFg = c === 38;
+          if (codes[i + 1] === 5 && i + 2 < codes.length) {
+            const col = ansi256Color(codes[i + 2]);
+            if (isFg) this.attr.fg = col; else this.attr.bg = col;
+            i += 2;
+          } else if (codes[i + 1] === 2 && i + 4 < codes.length) {
+            const col = `rgb(${codes[i + 2]},${codes[i + 3]},${codes[i + 4]})`;
+            if (isFg) this.attr.fg = col; else this.attr.bg = col;
+            i += 4;
+          }
+        }
+      }
+    }
+
+    renderHtml() {
+      const rows = this.altMode ? this.grid : this.scrollback.concat(this.grid);
+      const curRow = (this.altMode ? 0 : this.scrollback.length) + this.r;
+      const curCol = this.c;
+
+      return rows.map((row, ri) => {
+        const isCurRow = ri === curRow;
+        let lastEnd = row.length;
+        while (lastEnd > 0 && row[lastEnd - 1].c === ' ' && !row[lastEnd - 1].bg && !(isCurRow && lastEnd - 1 === curCol)) {
+          lastEnd -= 1;
+        }
+        if (isCurRow && curCol >= lastEnd) lastEnd = Math.min(row.length, curCol + 1);
+        let html = '';
+        let openStyle = '';
+        for (let ci = 0; ci < lastEnd; ci += 1) {
+          const cell = row[ci];
+          const isCur = isCurRow && ci === curCol;
+          let st = '';
+          if (cell.fg) st += `color:${cell.fg};`;
+          if (cell.bg) st += `background:${cell.bg};`;
+          if (cell.b) st += 'font-weight:700;';
+          if (cell.d) st += 'opacity:0.65;';
+          if (isCur) {
+            if (openStyle) { html += '</span>'; openStyle = ''; }
+            html += `<span class="term-cursor">${esc(cell.c)}</span>`;
+          } else {
+            if (st !== openStyle) {
+              if (openStyle) html += '</span>';
+              if (st) html += `<span style="${st}">`;
+              openStyle = st;
+            }
+            html += esc(cell.c);
+          }
+        }
+        if (openStyle) html += '</span>';
+        return `<div class="term-line">${html || '&nbsp;'}</div>`;
+      }).join('');
+    }
+  }
+
+  function viewTerminal(root) {
+    root.innerHTML = `
+      <div class="term-layout">
+        <div class="term-tabbar" id="term-tabbar">
+          <button type="button" class="term-newtab" id="term-newtab" title="Nova aba (Ctrl+Shift+T)" aria-label="Nova aba de terminal">
+            <svg viewBox="0 0 20 20"><path d="M10 4v12M4 10h12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+        <div class="term-panes" id="term-panes"></div>
+      </div>`;
+
+    const tabbar = $('#term-tabbar', root);
+    const panes = $('#term-panes', root);
+    let tabs = [];
+    let activeTab = null;
+    let tabSeq = 0;
+
+    function measureColsRows(screenEl) {
+      const probe = document.createElement('span');
+      probe.textContent = 'MMMMMMMMMM';
+      probe.style.cssText = 'position:absolute;visibility:hidden;white-space:pre;';
+      screenEl.append(probe);
+      const cw = probe.getBoundingClientRect().width / 10 || 8.4;
+      const ch = probe.getBoundingClientRect().height || 20;
+      probe.remove();
+      const cs = getComputedStyle(screenEl);
+      const w = screenEl.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+      const h = screenEl.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
+      return {
+        cols: Math.max(30, Math.floor(w / cw)),
+        rows: Math.max(8, Math.floor(h / ch)),
+      };
+    }
+
+    function createTab() {
+      tabSeq += 1;
+      const id = Date.now() + tabSeq;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'term-tab';
+      btn.dataset.id = String(id);
+      btn.innerHTML = `Terminal ${tabSeq}<span class="term-tab-close" data-close="${id}" title="Fechar aba">✕</span>`;
+      tabbar.insertBefore(btn, $('#term-newtab', root));
+
+      const pane = document.createElement('div');
+      pane.className = 'term-pane';
+      pane.dataset.id = String(id);
+      pane.innerHTML = `
+        <div class="term-screen" id="term-screen-${id}" tabindex="0" aria-label="Saída do terminal"></div>
+        <textarea class="term-capture" id="term-cap-${id}" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="none" aria-label="Entrada do terminal"></textarea>
+        <div class="term-keys" aria-label="Teclas de atalho">
+          <button type="button" data-key="esc">Esc</button>
+          <button type="button" data-key="tab">Tab</button>
+          <button type="button" data-key="ctrl-c">Ctrl+C</button>
+          <button type="button" data-key="ctrl-d">Ctrl+D</button>
+          <button type="button" data-key="ctrl-l">Ctrl+L</button>
+          <button type="button" data-key="up">↑</button>
+          <button type="button" data-key="down">↓</button>
+          <button type="button" data-key="left">←</button>
+          <button type="button" data-key="right">→</button>
+        </div>
+        <div class="term-connecting" id="term-conn-${id}">
+          <div class="term-conn-inner">
+            <div class="term-spinner"></div>
+            <span>Conectando ao shell…</span>
+          </div>
+        </div>`;
+      panes.append(pane);
+
+      const screenEl = $(`#term-screen-${id}`, pane);
+      const capEl = $(`#term-cap-${id}`, pane);
+      const connEl = $(`#term-conn-${id}`, pane);
+      const emu = new AnsiScreen(80, 24);
+      let dead = false;
+      let renderScheduled = false;
+
+      const scheduleRender = () => {
+        if (renderScheduled) return;
+        renderScheduled = true;
+        requestAnimationFrame(() => {
+          renderScheduled = false;
+          screenEl.innerHTML = emu.renderHtml();
+          screenEl.scrollTop = screenEl.scrollHeight;
+        });
+      };
+
+      const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+      const ws = new WebSocket(`${proto}://${location.host}/ws/terminal`);
+
+      const sendData = (data) => {
+        if (!dead && ws.readyState === 1 && data) {
+          ws.send(JSON.stringify({ t: 'd', data }));
+        }
+      };
+
+      const syncSize = () => {
+        if (pane.hidden) return;
+        const { cols, rows } = measureColsRows(screenEl);
+        emu.resize(cols, rows);
+        scheduleRender();
+        if (ws.readyState === 1) ws.send(JSON.stringify({ t: 'resize', cols, rows }));
+      };
+
+      const ro = new ResizeObserver(() => syncSize());
+      ro.observe(screenEl);
+
+      ws.onopen = () => {
+        connEl.hidden = true;
+        syncSize();
+      };
+
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.t === 'err') {
+          connEl.hidden = true;
+          emu.feed(`\x1b[31m${msg.msg}\x1b[0m\r\n`);
+          scheduleRender();
+        } else if (msg.t === 'exit') {
+          dead = true;
+          emu.feed(`\r\n\x1b[33m[Sessão encerrada com código ${msg.code}]\x1b[0m\r\n`);
+          scheduleRender();
+          btn.classList.add('dead');
+        } else if (msg.t === 'd') {
+          connEl.hidden = true;
+          emu.feed(msg.data);
+          scheduleRender();
+        }
+      };
+
+      ws.onclose = () => {
+        if (!dead) {
+          dead = true;
+          emu.feed('\r\n\x1b[31m[Conexão encerrada]\x1b[0m\r\n');
+          scheduleRender();
+          btn.classList.add('dead');
+        }
+      };
+
+      const SPECIAL_KEYS = {
+        Enter: '\r', Backspace: '\x7f', Tab: '\t', Escape: '\x1b',
+        ArrowUp: '\x1b[A', ArrowDown: '\x1b[B', ArrowRight: '\x1b[C', ArrowLeft: '\x1b[D',
+        Home: '\x1b[H', End: '\x1b[F', PageUp: '\x1b[5~', PageDown: '\x1b[6~',
+        Insert: '\x1b[2~', Delete: '\x1b[3~',
+      };
+
+      capEl.addEventListener('keydown', (e) => {
+        if (e.ctrlKey && e.shiftKey && e.key.toUpperCase() === 'T') return;
+        if (e.ctrlKey && e.shiftKey && e.key.toUpperCase() === 'C') return;
+        if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === 'c') {
+          const sel = window.getSelection();
+          if (sel && !sel.isCollapsed && screenEl.contains(sel.anchorNode)) return;
+        }
+        if (e.ctrlKey && !e.altKey && e.key.length === 1) {
+          const code = e.key.toUpperCase().charCodeAt(0) - 64;
+          if (code >= 1 && code <= 26) {
+            e.preventDefault();
+            sendData(String.fromCharCode(code));
+            return;
+          }
+        }
+        const seq = SPECIAL_KEYS[e.key];
+        if (seq) {
+          e.preventDefault();
+          sendData(seq);
+        }
+      });
+
+      capEl.addEventListener('input', () => {
+        const val = capEl.value;
+        if (val) {
+          sendData(val);
+          capEl.value = '';
+        }
+      });
+
+      capEl.addEventListener('paste', (e) => {
+        const text = e.clipboardData?.getData('text');
+        if (text) {
+          e.preventDefault();
+          sendData(text);
+        }
+      });
+
+      const QUICK_KEYS = {
+        esc: '\x1b', tab: '\t', 'ctrl-c': '\x03', 'ctrl-d': '\x04', 'ctrl-l': '\x0c',
+        up: '\x1b[A', down: '\x1b[B', left: '\x1b[D', right: '\x1b[C',
+      };
+      pane.addEventListener('click', (e) => {
+        const keyBtn = e.target.closest('[data-key]');
+        if (keyBtn) {
+          sendData(QUICK_KEYS[keyBtn.dataset.key]);
+          capEl.focus();
+          return;
+        }
+        const sel = window.getSelection();
+        if (!sel || sel.isCollapsed) capEl.focus();
+      });
+
+      const tab = {
+        id,
+        pane,
+        tab: btn,
+        focus() { capEl.focus(); syncSize(); },
+        destroy() {
+          ro.disconnect();
+          if (ws.readyState === 1 || ws.readyState === 0) ws.close();
+          pane.remove();
+          btn.remove();
+          tabs = tabs.filter((t) => t.id !== id);
+          if (activeTab === tab) {
+            activeTab = tabs[tabs.length - 1] || null;
+            if (activeTab) activateTab(activeTab);
+          }
+        },
+      };
+
+      tabs.push(tab);
+      activateTab(tab);
+      return tab;
+    }
+
+    function activateTab(tab) {
+      activeTab = tab;
+      tabs.forEach((t) => {
+        t.pane.hidden = t.id !== tab.id;
+        t.tab.classList.toggle('active', t.id === tab.id);
+      });
+      setTimeout(() => tab.focus(), 30);
+    }
+
+    tabbar.addEventListener('click', (e) => {
+      const closeBtn = e.target.closest('[data-close]');
+      if (closeBtn) {
+        const id = Number(closeBtn.dataset.close);
+        const t = tabs.find((x) => x.id === id);
+        if (t) t.destroy();
+        return;
+      }
+      const btn = e.target.closest('.term-tab');
+      if (btn) {
+        const id = Number(btn.dataset.id);
+        const t = tabs.find((x) => x.id === id);
+        if (t) activateTab(t);
+      }
+    });
+
+    $('#term-newtab', root).addEventListener('click', createTab);
+
+    const kbHandler = (e) => {
+      if (e.ctrlKey && e.shiftKey && e.key.toUpperCase() === 'T') { e.preventDefault(); createTab(); }
+    };
+    document.addEventListener('keydown', kbHandler);
+
+    createTab();
+
+    viewCleanup.push(() => {
+      document.removeEventListener('keydown', kbHandler);
+      tabs.slice().forEach((t) => t.destroy());
+    });
+  }
+
+  // ------------------------------------------------------------------------
+  // Rotas
+  // ------------------------------------------------------------------------
+  const ROUTES = {
+    overview: { title: 'Visão geral', render: viewOverview },
+    disks: { title: 'Discos', render: viewDisks },
+    files: { title: 'Arquivos', render: viewFiles },
+    terminal: { title: 'Terminal', render: viewTerminal },
+    settings: { title: 'Configurações', render: viewSettings },
+  };
+
+  function route() {
+    const raw = location.hash.replace(/^#\//, '') || 'overview';
+    const [id, query = ''] = raw.split('?');
+    const params = new URLSearchParams(query);
+    const r = ROUTES[id] || ROUTES.overview;
+    const key = ROUTES[id] ? id : 'overview';
+    closeModal();
+    viewCleanup.forEach((fn) => fn());
+    viewCleanup = [];
+    hooks.sample = [];
+    hooks.hello = [];
+    const view = $('#view');
+    view.replaceChildren();
+    r.render(view, params);
+    $$('[data-route]').forEach((a) => {
+      if (a.dataset.route === key) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+    });
+    setText($('#page-title'), r.title);
+    document.title = `${r.title} - ${store.sys ? store.sys.hostname : 'Painel'}`;
+  }
+  window.addEventListener('hashchange', route);
+
+  // ------------------------------------------------------------------------
+  // Conexão em tempo real
+  // ------------------------------------------------------------------------
+  let socket = null;
+  let socketTimer = null;
+  let socketDelay = 1000;
+
+  function setLive(ok) {
+    const el = $('#live');
+    el.className = `live ${ok ? 'ok' : 'bad'}`;
+    setText($('span', el), ok ? 'Ao vivo' : 'Reconectando');
+  }
+
+  function onSample(m) {
+    store.last = m;
+    store.hist.push({ t: m.ts, cpu: m.cpu, ram: m.ram.pct, up: m.net.up, down: m.net.down, w: m.power.w });
+    if (store.hist.length > 300) store.hist.shift();
+    refreshCharts();
+    hooks.sample.slice().forEach((fn) => fn(m));
+  }
+
+  function connectSocket() {
+    clearTimeout(socketTimer);
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    socket = new WebSocket(`${proto}://${location.host}/ws/metrics`);
+    socket.onopen = () => { socketDelay = 1000; };
+    socket.onmessage = (ev) => {
+      const m = JSON.parse(ev.data);
+      if (m.type === 'hello') {
+        store.sys = m.system;
+        store.hist = m.history.map((h) => ({ ...h }));
+        setLive(true);
+        refreshCharts();
+        hooks.hello.slice().forEach((fn) => fn());
+      } else if (m.type === 'sample') {
+        onSample(m);
+      }
+    };
+    socket.onclose = (ev) => {
+      setLive(false);
+      if (!store.active) return;
+      if (ev.code === 4401) { showLogin(); return; }
+      socketTimer = setTimeout(connectSocket, socketDelay);
+      socketDelay = Math.min(socketDelay * 2, 15000);
+    };
+  }
+
+  // ------------------------------------------------------------------------
+  // Login e inicialização
+  // ------------------------------------------------------------------------
+  function showLogin() {
+    store.active = false;
+    clearTimeout(socketTimer);
+    if (socket) { socket.onclose = null; socket.close(); socket = null; }
+    closeModal();
+    viewCleanup.forEach((fn) => fn());
+    viewCleanup = [];
+    applyAccent(null);
+    $('#app').hidden = true;
+    $('#login').hidden = false;
+    $('#login-form [name=username]').focus();
+  }
+
+  async function startApp() {
+    store.sys = await api('/api/system');
+    try { applyAccent((await api('/api/preferences')).accent); } catch { applyAccent(null); }
+    store.active = true;
+    store.last = null;
+    $('#login').hidden = true;
+    $('#app').hidden = false;
+    setText($('#brand-host'), store.sys.hostname);
+    setText($('#who'), store.user);
+    if (!location.hash) location.hash = '#/overview';
+    connectSocket();
+    route();
+  }
+
+  $('#login-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const err = $('#login-error');
+    err.textContent = '';
+    const btn = $('button', form);
+    btn.disabled = true;
+    try {
+      const res = await api('/api/login', {
+        method: 'POST',
+        body: JSON.stringify({ username: form.username.value, password: form.password.value }),
+      });
+      store.user = res.user;
+      try { store.home = (await api('/api/me')).home || '/'; } catch { store.home = '/'; }
+      form.password.value = '';
+      await startApp();
+    } catch (ex) {
+      err.textContent = ex.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $('#logout').addEventListener('click', async () => {
+    try { await api('/api/logout', { method: 'POST' }); } catch { /* já saiu */ }
+    showLogin();
+  });
+
+  $$('[data-theme-btn]').forEach((b) => b.addEventListener('click', () => setTheme(b.dataset.themeBtn)));
+  setTheme(currentTheme());
+  initAccentQuick();
+
+  (async () => {
+    try {
+      const me = await api('/api/me');
+      store.user = me.user;
+      store.home = me.home || '/';
+      await startApp();
+    } catch {
+      showLogin();
+    }
+  })();
+})();

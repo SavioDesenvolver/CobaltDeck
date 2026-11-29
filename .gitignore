@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+venv/
+env/
+.env
+*.egg-info/
+dist/
+build/
+
+# Tests
+.pytest_cache/
+.coverage
+htmlcov/
+*.xml
+
+# Dev / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Prod (nunca versionar certificados ou configs sensíveis)
+/etc/painel/
+/var/lib/painel/
+*.pem
+*.key
+*.crt
+
+# Zip de distribuição
+*.zip
+*.tar.gz

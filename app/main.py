@@ -1,0 +1,561 @@
+"""API e servidor web do painel."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import tempfile
+from contextlib import asynccontextmanager
+from pathlib import Path
+from urllib.parse import urlparse
+
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from starlette.background import BackgroundTask
+
+from . import auth
+from . import files as fm
+from .collectors.disks import InventoryService
+from .collectors.netproc import NetworkProcessMonitor
+from .collectors.procs import ProcessTable
+from .collectors.system import Sampler, system_info
+from .config import Settings, UserPrefs
+from .mounts import MountManager, is_ftp_path
+from .transfers import TransferManager
+
+log = logging.getLogger("painel")
+STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+
+settings = Settings()
+user_prefs = UserPrefs()
+mounts = MountManager()
+transfers = TransferManager(mounts)
+sampler = Sampler(settings.get)
+processes = ProcessTable()
+net_procs = NetworkProcessMonitor()
+inventory = InventoryService()
+SYSTEM = system_info()
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    if not sampler.is_alive():
+        sampler.start()  # thread daemon: encerra junto com o processo
+    yield
+
+
+app = FastAPI(title="Painel", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+        "media-src 'self' blob:; frame-src 'self'; "
+        "connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    )
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+# --------------------------------------------------------------------------
+# Autenticação
+# --------------------------------------------------------------------------
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "?"
+
+
+def current_user(request: Request) -> str:
+    user = auth.sessions.get(request.cookies.get(auth.COOKIE))
+    if not user:
+        raise HTTPException(status_code=401, detail="Sessão expirada. Entre de novo.")
+    return user
+
+
+class LoginBody(BaseModel):
+    username: str
+    password: str
+
+
+@app.post("/api/login")
+async def login(body: LoginBody, request: Request, response: Response):
+    ip = _client_ip(request)
+    wait = auth.throttle.locked_for(ip)
+    if wait:
+        raise HTTPException(status_code=429, detail=f"Muitas tentativas. Tente de novo em {wait} s.")
+    result = await asyncio.to_thread(auth.authenticate, body.username.strip(), body.password)
+    if result != "ok":
+        auth.throttle.failure(ip)
+        await asyncio.sleep(0.8)
+        if result == "forbidden":
+            raise HTTPException(
+                status_code=403,
+                detail="Este usuário não tem permissão para usar o painel. Peça para adicioná-lo ao grupo sudo.",
+            )
+        raise HTTPException(status_code=401, detail="Usuário ou senha incorretos.")
+    auth.throttle.success(ip)
+    token = auth.sessions.create(body.username.strip())
+    secure = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+    response.set_cookie(
+        auth.COOKIE, token, max_age=auth.SESSION_TTL, httponly=True, samesite="strict", secure=secure, path="/",
+    )
+    return {"user": body.username.strip()}
+
+
+@app.post("/api/logout")
+async def logout(request: Request, response: Response):
+    auth.sessions.delete(request.cookies.get(auth.COOKIE))
+    response.delete_cookie(auth.COOKIE, path="/")
+    return {"ok": True}
+
+
+def _user_home(user: str) -> str:
+    try:
+        import pwd
+        home = pwd.getpwnam(user).pw_dir
+        if Path(home).is_dir():
+            return home
+    except Exception:
+        pass
+    return "/home" if Path("/home").is_dir() else "/"
+
+
+@app.get("/api/me")
+async def me(user: str = Depends(current_user)):
+    return {"user": user, "home": _user_home(user)}
+
+
+# --------------------------------------------------------------------------
+# Dados
+# --------------------------------------------------------------------------
+@app.get("/api/system")
+async def get_system(_: str = Depends(current_user)):
+    return SYSTEM
+
+
+@app.get("/api/processes")
+async def get_processes(
+    sort: str = Query("cpu", pattern="^(cpu|mem)$"),
+    limit: int = Query(60, ge=1, le=200),
+    _: str = Depends(current_user),
+):
+    return {"rows": await asyncio.to_thread(processes.top, sort, limit)}
+
+
+@app.get("/api/network/processes")
+async def get_network_processes(local: bool = False, _: str = Depends(current_user)):
+    cfg = settings.get()
+    data = await asyncio.to_thread(net_procs.snapshot, local, cfg["resolve_dns"])
+    data["tool"] = net_procs.available
+    return data
+
+
+@app.get("/api/disks")
+async def get_disks(_: str = Depends(current_user)):
+    return await asyncio.to_thread(inventory.get)
+
+
+class PreferencesBody(BaseModel):
+    accent: str | None = None  # nulo volta para a cor padrão
+
+
+@app.get("/api/preferences")
+async def get_preferences(user: str = Depends(current_user)):
+    return user_prefs.get(user)
+
+
+@app.post("/api/preferences")
+async def post_preferences(body: PreferencesBody, user: str = Depends(current_user)):
+    try:
+        return user_prefs.set_accent(user, body.accent)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+class SettingsBody(BaseModel):
+    power_idle_w: float | None = None
+    power_max_w: float | None = None
+    resolve_dns: bool | None = None
+
+
+@app.get("/api/settings")
+async def get_settings(_: str = Depends(current_user)):
+    latest = sampler.latest
+    return {"settings": settings.get(), "power": latest["power"] if latest else None}
+
+
+@app.post("/api/settings")
+async def post_settings(body: SettingsBody, _: str = Depends(current_user)):
+    patch = {k: v for k, v in body.model_dump().items() if v is not None}
+    try:
+        return {"settings": settings.update(patch)}
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+# --------------------------------------------------------------------------
+# Tempo real
+# --------------------------------------------------------------------------
+def _same_origin(websocket: WebSocket) -> bool:
+    origin = websocket.headers.get("origin")
+    if not origin:
+        return True
+    return urlparse(origin).netloc == websocket.headers.get("host")
+
+
+@app.websocket("/ws/metrics")
+async def metrics_socket(websocket: WebSocket):
+    token = websocket.cookies.get(auth.COOKIE)
+    if not _same_origin(websocket) or not auth.sessions.get(token):
+        await websocket.close(code=4401)
+        return
+    await websocket.accept()
+    try:
+        await websocket.send_json({"type": "hello", "system": SYSTEM, "history": sampler.history()})
+        last = 0.0
+        while True:
+            if not auth.sessions.get(token):
+                await websocket.close(code=4401)
+                return
+            sample = sampler.latest
+            if sample and sample["ts"] != last:
+                last = sample["ts"]
+                await websocket.send_json({"type": "sample", **sample})
+            await asyncio.sleep(0.4)
+    except (WebSocketDisconnect, RuntimeError):
+        return
+
+
+# --------------------------------------------------------------------------
+# Gerenciador de arquivos, montagens de rede e transferências
+# --------------------------------------------------------------------------
+class MkdirBody(BaseModel):
+    path: str
+    name: str
+
+
+class RenameBody(BaseModel):
+    path: str
+    new_name: str
+
+
+class DeleteBody(BaseModel):
+    path: str
+
+
+class MoveBody(BaseModel):
+    src: str
+    dst_dir: str
+
+
+class CopyBody(BaseModel):
+    src: str
+    dst_dir: str
+
+
+class MountCreateBody(BaseModel):
+    kind: str  # "smb" | "ftp"
+    name: str = ""
+    host: str
+    share: str = ""
+    port: int | None = None
+    username: str = ""
+    password: str = ""
+    domain: str = ""
+    tls: bool = False
+    base_path: str = "/"
+
+
+class TransferCreateBody(BaseModel):
+    op: str  # "copy" | "move"
+    sources: list[str]
+    dst_dir: str
+
+
+def _resolve_path(path: str | None) -> str:
+    if not path:
+        return "/"
+    return path
+
+
+def _serve_file(path: str, disposition: str):
+    if is_ftp_path(path):
+        try:
+            tmp_path, name, mime = fm.ftp_download_to_temp(path, mounts)
+        except Exception as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return FileResponse(
+            path=str(tmp_path),
+            filename=name,
+            media_type=mime,
+            content_disposition_type=disposition,
+            background=BackgroundTask(lambda: tmp_path.unlink(missing_ok=True)),
+        )
+    p = Path(path).resolve()
+    if not p.exists() or not p.is_file():
+        raise HTTPException(status_code=404, detail="Arquivo não encontrado.")
+    mime = fm.get_mime(str(p))
+    return FileResponse(
+        path=str(p),
+        filename=p.name,
+        media_type=mime,
+        content_disposition_type=disposition,
+    )
+
+
+@app.get("/api/files/places")
+async def files_places(user: str = Depends(current_user)):
+    inv = await asyncio.to_thread(inventory.get)
+    pools = [
+        {"name": p["name"], "level": p["level"], "path": p["mountpoint"], "type": p["type_label"]}
+        for p in inv.get("pools", [])
+        if p.get("mountpoint")
+    ]
+    disks = []
+    seen_paths = {p["path"] for p in pools}
+    for d in inv.get("disks", []):
+        if d.get("pools"):
+            continue
+        for part in d.get("partitions", []):
+            for m in part.get("mounts", []):
+                mp = m.get("path")
+                if mp and mp not in seen_paths and mp not in ("/", "/boot", "/boot/efi"):
+                    seen_paths.add(mp)
+                    disks.append({"name": part.get("label") or d["id"], "path": mp, "kind": d["kind_label"]})
+    return {
+        "home": _user_home(user),
+        "pools": pools,
+        "disks": disks,
+        "mounts": await asyncio.to_thread(mounts.list_mounts),
+    }
+
+
+@app.get("/api/files/list")
+async def files_list(path: str = Query("/"), _: str = Depends(current_user)):
+    return await asyncio.to_thread(fm.list_dir, _resolve_path(path), mounts)
+
+
+@app.get("/api/files/download")
+async def files_download(path: str = Query(...), _: str = Depends(current_user)):
+    return await asyncio.to_thread(_serve_file, path, "attachment")
+
+
+@app.get("/api/files/view")
+async def files_view(path: str = Query(...), _: str = Depends(current_user)):
+    """Retorna o arquivo para visualização inline no navegador."""
+    return await asyncio.to_thread(_serve_file, path, "inline")
+
+
+@app.post("/api/files/upload")
+async def files_upload(
+    path: str = Query(...),
+    file: UploadFile = File(...),
+    user: str = Depends(current_user),
+):
+    safe_name = Path(file.filename or "arquivo").name
+    if not safe_name or safe_name in (".", ".."):
+        raise HTTPException(status_code=422, detail="Nome de arquivo inválido.")
+
+    if is_ftp_path(path):
+        fd, tmp = tempfile.mkstemp(prefix="painel-up-")
+        os.close(fd)
+        tmp_p = Path(tmp)
+        size = 0
+        try:
+            with tmp_p.open("wb") as fh:
+                while chunk := await file.read(1024 * 1024):
+                    fh.write(chunk)
+                    size += len(chunk)
+            dest_uri = await asyncio.to_thread(fm.ftp_upload_file, path, safe_name, tmp_p, mounts)
+            return {"ok": True, "path": dest_uri, "size": size}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            tmp_p.unlink(missing_ok=True)
+
+    target_dir = Path(path).resolve()
+    if not target_dir.is_dir():
+        raise HTTPException(status_code=404, detail="Pasta de destino não encontrada.")
+    dest = target_dir / safe_name
+    size = 0
+    try:
+        with dest.open("wb") as fh:
+            while chunk := await file.read(1024 * 1024):
+                fh.write(chunk)
+                size += len(chunk)
+        fm._chown_to_user(dest, user)
+        return {"ok": True, "path": str(dest), "size": size}
+    except (PermissionError, OSError) as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@app.post("/api/files/mkdir")
+async def files_mkdir(body: MkdirBody, user: str = Depends(current_user)):
+    result = await asyncio.to_thread(fm.make_dir, body.path, body.name, user, mounts)
+    if "error" in result:
+        raise HTTPException(status_code=400, detail=result["error"])
+    return result
+
+
+@app.post("/api/files/rename")
+async def files_rename(body: RenameBody, _: str = Depends(current_user)):
+    result = await asyncio.to_thread(fm.rename_entry, body.path, body.new_name, mounts)
+    if "error" in result:
+        raise HTTPException(status_code=400, detail=result["error"])
+    return result
+
+
+@app.post("/api/files/delete")
+async def files_delete(body: DeleteBody, _: str = Depends(current_user)):
+    result = await asyncio.to_thread(fm.delete_entry, body.path, mounts)
+    if "error" in result:
+        raise HTTPException(status_code=400, detail=result["error"])
+    return result
+
+
+@app.post("/api/files/move")
+async def files_move(body: MoveBody, user: str = Depends(current_user)):
+    try:
+        return transfers.enqueue(op="move", sources=[body.src], dst_dir=body.dst_dir, user=user)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/files/copy")
+async def files_copy(body: CopyBody, user: str = Depends(current_user)):
+    try:
+        return transfers.enqueue(op="copy", sources=[body.src], dst_dir=body.dst_dir, user=user)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# --------------------------------------------------------------------------
+# Montagens de rede (SMB e FTP)
+# --------------------------------------------------------------------------
+@app.get("/api/files/mounts")
+async def get_mounts(_: str = Depends(current_user)):
+    return {"mounts": await asyncio.to_thread(mounts.list_mounts)}
+
+
+@app.post("/api/files/mounts")
+async def create_mount(body: MountCreateBody, _: str = Depends(current_user)):
+    try:
+        if body.kind == "smb":
+            item = await asyncio.to_thread(
+                mounts.add_smb,
+                name=body.name,
+                host=body.host,
+                share=body.share,
+                username=body.username,
+                password=body.password,
+                domain=body.domain,
+                port=body.port or 445,
+            )
+            return {"mount": item}
+        if body.kind == "ftp":
+            item = await asyncio.to_thread(
+                mounts.add_ftp,
+                name=body.name,
+                host=body.host,
+                port=body.port or 21,
+                username=body.username,
+                password=body.password,
+                tls=body.tls,
+                base_path=body.base_path,
+            )
+            return {"mount": item}
+        raise HTTPException(status_code=422, detail="Tipo de montagem inválido (use 'smb' ou 'ftp').")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/files/mounts/{mount_id}/remount")
+async def remount_smb(mount_id: str, _: str = Depends(current_user)):
+    try:
+        return {"mount": await asyncio.to_thread(mounts.remount_smb, mount_id)}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/files/mounts/{mount_id}")
+async def delete_mount(mount_id: str, _: str = Depends(current_user)):
+    try:
+        return await asyncio.to_thread(mounts.remove_mount, mount_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# --------------------------------------------------------------------------
+# Transferências em segundo plano
+# --------------------------------------------------------------------------
+@app.get("/api/transfers")
+async def list_transfers(_: str = Depends(current_user)):
+    return {"jobs": transfers.list_jobs()}
+
+
+@app.post("/api/transfers")
+async def start_transfer(body: TransferCreateBody, user: str = Depends(current_user)):
+    try:
+        job = transfers.enqueue(op=body.op, sources=body.sources, dst_dir=body.dst_dir, user=user)
+        return {"job": job}
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/transfers/{job_id}/cancel")
+async def cancel_transfer(job_id: str, _: str = Depends(current_user)):
+    try:
+        return {"job": transfers.cancel(job_id)}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.delete("/api/transfers")
+async def clear_transfers(_: str = Depends(current_user)):
+    return transfers.clear_finished()
+
+
+# --------------------------------------------------------------------------
+# Terminal PTY
+# --------------------------------------------------------------------------
+@app.websocket("/ws/terminal")
+async def terminal_socket(websocket: WebSocket):
+    token = websocket.cookies.get(auth.COOKIE)
+    user = auth.sessions.get(token)
+    if not _same_origin(websocket) or not user:
+        await websocket.close(code=4401)
+        return
+    await websocket.accept()
+    try:
+        # Importa somente em Linux; em outros SO o módulo falha graciosamente.
+        from .terminal import pty_session
+        await pty_session(websocket, user)
+    except ImportError:
+        await websocket.send_json({"t": "err", "msg": "Terminal não disponível neste sistema operacional."})
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+
+
+# --------------------------------------------------------------------------
+# Páginas
+# --------------------------------------------------------------------------
+@app.get("/", include_in_schema=False)
+async def index():
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+app.mount("/", StaticFiles(directory=STATIC_DIR), name="static")

@@ -1,0 +1,265 @@
+<div align="center">
+
+# 🖥️ CobaltDeck
+
+**Painel de controle web para servidores Linux — estilo Cockpit, do seu jeito.**
+
+[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://python.org)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688?style=flat-square&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
+[![Debian](https://img.shields.io/badge/Debian-13%20(Trixie)-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org)
+[![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
+
+</div>
+
+---
+
+## 📸 Screenshots
+
+| Visão Geral | Discos & RAID | Terminal |
+|:-----------:|:-------------:|:--------:|
+| ![Visão Geral](docs/screenshots/visao-geral.png) | ![Discos](docs/screenshots/discos.png) | ![Terminal](docs/screenshots/terminal.png) |
+
+---
+
+## ✨ O que é o CobaltDeck?
+
+CobaltDeck é um **painel de administração de servidor** que roda no navegador, desenvolvido do zero com tema azul escuro (Cobalt), inspirado no estilo do Cockpit do Ubuntu — mas construído do zero para ser mais leve, bonito e personalizável.
+
+Backend em **Python (FastAPI)**, frontend em **HTML/CSS/JS puro** (sem frameworks externos), responsivo para desktop e celular.
+
+---
+
+## 🚀 Funcionalidades
+
+### 📊 Visão Geral — em tempo real
+
+- **CPU**: uso de 0 a 100%, por núcleo, temperatura, gráfico histórico ao vivo
+- **Consumo em watts**: usa o melhor sensor disponível — IPMI (máquina inteira), RAPL (Intel/AMD), hwmon ou bateria; indica se é medido ou estimado
+- **RAM**: uso em % e quantidade total/usada + swap
+- **Rede**: upload e download em tempo real (gráfico ao vivo, interface detectada)
+- **Sistema operacional**: versão exata do Debian, kernel, uptime, carga média, modelo do processador
+
+Clique em qualquer gráfico para ver os **processos** que mais consomem aquele recurso (CPU, memória ou rede com destino das conexões).
+
+---
+
+### 💽 Discos
+
+- Detecta todos os discos automaticamente — **HDD SATA**, **SSD SATA**, **SSD NVMe**, **USB**, disco virtual
+- Ícones diferentes para cada tipo de disco
+- Mostra temperatura, leitura/escrita em tempo real e status SMART
+- **RAID (mdadm)**: mostra as linhas de conexão entre os discos que formam o array
+- **ZFS, Btrfs multidisco, LVM**: exibe as pools com seus membros
+- Botão para abrir direto o gerenciador de arquivos da pool montada
+- Lista se atualiza sozinha quando você adiciona ou remove discos
+
+---
+
+### 📁 Arquivos
+
+Gerenciador de arquivos completo, dentro do navegador:
+
+- Navega por qualquer caminho do sistema e pelas pools de discos
+- **Visualização inline**: imagens, vídeos, áudio, PDF, texto e código (com syntax highlight)
+- Upload, download, criação de pastas, renomear, excluir
+- **Montagem de compartilhamentos de rede**:
+  - **SMB** (Windows/Samba)
+  - **FTP / FTPS**
+- **Transferências em segundo plano no servidor**: a transferência roda no servidor, você pode fechar o navegador e desligar o computador — ela continua até terminar
+- Mover arquivos entre o servidor e outro servidor via rede, direto pelo painel
+
+---
+
+### 🖥️ Terminal
+
+Shell completo no navegador:
+
+- Sessão real via WebSocket PTY — suporte a cores ANSI, `clear`, `nano`, `htop`, `vim`
+- Várias **abas** de terminal ao mesmo tempo
+- Executa como o usuário que fez login (não como root genérico)
+- Barra de teclas rápidas no celular (Ctrl, Tab, setas, Esc)
+
+---
+
+### 🎨 Temas e personalização
+
+- **Tema azul escuro** (padrão — Cobalt)
+- **Tema claro**
+- **Tema preto**
+- **Cor principal personalizável** — salva por usuário no servidor
+- Toggle rápido claro/escuro no topo
+
+---
+
+### 🔐 Segurança
+
+- Login com os **usuários reais do sistema** (Debian PAM)
+- Somente usuários dos grupos configurados em `PANEL_ALLOWED_GROUPS` (padrão: `sudo`, `root`)
+- 5 senhas erradas → IP bloqueado por 60 segundos
+- Cookie de sessão `HttpOnly` + `SameSite=Strict`
+- HTTPS com certificado autoassinado (gerado automaticamente na instalação)
+- Headers de segurança HTTP: `X-Frame-Options`, `CSP`, `X-Content-Type-Options`
+
+---
+
+## ⚡ Instalação rápida
+
+### Requisitos
+
+- Debian 13 (Trixie) — ou derivado
+- Python 3.11+
+- `sudo` / acesso root
+
+### Instalar (ou atualizar) em 1 comando
+
+Recebeu o `.zip`? Extraia e rode:
+
+```bash
+unzip painel.zip -d painel && cd painel && sudo bash deploy/install.sh
+```
+
+> O instalador é **idempotente**: funciona tanto para instalação do zero quanto para atualizar uma versão antiga.  
+> Suas configurações, certificados, montagens e cores de usuário são preservados.
+
+Depois acesse:
+
+```
+https://IP-DO-SERVIDOR:9443
+```
+
+> O navegador vai avisar sobre o certificado autoassinado na primeira vez — é esperado. Clique em "Avançado → Prosseguir".
+
+### O que o instalador faz
+
+1. Instala dependências do sistema (`python3-venv`, `smartmontools`, `mdadm`, `cifs-utils`, `openssl`, etc.)
+2. Copia o código para `/opt/painel` e cria o virtualenv Python
+3. Gera certificado TLS autoassinado em `/etc/painel/tls/` (apenas se não existir)
+4. Cria `/etc/painel/painel.env` com as configurações padrão (apenas se não existir)
+5. Instala e inicia o serviço `painel.service` via systemd
+
+---
+
+## 🔄 Atualizar ou reiniciar
+
+```bash
+# Apenas reiniciar o serviço
+sudo systemctl restart painel
+
+# Atualizar com novo zip
+unzip painel.zip -d painel && cd painel && sudo bash deploy/install.sh
+```
+
+---
+
+## ⚙️ Configuração
+
+Edite `/etc/painel/painel.env` no servidor:
+
+```env
+PANEL_HOST=0.0.0.0
+PANEL_PORT=9443
+
+# Grupos que podem entrar (separados por vírgula). Root sempre pode.
+PANEL_ALLOWED_GROUPS=sudo,root
+```
+
+Depois de editar:
+
+```bash
+sudo systemctl restart painel
+```
+
+---
+
+## 🔋 Consumo em watts
+
+O painel usa o melhor sensor disponível, nesta ordem:
+
+| Prioridade | Fonte | Cobertura |
+|:----------:|-------|-----------|
+| 1 | **IPMI** (`ipmitool`) | Consumo real da máquina inteira |
+| 2 | **RAPL** (`/sys/class/powercap`) | CPU + RAM (Intel e AMD) |
+| 3 | **hwmon** | Sensores do kernel |
+| 4 | **Bateria** (`/sys/class/power_supply`) | Notebooks |
+| 5 | **Estimativa** | Baseada na carga da CPU × TDP configurado |
+
+A tela sempre indica se o valor é **medido** ou **estimado**.
+
+Para IPMI real (consumo da tomada):
+```bash
+sudo apt install ipmitool
+```
+
+---
+
+## 🛠️ Desenvolvimento local
+
+```bash
+# Instale as dependências
+pip install -r requirements.txt pytest httpx
+
+# Rode em modo dev (sem PAM — login fixo para testes)
+PANEL_DEV_AUTH=usuario:senha PANEL_PORT=9443 PANEL_HOST=127.0.0.1 python run.py
+
+# Rode os testes
+python -m pytest -v
+```
+
+> `PANEL_DEV_AUTH` substitui o PAM por um login fixo. **Nunca use em produção.**  
+> `PANEL_MOCK_DISKS=arquivo.json` carrega discos de exemplo para testar a tela de RAID.
+
+---
+
+## 🏗️ Arquitetura
+
+```
+painel/
+├── app/
+│   ├── main.py          # FastAPI: rotas HTTP e WebSocket
+│   ├── auth.py          # Autenticação PAM + sessões + rate-limit
+│   ├── config.py        # Settings e preferências de usuário
+│   ├── files.py         # Gerenciador de arquivos (browse, upload, download, delete)
+│   ├── mounts.py        # Montagem SMB e FTP/FTPS
+│   ├── transfers.py     # Transferências em background no servidor
+│   ├── terminal.py      # WebSocket PTY (shell no navegador)
+│   └── collectors/
+│       ├── system.py    # CPU, RAM, rede, watts, info do SO
+│       ├── disks.py     # Inventário de discos, RAID, ZFS, Btrfs, LVM
+│       ├── procs.py     # Tabela de processos por CPU/RAM
+│       └── netproc.py   # Processos por rede com destinos
+├── static/
+│   ├── index.html       # SPA (Single Page App)
+│   ├── css/style.css    # Temas: dark cobalt, light, black + cor customizável
+│   └── js/
+│       ├── app.js       # Toda a lógica do frontend (gráficos, WS, etc.)
+│       └── theme.js     # Troca de temas e cor do usuário
+├── deploy/
+│   ├── install.sh       # Instalador idempotente para Debian 13
+│   └── painel.service   # Unit do systemd
+├── tests/
+│   ├── test_api.py
+│   ├── test_disks.py
+│   └── test_files_transfers.py
+└── requirements.txt
+```
+
+---
+
+## 📦 Stack
+
+| Camada | Tecnologia |
+|--------|-----------|
+| Backend | Python 3.11+, FastAPI, Uvicorn, psutil, python-pam |
+| Frontend | HTML5, CSS3, JavaScript (sem frameworks) |
+| Terminal | WebSocket + PTY (`pty` module) |
+| Autenticação | PAM (usuários reais do sistema) |
+| HTTPS | OpenSSL (certificado autoassinado) |
+| Serviço | systemd |
+| Discos | mdadm, ZFS, Btrfs, LVM, smartmontools |
+| Rede SMB | cifs-utils |
+
+---
+
+## 📄 Licença
+
+MIT © [SavioDesenvolver](https://github.com/SavioDesenvolver)
