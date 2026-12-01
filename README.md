@@ -79,6 +79,8 @@ Telemetria da controladora BMC direto no painel (`ipmitool`):
 - **Temperaturas** (pico e média em tempo real) e **Tensões (V)** com limites LCR/UCR
 - Tabela completa de sensores com filtros por categoria e busca
 
+> **Atenção:** comandos raw de ventoinha variam por placa. O modo automático de detecção não envia comandos quando o fabricante é desconhecido; nesse caso, selecione explicitamente o perfil correto. Teste primeiro em um ambiente seguro e mantenha a opção de retorno à BMC disponível.
+
 ---
 
 ### 📼 Mídias: Fita LTO e CD/DVD *(Beta)*
@@ -87,6 +89,8 @@ Ativável em **Configurações → Leitor de fita LTO e CD/DVD (Beta)**:
 
 - **Fitas LTO (`/dev/nst*`)**: status `mt`, rebobinar/EOD/ejetar/apagar, ler índice (`tar -tvf`), extrair e gravar em segundo plano
 - **CD / DVD (`/dev/sr*`)**: montar somente leitura para abrir em **Arquivos**, extrair `.iso`, gravar arquivos/pastas ou gravar `.iso` via `xorriso` / `growisofs` / `wodim`
+
+O instalador inclui `ipmitool`, `mt-st`, `xorriso` e `eject`. Para atualizar uma instalação existente sem executar o instalador completo, use `sudo apt install ipmitool mt-st xorriso eject`. Fitas e discos ópticos são mídias físicas: confira dispositivo, posição da fita e conteúdo antes de qualquer gravação ou exclusão.
 
 ---
 

@@ -1,5 +1,6 @@
 """Testes do suporte beta a unidades de fita LTO e leitores/gravadores CD/DVD."""
 import json
+import threading
 import time
 
 import pytest
@@ -96,6 +97,24 @@ def test_optical_read_iso_job(tmp_path):
     assert cur["status"] == "done"
     assert (dst_dir / "backup.iso").read_bytes() == payload
 
+    # Uma segunda tarefa não pode sobrescrever nem apagar o ISO já existente,
+    # mesmo se for criada diretamente, sem a validação do endpoint.
+    duplicate = mgr._submit(
+        kind="optical_read_iso",
+        device=str(fake_disc),
+        label="Teste ISO duplicado",
+        user="tester",
+        params={"dst_path": str(dst_dir / "backup.iso")},
+    )
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        duplicate_cur = mgr.get_job(duplicate["id"])
+        if duplicate_cur["status"] in ("done", "error"):
+            break
+        time.sleep(0.05)
+    assert duplicate_cur["status"] == "error"
+    assert (dst_dir / "backup.iso").read_bytes() == payload
+
 
 def test_mock_media_inventory(tmp_path, monkeypatch):
     mock_file = tmp_path / "mock_media.json"
@@ -114,4 +133,50 @@ def test_mock_media_inventory(tmp_path, monkeypatch):
     assert inv["optical"][0]["device"] == "/dev/sr0"
     assert inv["tools"]["xorriso"] is True
     assert inv["tools"]["growisofs"] is False
+
+
+def test_tape_member_validation_and_limits():
+    assert media_mod._clean_tape_members(["pasta/arquivo.txt", "./outro"]) == ["pasta/arquivo.txt", "./outro"]
+    for unsafe in ("../fora", "/etc/passwd", "pasta/../../fora", ""):
+        with pytest.raises(ValueError):
+            media_mod._clean_tape_members([unsafe])
+    with pytest.raises(ValueError):
+        media_mod._optional_int(0, "Fator de bloco", 1, 4096)
+    with pytest.raises(ValueError):
+        media_mod._optional_int(65, "Velocidade", 1, 64)
+
+
+def test_lto_write_escapes_option_like_filename(tmp_path, monkeypatch):
+    source = tmp_path / "-arquivo"
+    source.write_text("dados", encoding="utf-8")
+    mgr = media_mod.MediaJobManager(path=tmp_path / "jobs.json")
+    commands = []
+    monkeypatch.setattr(mgr, "_run_subprocess", lambda _id, cmd, _cancel, on_line=None: commands.append(cmd) or [])
+
+    mgr._exec_lto_write(
+        "job1",
+        "/dev/nst0",
+        {"sources": [str(source)], "mode": "overwrite", "block_factor": None},
+        threading.Event(),
+    )
+    tar_cmd = commands[-1]
+    assert "./-arquivo" in tar_cmd
+    assert "-arquivo" not in tar_cmd
+
+
+def test_lto_read_uses_safe_extraction_flags(tmp_path, monkeypatch):
+    mgr = media_mod.MediaJobManager(path=tmp_path / "jobs.json")
+    commands = []
+    monkeypatch.setattr(mgr, "_run_subprocess", lambda _id, cmd, _cancel, on_line=None: commands.append(cmd) or [])
+    mgr._exec_lto_read(
+        "job1",
+        "/dev/nst0",
+        {"dst_dir": str(tmp_path), "rewind_first": False, "members": [], "block_factor": None},
+        threading.Event(),
+    )
+    tar_cmd = commands[-1]
+    assert "--no-same-owner" in tar_cmd
+    assert "--no-same-permissions" in tar_cmd
+    assert "--keep-old-files" in tar_cmd
+    assert "--keep-directory-symlink" in tar_cmd
 

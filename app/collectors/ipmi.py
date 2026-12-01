@@ -179,7 +179,9 @@ def detect_vendor_profile(manufacturer: str | None, board: str | None = None) ->
         return "asrock"
     if "intel" in hay:
         return "intel"
-    return "hwmon" if _hwmon_pwm_paths() else "dell"
+    # Não envia comandos raw de outro fabricante por adivinhação: alguns BMCs
+    # interpretam esses bytes como operações não relacionadas às ventoinhas.
+    return "hwmon" if _hwmon_pwm_paths() else "unknown"
 
 
 def _read_dmi_board() -> str:
@@ -315,7 +317,7 @@ class IpmiService:
         self._fan_state = self._load_fan_state()
 
     def _load_fan_state(self) -> dict:
-        default = {"mode": "auto", "target_pct": 50, "profile": "auto", "detected_profile": "intel", "last_error": None}
+        default = {"mode": "auto", "target_pct": 50, "profile": "auto", "detected_profile": "unknown", "last_error": None}
         try:
             raw = json.loads(self._state_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
@@ -416,7 +418,12 @@ class IpmiService:
 
         power_w = dcmi["instant_w"] if dcmi and dcmi.get("instant_w") is not None else None
         if power_w is None:
-            watt_sensors = [s["value"] for s in powers if s["value"] is not None and "watt" in (s["unit"] or "w").lower()]
+            watt_sensors = [
+                s["value"] for s in sensors
+                if s["category"] == "power"
+                and s["value"] is not None
+                and ("watt" in (s["unit"] or "").lower() or (s["unit"] or "").strip().lower() == "w")
+            ]
             if watt_sensors:
                 power_w = round(sum(watt_sensors), 1)
 
@@ -496,9 +503,14 @@ class IpmiService:
             cur_profile = profile or self._fan_state.get("profile") or "auto"
             if cur_profile not in FAN_PROFILES:
                 raise ValueError("Perfil de ventoinha inválido.")
-            resolved_profile = self._fan_state.get("detected_profile", "dell") if cur_profile == "auto" else cur_profile
+            resolved_profile = self._fan_state.get("detected_profile", "unknown") if cur_profile == "auto" else cur_profile
             pct = self._fan_state.get("target_pct", 50) if target_pct is None else int(target_pct)
         pct = max(10, min(100, pct))
+        if resolved_profile == "unknown":
+            raise RuntimeError(
+                "Fabricante da BMC não reconhecido. Selecione explicitamente o perfil correto "
+                "antes de controlar as ventoinhas; comandos raw variam por placa."
+            )
 
         is_mock = bool(os.environ.get("PANEL_MOCK_IPMI"))
         if not is_mock:

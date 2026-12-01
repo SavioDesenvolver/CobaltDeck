@@ -14,8 +14,8 @@ DEST=/opt/painel
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq python3 python3-venv python3-dev gcc libpam0g-dev iproute2 util-linux \
-  smartmontools mdadm lvm2 cifs-utils file openssl
-# Opcionais: zfsutils-linux (ZFS), ipmitool (consumo real IPMI), mt-st e xorriso (beta LTO/CD/DVD).
+  smartmontools mdadm lvm2 cifs-utils file openssl ipmitool mt-st xorriso eject
+# Opcionais: zfsutils-linux (ZFS) e dvd+rw-tools (alternativa para gravação óptica).
 
 mkdir -p "$DEST" /etc/painel/tls /var/lib/painel /mnt/painel
 rm -rf "$DEST/app" "$DEST/static"

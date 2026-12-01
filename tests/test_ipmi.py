@@ -110,3 +110,33 @@ def test_ipmi_service_mock_and_fan_state(tmp_path, monkeypatch):
     # Rejeita modo inválido
     with pytest.raises(ValueError):
         svc.set_fan(mode="turbo")
+
+
+def test_unknown_bmc_requires_explicit_fan_profile(tmp_path, monkeypatch):
+    mock_file = tmp_path / "mock_unknown.json"
+    mock_file.write_text(json.dumps({
+        "bmc": {"manufacturer": "Fabricante Desconhecido", "product": "Placa X"},
+        "sensors": [],
+    }), encoding="utf-8")
+    monkeypatch.setenv("PANEL_MOCK_IPMI", str(mock_file))
+    svc = ipmi.IpmiService(state_path=tmp_path / "fan.json", ttl=0)
+    assert svc.snapshot(force=True)["fan_control"]["detected_profile"] == "unknown"
+    with pytest.raises(RuntimeError, match="Selecione explicitamente"):
+        svc.set_fan(mode="manual", target_pct=50)
+    # Um perfil explícito continua permitido (mock não envia comandos ao hardware).
+    assert svc.set_fan(mode="manual", target_pct=50, profile="dell")["profile"] == "dell"
+
+
+def test_current_sensor_is_not_summed_as_watts(tmp_path, monkeypatch):
+    mock_file = tmp_path / "mock_current.json"
+    mock_file.write_text(json.dumps({
+        "bmc": {"manufacturer": "Dell Inc."},
+        "sensors": [
+            {"name": "PSU Current", "category": "current", "value": 8.5, "unit": "Amps", "status": "ok"},
+        ],
+    }), encoding="utf-8")
+    monkeypatch.setenv("PANEL_MOCK_IPMI", str(mock_file))
+    svc = ipmi.IpmiService(state_path=tmp_path / "fan.json", ttl=0)
+    snap = svc.snapshot(force=True)
+    assert snap["power_w"] is None
+    assert snap["powers"][0]["category"] == "current"

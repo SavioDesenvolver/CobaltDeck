@@ -575,9 +575,11 @@ def require_beta_media(user: str = Depends(current_user)) -> str:
     return user
 
 
-def _run_media_job(fn):
+async def _run_media_job(fn):
     try:
-        return {"job": fn()}
+        # A validação pode percorrer árvores grandes para calcular o total;
+        # não bloqueia o loop assíncrono nem as métricas em tempo real.
+        return {"job": await asyncio.to_thread(fn)}
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except (FileNotFoundError, FileExistsError) as exc:
@@ -680,12 +682,12 @@ async def media_lto_control(body: LtoControlBody, user: str = Depends(require_be
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     action = "offline" if body.action == "eject" else body.action
-    return _run_media_job(lambda: media_jobs.enqueue_lto_control(device=body.device, action=action, user=user))
+    return await _run_media_job(lambda: media_jobs.enqueue_lto_control(device=body.device, action=action, user=user))
 
 
 @app.post("/api/media/lto/list")
 async def media_lto_list(body: LtoListBody, user: str = Depends(require_beta_media)):
-    return _run_media_job(
+    return await _run_media_job(
         lambda: media_jobs.enqueue_lto_list(
             device=body.device, rewind_first=body.rewind_first, block_factor=body.block_factor, user=user,
         )
@@ -694,7 +696,7 @@ async def media_lto_list(body: LtoListBody, user: str = Depends(require_beta_med
 
 @app.post("/api/media/lto/read")
 async def media_lto_read(body: LtoReadBody, user: str = Depends(require_beta_media)):
-    return _run_media_job(
+    return await _run_media_job(
         lambda: media_jobs.enqueue_lto_read(
             device=body.device,
             dst_dir=body.dst_dir,
@@ -708,7 +710,7 @@ async def media_lto_read(body: LtoReadBody, user: str = Depends(require_beta_med
 
 @app.post("/api/media/lto/write")
 async def media_lto_write(body: LtoWriteBody, user: str = Depends(require_beta_media)):
-    return _run_media_job(
+    return await _run_media_job(
         lambda: media_jobs.enqueue_lto_write(
             device=body.device,
             sources=body.sources,
@@ -723,7 +725,7 @@ async def media_lto_write(body: LtoWriteBody, user: str = Depends(require_beta_m
 async def media_optical_control(body: OpticalControlBody, user: str = Depends(require_beta_media)):
     if body.action in ("blank_fast", "blank_all"):
         mode = "fast" if body.action == "blank_fast" else "all"
-        return _run_media_job(lambda: media_jobs.enqueue_optical_blank(device=body.device, mode=mode, user=user))
+        return await _run_media_job(lambda: media_jobs.enqueue_optical_blank(device=body.device, mode=mode, user=user))
     try:
         return await asyncio.to_thread(media_mod.optical_control, body.device, body.action)
     except ValueError as exc:
@@ -734,7 +736,7 @@ async def media_optical_control(body: OpticalControlBody, user: str = Depends(re
 
 @app.post("/api/media/optical/read_iso")
 async def media_optical_read_iso(body: OpticalReadIsoBody, user: str = Depends(require_beta_media)):
-    return _run_media_job(
+    return await _run_media_job(
         lambda: media_jobs.enqueue_optical_read_iso(
             device=body.device, dst_dir=body.dst_dir, filename=body.filename, user=user,
         )
@@ -743,7 +745,7 @@ async def media_optical_read_iso(body: OpticalReadIsoBody, user: str = Depends(r
 
 @app.post("/api/media/optical/write_iso")
 async def media_optical_write_iso(body: OpticalWriteIsoBody, user: str = Depends(require_beta_media)):
-    return _run_media_job(
+    return await _run_media_job(
         lambda: media_jobs.enqueue_optical_write_iso(
             device=body.device, iso_path=body.iso_path, speed=body.speed, eject_after=body.eject_after, user=user,
         )
@@ -752,7 +754,7 @@ async def media_optical_write_iso(body: OpticalWriteIsoBody, user: str = Depends
 
 @app.post("/api/media/optical/write_files")
 async def media_optical_write_files(body: OpticalWriteFilesBody, user: str = Depends(require_beta_media)):
-    return _run_media_job(
+    return await _run_media_job(
         lambda: media_jobs.enqueue_optical_write_files(
             device=body.device,
             sources=body.sources,

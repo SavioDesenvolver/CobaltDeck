@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from .config import DATA_DIR
 from .files import _chown_to_user, _validate_entry_name
@@ -436,6 +436,35 @@ def _safe_volume_label(label: str) -> str:
     return clean[:32] or "COBALTDECK"
 
 
+def _optional_int(value: int | None, label: str, low: int, high: int) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{label} inválido.")
+    try:
+        number = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} inválido.") from exc
+    if not low <= number <= high:
+        raise ValueError(f"{label}: use um valor entre {low} e {high}.")
+    return number
+
+
+def _clean_tape_members(members: list[str] | None) -> list[str]:
+    clean = []
+    for raw in members or []:
+        member = raw.strip()
+        if (
+            not member
+            or member.startswith("/")
+            or "\0" in member
+            or ".." in PurePosixPath(member).parts
+        ):
+            raise ValueError(f"Caminho inválido dentro da fita: {raw!r}")
+        clean.append(member)
+    return clean
+
+
 class MediaJobManager:
     """Executa operações de fita LTO e CD/DVD em threads de segundo plano."""
 
@@ -586,6 +615,7 @@ class MediaJobManager:
         self, *, device: str, rewind_first: bool = True, block_factor: int | None = None, user: str,
     ) -> dict:
         dev = validate_lto_device(device)
+        block_factor = _optional_int(block_factor, "Fator de bloco", 1, 4096)
         if not shutil.which("tar"):
             raise RuntimeError("Comando 'tar' não encontrado no servidor.")
         if rewind_first and not shutil.which("mt"):
@@ -609,6 +639,7 @@ class MediaJobManager:
         user: str,
     ) -> dict:
         dev = validate_lto_device(device)
+        block_factor = _optional_int(block_factor, "Fator de bloco", 1, 4096)
         dst = Path(dst_dir).resolve()
         if not dst.is_dir():
             raise ValueError("A pasta de destino precisa existir no servidor.")
@@ -616,7 +647,7 @@ class MediaJobManager:
             raise RuntimeError("Comando 'tar' não encontrado no servidor.")
         if rewind_first and not shutil.which("mt"):
             raise RuntimeError("Comando 'mt' não encontrado. Instale o pacote 'mt-st'.")
-        clean_members = [m for m in (members or []) if m and not m.startswith("/") and ".." not in Path(m).parts]
+        clean_members = _clean_tape_members(members)
         return self._submit(
             kind="lto_read",
             device=dev,
@@ -640,6 +671,7 @@ class MediaJobManager:
         user: str,
     ) -> dict:
         dev = validate_lto_device(device)
+        block_factor = _optional_int(block_factor, "Fator de bloco", 1, 4096)
         if mode not in ("append", "overwrite"):
             raise ValueError("Modo inválido: use 'append' (anexar) ou 'overwrite' (sobrescrever do início).")
         if not sources:
@@ -685,6 +717,7 @@ class MediaJobManager:
         self, *, device: str, iso_path: str, speed: int | None = None, eject_after: bool = True, user: str,
     ) -> dict:
         dev = validate_optical_device(device)
+        speed = _optional_int(speed, "Velocidade de gravação", 1, 64)
         iso = Path(iso_path).resolve()
         if not iso.is_file():
             raise FileNotFoundError("Arquivo .iso não encontrado.")
@@ -715,6 +748,7 @@ class MediaJobManager:
         user: str,
     ) -> dict:
         dev = validate_optical_device(device)
+        speed = _optional_int(speed, "Velocidade de gravação", 1, 64)
         if not sources:
             raise ValueError("Selecione ao menos um arquivo ou pasta para gravar no disco.")
         has_xorriso = shutil.which("xorriso") is not None
@@ -894,7 +928,10 @@ class MediaJobManager:
         if params.get("rewind_first", True):
             self._append_log(job_id, f"Rebobinando {device}…")
             self._run_subprocess(job_id, ["mt", "-f", device, "rewind"], cancel)
-        cmd = ["tar", "-xvf", device, "-C", params["dst_dir"]]
+        cmd = [
+            "tar", "-xvf", device, "-C", params["dst_dir"],
+            "--no-same-owner", "--no-same-permissions", "--keep-old-files", "--keep-directory-symlink",
+        ]
         if params.get("block_factor"):
             cmd.extend(["-b", str(int(params["block_factor"]))])
         members = params.get("members") or []
@@ -923,8 +960,11 @@ class MediaJobManager:
         roots_by_name: dict[str, Path] = {}
         for src in params["sources"]:
             sp = Path(src)
+            # `-C` é posicional no tar; prefixar nomes com hífen evita que sejam
+            # interpretados como outra opção da linha de comando.
+            arcname = f"./{sp.name}" if sp.name.startswith("-") else sp.name
             roots_by_name[sp.name] = sp.parent
-            cmd.extend(["-C", str(sp.parent), sp.name])
+            cmd.extend(["-C", str(sp.parent), arcname])
 
         bytes_done = 0
         files_done = 0
@@ -938,10 +978,11 @@ class MediaJobManager:
             if not name:
                 return
             files_done += 1
-            head = name.split("/", 1)[0]
+            archived_name = name[2:] if name.startswith("./") else name
+            head = archived_name.split("/", 1)[0]
             base = roots_by_name.get(head)
             if base:
-                fp = base / name.rstrip("/")
+                fp = base / archived_name.rstrip("/")
                 try:
                     if fp.is_file():
                         bytes_done += fp.stat().st_size
@@ -980,8 +1021,12 @@ class MediaJobManager:
         last_t = time.monotonic()
         last_b = 0
         chunk_size = 256 * 1024
+        created = False
         try:
-            with open(device, "rb") as rfh, dst.open("wb") as wfh:
+            # Exclusivo: não sobrescreve um ISO criado por outro processo entre o
+            # enfileiramento e o início da tarefa.
+            with open(device, "rb") as rfh, dst.open("xb") as wfh:
+                created = True
                 if total == 0:
                     try:
                         rfh.seek(0, os.SEEK_END)
@@ -1007,7 +1052,8 @@ class MediaJobManager:
                         last_b = done
                         self._update(job_id, bytes_done=done, progress=pct, speed_bps=speed)
         except Exception:
-            dst.unlink(missing_ok=True)
+            if created:
+                dst.unlink(missing_ok=True)
             raise
         _chown_to_user(dst, user)
         self._update(job_id, force=True, bytes_done=done, bytes_total=total or done)
@@ -1065,6 +1111,7 @@ class MediaJobManager:
             if not multisession:
                 cmd.extend(["-blank", "as_needed"])
             cmd.extend(["-volid", label, "-rockridge", "on", "-joliet", "on"])
+            cmd.extend(["-close", "off" if multisession else "on"])
             if speed:
                 cmd.extend(["-speed", str(int(speed))])
             for src in sources:

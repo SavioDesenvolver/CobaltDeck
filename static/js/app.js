@@ -3121,6 +3121,7 @@
       intel: 'Intel BMC',
       asrock: 'ASRock Rack',
       hwmon: 'PWM do Kernel (hwmon)',
+      unknown: 'desconhecido — selecione manualmente',
     };
 
     root.innerHTML = `
@@ -3163,7 +3164,7 @@
                   <button type="button" class="fm-btn-sm" id="ip-fan-auto">↺ Automático</button>
                 </div>
                 <select class="fan-profile" id="ip-fan-profile" aria-label="Perfil de controle da BMC">
-                  ${Object.entries(PROFILE_LABEL).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('')}
+                  ${Object.entries(PROFILE_LABEL).filter(([k]) => k !== 'unknown').map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('')}
                 </select>
               </div>
               <div class="muted" id="ip-fan-note" style="font-size:12.5px;"></div>
@@ -3338,6 +3339,7 @@
     };
 
     const sendFan = async (mode, targetPct = null) => {
+      if (fanBusy) return;
       fanBusy = true;
       try {
         const body = { mode, profile: profEl.value };

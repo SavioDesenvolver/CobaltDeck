@@ -181,6 +181,20 @@ def test_media_beta_gate_and_mock_devices(client, tmp_path, monkeypatch):
     client.post("/api/settings", json={"beta_media_drives": False})
 
 
+def test_media_job_enqueue_uses_background_thread(client, monkeypatch):
+    login(client)
+    assert client.post("/api/settings", json={"beta_media_drives": True}).status_code == 200
+    monkeypatch.setattr(
+        "app.main.media_jobs.enqueue_lto_list",
+        lambda **kwargs: {"id": "job-test", "kind": "lto_list", "status": "queued", "params": kwargs},
+    )
+    response = client.post("/api/media/lto/list", json={"device": "/dev/nst0", "rewind_first": False})
+    assert response.status_code == 200
+    assert response.json()["job"]["id"] == "job-test"
+    assert response.json()["job"]["params"]["device"] == "/dev/nst0"
+    client.post("/api/settings", json={"beta_media_drives": False})
+
+
 def test_ipmi_api(client, tmp_path, monkeypatch):
     import json
     mock_file = tmp_path / "mock_ipmi.json"
