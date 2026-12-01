@@ -177,7 +177,10 @@ class IpmiFanBody(BaseModel):
 
 @app.get("/api/ipmi")
 async def get_ipmi(_: str = Depends(current_user)):
-    return await asyncio.to_thread(ipmi_svc.snapshot)
+    snap = await asyncio.to_thread(ipmi_svc.snapshot)
+    latest = sampler.latest
+    snap["fallback_power"] = latest["power"] if latest else None
+    return snap
 
 
 @app.post("/api/ipmi/fan")

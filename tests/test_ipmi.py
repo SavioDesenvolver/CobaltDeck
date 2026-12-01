@@ -56,6 +56,18 @@ def test_parse_ipmi_sensors_categories():
     assert by_name["Chassis Intru"]["category"] == "other"
 
 
+    raw_pt = """
+    BMC Board TEMP   | 46,000     | degrees C  | ok    | na        | 5,000     | 10,000    | 105,000   | 114,000   | na
+    BB +12.0V        | 11,882     | Volts      | ok    | na        | 10,738    | 11,050    | 12,870    | 13,234    | na
+    P1 Therm Margin  | -55,000    | degrees C  | ok    | na        | na        | na        | na        | na        | na
+    """
+    pt_sensors = ipmi.parse_ipmi_sensors(raw_pt)
+    assert pt_sensors[0]["value"] == 46.0
+    assert pt_sensors[1]["value"] == 11.882
+    assert pt_sensors[1]["lcr"] == 10.738
+    assert pt_sensors[2]["value"] == -55.0
+
+
 def test_ipmi_service_mock_and_fan_state(tmp_path, monkeypatch):
     mock_file = tmp_path / "mock_ipmi.json"
     mock_file.write_text(

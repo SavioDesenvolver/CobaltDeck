@@ -27,15 +27,16 @@ FAN_PROFILES = ("auto", "dell", "supermicro", "intel", "asrock", "hwmon")
 
 
 def _run(cmd: list[str], timeout: float = 6.0) -> tuple[int, str, str]:
+    env = {**os.environ, "LC_ALL": "C", "LANG": "C"}
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
         return res.returncode, res.stdout, res.stderr
     except (OSError, subprocess.SubprocessError) as exc:
         return 1, "", str(exc)
 
 
 def _to_float(val: str) -> float | None:
-    s = (val or "").strip()
+    s = (val or "").strip().replace(",", ".")
     if not s or s.lower() in ("na", "n/a", "none", "---"):
         return None
     try:
@@ -306,6 +307,7 @@ class IpmiService:
         self._lock = threading.Lock()
         self._history: deque[dict] = deque(maxlen=HISTORY_LEN)
         self._cache: dict | None = None
+        self._cache_fixture: str | None = None
         self._stamp = 0.0
         self._bmc_cache: dict | None = None
         self._sampler_started = False
@@ -425,7 +427,12 @@ class IpmiService:
 
         fan_rpms = [f["value"] for f in fans if f["value"] is not None]
         fan_avg = round(sum(fan_rpms) / len(fan_rpms)) if fan_rpms else None
-        temp_vals = [t["value"] for t in temps if t["value"] is not None]
+        # Sensores de margem térmica (ex.: P1 Therm Margin = -55 °C) são negativos em relação a TjMax
+        real_temps = [
+            t["value"] for t in temps
+            if t["value"] is not None and not re.search(r"(margin|mrgn)", t["name"], re.I)
+        ]
+        temp_vals = real_temps or [t["value"] for t in temps if t["value"] is not None]
         temp_max = round(max(temp_vals), 1) if temp_vals else None
         temp_avg = round(sum(temp_vals) / len(temp_vals), 1) if temp_vals else None
 
@@ -465,13 +472,20 @@ class IpmiService:
         }
 
     def snapshot(self, force: bool = False) -> dict:
+        fixture = os.environ.get("PANEL_MOCK_IPMI")
         self.start_sampler()
         with self._lock:
-            if not force and self._cache and (time.monotonic() - self._stamp) < self._ttl:
+            if (
+                not force
+                and self._cache
+                and self._cache_fixture == fixture
+                and (time.monotonic() - self._stamp) < self._ttl
+            ):
                 return dict(self._cache)
         snap = self._collect_once()
         with self._lock:
             self._cache = snap
+            self._cache_fixture = fixture
             self._stamp = time.monotonic()
         return dict(snap)
 

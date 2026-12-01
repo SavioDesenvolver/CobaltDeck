@@ -3276,15 +3276,23 @@
       mainEl.hidden = false;
 
       // Consumo em watts
-      setText($('#ip-pow-val', root), d.power_w != null ? nf1.format(d.power_w) : '—');
+      const hasIpmiPow = d.power_w != null;
+      const dispPow = hasIpmiPow ? d.power_w : (d.fallback_power ? d.fallback_power.w : null);
+      setText($('#ip-pow-val', root), dispPow != null ? nf1.format(dispPow) : '—');
       const dcmi = d.dcmi;
       if (dcmi && (dcmi.min_w != null || dcmi.max_w != null || dcmi.avg_w != null)) {
         $('#ip-pow-sub', root).innerHTML = `Mín <b>${dcmi.min_w != null ? fmtWatts(dcmi.min_w) : '—'}</b> · Médio <b>${dcmi.avg_w != null ? fmtWatts(dcmi.avg_w) : '—'}</b> · Máx <b>${dcmi.max_w != null ? fmtWatts(dcmi.max_w) : '—'}</b>`;
         setText($('#ip-pow-hint', root), 'DCMI em tempo real');
-      } else {
+      } else if (hasIpmiPow) {
         const pList = (d.powers || []).slice(0, 3).map((p) => `${esc(p.name)}: <b>${p.value != null ? nf1.format(p.value) : '—'} ${esc(p.unit)}</b>`).join(' · ');
-        $('#ip-pow-sub', root).innerHTML = pList || 'Sem leitura DCMI de watts';
+        $('#ip-pow-sub', root).innerHTML = pList || 'Leitura IPMI';
         setText($('#ip-pow-hint', root), 'Sensores IPMI');
+      } else if (d.fallback_power) {
+        $('#ip-pow-sub', root).innerHTML = `${esc(d.fallback_power.label)} · <span>BMC não expõe DCMI</span>`;
+        setText($('#ip-pow-hint', root), d.fallback_power.estimated ? 'estimado (sistema)' : 'medido (sistema)');
+      } else {
+        $('#ip-pow-sub', root).innerHTML = 'Sem leitura de energia disponível';
+        setText($('#ip-pow-hint', root), 'IPMI');
       }
 
       // Ventoinhas
@@ -3301,8 +3309,8 @@
         ? `Controle manual ativo (${ctl.target_pct}%). ${profNote}. Clique em Automático para devolver o controle à BMC.`
         : `Controle térmico automático da BMC ativo. ${profNote}.`);
 
-      // Temperaturas
-      const temps = d.temps || [];
+      // Temperaturas (prioriza sensores reais antes de margens negativas)
+      const temps = (d.temps || []).slice().sort((a, b) => (b.value ?? -999) - (a.value ?? -999));
       setText($('#ip-temp-val', root), d.temp_max_c != null ? nf1.format(d.temp_max_c) : '—');
       $('#ip-temp-sub', root).innerHTML = temps.slice(0, 4).map((t) => `${esc(t.name)}: <b>${t.value != null ? nf1.format(t.value) : '—'} °C</b>`).join(' · ') || 'Sem sensores térmicos';
 
@@ -3322,7 +3330,8 @@
 
       // Gráficos
       const hist = d.history || [];
-      cPow.feed(hist);
+      const hasPowSeries = hist.some((h) => h.w != null);
+      cPow.feed(hasPowSeries ? hist : (d.fallback_power ? store.hist : hist));
       cFan.feed(hist);
       cTemp.feed(hist);
       renderSensorsTable();
