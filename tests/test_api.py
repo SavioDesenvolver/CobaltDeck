@@ -148,3 +148,65 @@ def test_terminal_websocket_rejects_anonymous(client):
     with pytest.raises(WebSocketDisconnect):
         with client.websocket_connect("/ws/terminal"):
             pass
+
+
+def test_media_beta_gate_and_mock_devices(client, tmp_path, monkeypatch):
+    import json
+    mock_file = tmp_path / "mock_media.json"
+    mock_file.write_text(
+        json.dumps({
+            "tools": {"mt": True, "tar": True, "xorriso": True, "growisofs": False, "eject": True},
+            "lto": [{"id": "st0", "device": "/dev/nst0", "model": "IBM ULT3580-HH7", "status": {"online": True, "bot": True}}],
+            "optical": [{"id": "sr0", "device": "/dev/sr0", "model": "HL-DT-ST DVDRAM", "capabilities": ["CD-R", "DVD-R"], "media": {"media_present": True, "media_type": "DVD-R", "media_state": "blank"}}],
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PANEL_MOCK_MEDIA", str(mock_file))
+    login(client)
+
+    client.post("/api/settings", json={"beta_media_drives": False})
+    assert client.get("/api/media/devices").status_code == 403
+    assert client.get("/api/media/jobs").status_code == 403
+
+    r = client.post("/api/settings", json={"beta_media_drives": True})
+    assert r.status_code == 200 and r.json()["settings"]["beta_media_drives"] is True
+
+    devs = client.get("/api/media/devices")
+    assert devs.status_code == 200
+    body = devs.json()
+    assert body["lto"][0]["device"] == "/dev/nst0"
+    assert body["optical"][0]["device"] == "/dev/sr0"
+    assert body["tools"]["xorriso"] is True
+
+    client.post("/api/settings", json={"beta_media_drives": False})
+
+
+def test_ipmi_api(client, tmp_path, monkeypatch):
+    import json
+    mock_file = tmp_path / "mock_ipmi.json"
+    mock_file.write_text(
+        json.dumps({
+            "bmc": {"manufacturer": "Supermicro", "product": "X11SSH", "firmware": "1.73"},
+            "dcmi": {"instant_w": 64.0, "min_w": 45.0, "max_w": 95.0, "avg_w": 62.0},
+            "sensors": [
+                {"name": "FAN1", "category": "fan", "value": 2400, "unit": "RPM", "status": "ok"},
+                {"name": "System Temp", "category": "temp", "value": 37.0, "unit": "degrees C", "status": "ok"},
+                {"name": "12V", "category": "voltage", "value": 12.05, "unit": "Volts", "status": "ok"},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PANEL_MOCK_IPMI", str(mock_file))
+    login(client)
+
+    snap = client.get("/api/ipmi").json()
+    assert snap["available"] is True
+    assert snap["power_w"] == 64.0
+    assert snap["fan_avg_rpm"] == 2400
+
+    res = client.post("/api/ipmi/fan", json={"mode": "manual", "target_pct": 70})
+    assert res.status_code == 200 and res.json()["fan_control"]["mode"] == "manual"
+    assert res.json()["fan_control"]["target_pct"] == 70
+
+    res_auto = client.post("/api/ipmi/fan", json={"mode": "auto"})
+    assert res_auto.status_code == 200 and res_auto.json()["fan_control"]["mode"] == "auto"

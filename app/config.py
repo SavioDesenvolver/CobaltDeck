@@ -34,6 +34,8 @@ DEFAULTS: dict = {
     "power_max_w": 65.0,
     # Resolver o nome (DNS reverso) dos destinos de rede.
     "resolve_dns": True,
+    # Recurso beta: aba para leitores/gravadores de fita LTO e CD/DVD.
+    "beta_media_drives": False,
 }
 
 LIMITS: dict[str, tuple[float, float]] = {

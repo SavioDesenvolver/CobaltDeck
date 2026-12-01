@@ -67,9 +67,15 @@
   // ------------------------------------------------------------------------
   // Estado compartilhado
   // ------------------------------------------------------------------------
-  const store = { active: false, user: '', home: '/', sys: null, hist: [], last: null, accent: null };
+  const store = { active: false, user: '', home: '/', sys: null, hist: [], last: null, accent: null, betaMedia: false };
   const hooks = { sample: [], hello: [] };
   let viewCleanup = [];
+
+  function setBetaMedia(enabled) {
+    store.betaMedia = Boolean(enabled);
+    const navItem = $('#nav-media-item');
+    if (navItem) navItem.hidden = !store.betaMedia;
+  }
 
   // ------------------------------------------------------------------------
   // Tema
@@ -221,7 +227,7 @@
     constructor(canvas, opts) {
       this.canvas = canvas;
       this.ctx = canvas.getContext('2d');
-      this.o = { window: 90, max: null, fmt: String, glow: false, ...opts };
+      this.o = { window: 90, max: null, fmt: String, glow: false, autoFeed: true, ...opts };
       this.rows = [];
       this.hover = null;
       this.w = 0;
@@ -239,7 +245,7 @@
 
     destroy() { this.ro.disconnect(); charts.delete(this); }
 
-    feed() { this.rows = store.hist.map(this.o.rowFn); this.draw(); }
+    feed(rows = store.hist) { this.rows = rows.map(this.o.rowFn); this.draw(); }
 
     resize() {
       const rect = this.canvas.parentElement.getBoundingClientRect();
@@ -335,7 +341,7 @@
     }
   }
 
-  const refreshCharts = () => charts.forEach((c) => c.feed());
+  const refreshCharts = () => charts.forEach((c) => { if (c.o.autoFeed) c.feed(); });
 
   // ------------------------------------------------------------------------
   // Modal
@@ -1029,10 +1035,35 @@
         <h2>Rede</h2>
         <label><input type="checkbox" id="s-dns"> Mostrar o nome do host nos destinos (DNS reverso)</label>
       </section>
+      <section class="panel">
+        <div class="panel-head-row">
+          <h2>Leitor de fita LTO e CD/DVD</h2>
+          <span class="beta-pill">Beta</span>
+        </div>
+        <p class="muted">Adiciona a aba <b>Mídias</b> abaixo de Arquivos para detectar unidades de fita LTO (<code>/dev/nst*</code>) e gravadores/leitores de CD/DVD (<code>/dev/sr*</code>), ler/extrair e gravar mídias em segundo plano.</p>
+        <label class="toggle-row"><input type="checkbox" id="s-beta-media"> <span>Ativar suporte beta a leitor de fita LTO e CD/DVD</span></label>
+      </section>
       <button type="button" class="btn primary" id="s-save">Salvar configurações</button>`;
     $('#s-idle', root).value = settings.power_idle_w;
     $('#s-max', root).value = settings.power_max_w;
     $('#s-dns', root).checked = settings.resolve_dns;
+    const betaEl = $('#s-beta-media', root);
+    betaEl.checked = Boolean(settings.beta_media_drives);
+    setBetaMedia(settings.beta_media_drives);
+    betaEl.addEventListener('change', async () => {
+      const wanted = betaEl.checked;
+      try {
+        const res = await api('/api/settings', {
+          method: 'POST',
+          body: JSON.stringify({ beta_media_drives: wanted }),
+        });
+        setBetaMedia(res.settings.beta_media_drives);
+        toast(wanted ? 'Suporte beta ativado — aba Mídias adicionada abaixo de Arquivos.' : 'Suporte beta desativado.');
+      } catch (e) {
+        betaEl.checked = !wanted;
+        toast(e.message, true);
+      }
+    });
     onActivate(root, '.theme-pick', (el) => setTheme(el.dataset.t));
 
     const markAccent = () => {
@@ -1059,14 +1090,16 @@
     $('#s-accent-reset', root).addEventListener('click', () => saveAccent(null));
     $('#s-save', root).addEventListener('click', async () => {
       try {
-        await api('/api/settings', {
+        const res = await api('/api/settings', {
           method: 'POST',
           body: JSON.stringify({
             power_idle_w: Number($('#s-idle', root).value),
             power_max_w: Number($('#s-max', root).value),
             resolve_dns: $('#s-dns', root).checked,
+            beta_media_drives: $('#s-beta-media', root).checked,
           }),
         });
+        setBetaMedia(res.settings.beta_media_drives);
         toast('Configurações salvas');
       } catch (e) { toast(e.message, true); }
     });
@@ -2347,12 +2380,1029 @@
   }
 
   // ------------------------------------------------------------------------
+  // Mídias removíveis: Fitas LTO e CD/DVD (Beta)
+  // ------------------------------------------------------------------------
+  const MEDIA_ICO = {
+    lto: '<svg viewBox="0 0 48 48" aria-hidden="true"><rect x="6" y="10" width="36" height="28" rx="4" fill="none" stroke="currentColor" stroke-width="2.4"/><circle cx="17" cy="24" r="6" fill="none" stroke="currentColor" stroke-width="2.2"/><circle cx="31" cy="24" r="6" fill="none" stroke="currentColor" stroke-width="2.2"/><circle cx="17" cy="24" r="2" fill="currentColor"/><circle cx="31" cy="24" r="2" fill="currentColor"/><path d="M17 30h14" stroke="currentColor" stroke-width="2"/></svg>',
+    optical: '<svg viewBox="0 0 48 48" aria-hidden="true"><circle cx="24" cy="24" r="17" fill="none" stroke="currentColor" stroke-width="2.4"/><circle cx="24" cy="24" r="5" fill="none" stroke="currentColor" stroke-width="2.4"/><circle cx="24" cy="24" r="1.5" fill="currentColor"/><path d="M12 14l7 6M36 34l-7-6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+  };
+
+  function viewMedia(root) {
+    if (!store.betaMedia) {
+      root.innerHTML = `
+        <div class="note warn">
+          O suporte beta a leitores de fita LTO e CD/DVD está desativado nas configurações.
+        </div>
+        <div class="toolbar" style="margin-top:14px;">
+          <button type="button" class="btn primary" id="md-go-settings">Ativar em Configurações</button>
+        </div>`;
+      $('#md-go-settings', root).addEventListener('click', () => { location.hash = '#/settings'; });
+      return;
+    }
+
+    root.innerHTML = `
+      <div class="media-top">
+        <div class="page-head" style="margin-bottom:0;">
+          <div class="panel-head-row">
+            <p>Unidades de fita LTO (<code>/dev/nst*</code>) e gravadores/leitores de CD/DVD (<code>/dev/sr*</code>).</p>
+            <span class="beta-pill">Beta</span>
+          </div>
+        </div>
+        <button type="button" class="btn" id="md-refresh">↻ Atualizar unidades</button>
+      </div>
+      <div class="media-tools" id="md-tools"></div>
+      <div id="md-tools-warn" class="note" hidden></div>
+      <h2 class="section-title">Unidades de fita LTO</h2>
+      <div class="media-grid" id="md-lto"><div class="skeleton"></div></div>
+      <h2 class="section-title">Leitores e gravadores de CD / DVD</h2>
+      <div class="media-grid" id="md-optical"><div class="skeleton"></div></div>
+      <div class="toolbar" style="margin:28px 0 12px; justify-content:space-between;">
+        <h2 class="section-title" style="margin:0;">Tarefas em segundo plano (fita e disco)</h2>
+        <button type="button" class="fm-btn-sm" id="md-jobs-clear">Limpar concluídas</button>
+      </div>
+      <div class="media-jobs" id="md-jobs"></div>`;
+
+    const toolsEl = $('#md-tools', root);
+    const toolsWarnEl = $('#md-tools-warn', root);
+    const ltoEl = $('#md-lto', root);
+    const optEl = $('#md-optical', root);
+    const jobsEl = $('#md-jobs', root);
+
+    let inventory = { lto: [], optical: [], tools: {} };
+    let jobs = [];
+    let prevActiveIds = new Set();
+
+    async function loadPlacesPaths() {
+      try {
+        const p = await api('/api/files/places');
+        return [
+          { label: 'Pasta pessoal', path: p.home || '/' },
+          ...(p.pools || []).map((x) => ({ label: `Pool ${x.name} (${x.level})`, path: x.path })),
+          ...(p.disks || []).map((x) => ({ label: `Disco ${x.name}`, path: x.path })),
+          ...(p.mounts || []).filter((m) => m.kind === 'smb').map((m) => ({ label: `${m.name} (SMB)`, path: m.path })),
+        ];
+      } catch {
+        return [{ label: 'Pasta pessoal', path: store.home || '/' }];
+      }
+    }
+
+    function attachInlinePicker(container, { mode, startPath, extFilter = null, onApply }) {
+      let curPath = startPath || store.home || '/';
+      let selected = new Set();
+      let entries = [];
+      container.hidden = false;
+      container.innerHTML = `
+        <div class="panel" style="max-width:none; margin:8px 0 0; padding:14px;">
+          <div class="toolbar" style="gap:8px;">
+            <button type="button" class="fm-btn-sm" data-pk-up>↑ Acima</button>
+            <input type="text" data-pk-path style="flex:1;min-width:140px;background:var(--surface-2);border:1px solid var(--line);border-radius:var(--r-sm);padding:6px 10px;" value="${esc(curPath)}">
+            <button type="button" class="fm-btn-sm" data-pk-go>Abrir</button>
+          </div>
+          <div class="picker-list" data-pk-list><div class="fm-loading" style="padding:18px;">Carregando…</div></div>
+          <div class="toolbar" style="justify-content:space-between;">
+            <span class="muted" data-pk-info style="font-size:13px;"></span>
+            <div style="display:flex;gap:8px;">
+              <button type="button" class="fm-btn-sm" data-pk-close>Fechar</button>
+              <button type="button" class="fm-btn-sm primary" data-pk-use>${mode === 'dir' ? 'Usar esta pasta' : 'Confirmar seleção'}</button>
+            </div>
+          </div>
+        </div>`;
+
+      const pathIn = $('[data-pk-path]', container);
+      const listEl = $('[data-pk-list]', container);
+      const infoEl = $('[data-pk-info]', container);
+
+      const updateInfo = () => {
+        if (mode === 'dir') setText(infoEl, `Pasta atual: ${curPath}`);
+        else if (mode === 'file') setText(infoEl, selected.size ? `Selecionado: ${[...selected][0]}` : 'Clique em um arquivo');
+        else setText(infoEl, `${selected.size} selecionado(s)`);
+      };
+
+      const load = async (p) => {
+        curPath = p;
+        pathIn.value = p;
+        updateInfo();
+        listEl.innerHTML = '<div class="fm-loading" style="padding:18px;">Carregando…</div>';
+        try {
+          const res = await api(`/api/files/list?path=${encodeURIComponent(p)}`);
+          if (res.error) { listEl.innerHTML = `<div class="fm-err" style="padding:18px;">${esc(res.error)}</div>`; return; }
+          curPath = res.path || p;
+          pathIn.value = curPath;
+          entries = (res.entries || []).filter((e) => {
+            if (mode === 'dir') return e.is_dir;
+            if (!e.is_dir && extFilter && !e.name.toLowerCase().endsWith(extFilter)) return false;
+            return true;
+          });
+          render();
+          updateInfo();
+        } catch (err) {
+          listEl.innerHTML = `<div class="fm-err" style="padding:18px;">${esc(err.message)}</div>`;
+        }
+      };
+
+      const render = () => {
+        if (!entries.length) {
+          listEl.innerHTML = '<div class="fm-empty" style="padding:18px;">Nenhum item compatível aqui.</div>';
+          return;
+        }
+        listEl.innerHTML = entries.map((e) => {
+          const isSel = selected.has(e.path);
+          return `<div class="picker-row${isSel ? ' sel' : ''}" data-path="${esc(e.path)}" data-dir="${e.is_dir}">
+            ${mode === 'multi' ? `<input type="checkbox" ${isSel ? 'checked' : ''} aria-label="Selecionar ${esc(e.name)}">` : ''}
+            <span>${e.is_dir ? '📁' : '📄'}</span>
+            <span class="picker-name">${esc(e.name)}</span>
+            <span class="muted" style="font-size:12px;">${e.is_dir ? '' : fmtBytes(e.size)}</span>
+          </div>`;
+        }).join('');
+      };
+
+      listEl.addEventListener('click', (ev) => {
+        const row = ev.target.closest('.picker-row');
+        if (!row) return;
+        const p = row.dataset.path;
+        const isDir = row.dataset.dir === 'true';
+        if (mode === 'multi' && ev.target.type === 'checkbox') {
+          if (ev.target.checked) selected.add(p); else selected.delete(p);
+          row.classList.toggle('sel', ev.target.checked);
+          updateInfo();
+          return;
+        }
+        if (isDir) {
+          load(p);
+        } else if (mode === 'file') {
+          selected = new Set([p]);
+          render();
+          updateInfo();
+        } else if (mode === 'multi') {
+          if (selected.has(p)) selected.delete(p); else selected.add(p);
+          render();
+          updateInfo();
+        }
+      });
+
+      $('[data-pk-up]', container).addEventListener('click', () => {
+        const parent = curPath === '/' ? '/' : curPath.replace(/\/+$/, '').replace(/\/[^/]+$/, '') || '/';
+        load(parent);
+      });
+      $('[data-pk-go]', container).addEventListener('click', () => load(pathIn.value.trim() || '/'));
+      pathIn.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') load(pathIn.value.trim() || '/'); });
+      $('[data-pk-close]', container).addEventListener('click', () => { container.hidden = true; container.innerHTML = ''; });
+      $('[data-pk-use]', container).addEventListener('click', () => {
+        if (mode === 'dir') onApply(curPath);
+        else if (mode === 'file') {
+          const val = [...selected][0];
+          if (!val) { toast('Selecione um arquivo.', true); return; }
+          onApply(val);
+        } else {
+          if (!selected.size) { toast('Selecione ao menos um item.', true); return; }
+          onApply([...selected]);
+        }
+        container.hidden = true;
+        container.innerHTML = '';
+      });
+      load(curPath);
+    }
+
+    function renderInventory() {
+      const tools = inventory.tools || {};
+      const toolList = ['mt', 'tar', 'xorriso', 'growisofs', 'eject'];
+      toolsEl.innerHTML = toolList.map((t) =>
+        `<span class="tag ${tools[t] ? 'good' : ''}">${esc(t)}: ${tools[t] ? 'ok' : 'ausente'}</span>`
+      ).join('');
+      const missing = ['mt', 'xorriso', 'eject'].filter((t) => !tools[t]);
+      toolsWarnEl.hidden = missing.length === 0;
+      if (missing.length) {
+        toolsWarnEl.innerHTML = `Ferramentas opcionais ausentes no servidor (<b>${esc(missing.join(', '))}</b>). Para suporte completo no Debian, execute: <code>sudo apt install mt-st xorriso eject</code>`;
+      }
+
+      const ltos = inventory.lto || [];
+      ltoEl.innerHTML = ltos.length ? ltos.map((d) => {
+        const st = d.status || {};
+        const tags = [];
+        if (st.online) tags.push('<span class="tag good">Fita pronta (Online)</span>');
+        else if (st.no_media) tags.push('<span class="tag">Sem fita inserida</span>');
+        else tags.push('<span class="tag">Aguardando status</span>');
+        if (st.write_protected) tags.push('<span class="tag hot">Protegida contra gravação</span>');
+        if (st.bot) tags.push('<span class="tag">Início (BOT)</span>');
+        if (st.eod) tags.push('<span class="tag">Fim dos dados (EOD)</span>');
+        if (st.file_number != null) tags.push(`<span class="tag">Arquivo #${st.file_number}</span>`);
+        if (st.block_size != null) tags.push(`<span class="tag">Bloco ${st.block_size} B</span>`);
+        return `
+          <article class="media-card" data-lto="${esc(d.device)}">
+            <div class="media-card-head">
+              <div class="media-ico lto">${MEDIA_ICO.lto}</div>
+              <div style="min-width:0;">
+                <div class="media-title">${esc(d.model)}</div>
+                <div class="media-sub">${esc(d.device)}${d.rev ? ` · fw ${esc(d.rev)}` : ''}</div>
+              </div>
+            </div>
+            <div class="tags">${tags.join('')}</div>
+            <div class="media-actions-row">
+              <button type="button" class="btn primary" data-lto-op="list">Ler índice</button>
+              <button type="button" class="btn" data-lto-op="read">Ler / Extrair</button>
+              <button type="button" class="btn" data-lto-op="write">Escrever na fita</button>
+            </div>
+            <div class="media-actions-row">
+              <button type="button" class="fm-btn-sm" data-lto-mt="status">Status</button>
+              <button type="button" class="fm-btn-sm" data-lto-mt="rewind">Rebobinar</button>
+              <button type="button" class="fm-btn-sm" data-lto-mt="eod">Ir ao fim (EOD)</button>
+              <button type="button" class="fm-btn-sm" data-lto-mt="eject">Ejetar</button>
+              <button type="button" class="fm-btn-sm danger" data-lto-mt="erase">Apagar fita</button>
+            </div>
+          </article>`;
+      }).join('') : '<div class="note">Nenhuma unidade de fita LTO (<code>/dev/nst*</code> ou <code>/dev/st*</code>) detectada neste servidor.</div>';
+
+      const opt = inventory.optical || [];
+      optEl.innerHTML = opt.length ? opt.map((d) => {
+        const m = d.media || {};
+        const tags = [];
+        if (m.media_present) tags.push(`<span class="tag good">${esc(m.media_type || 'Mídia inserida')}</span>`);
+        else tags.push('<span class="tag">Bandeja vazia</span>');
+        if (m.media_state === 'blank') tags.push('<span class="tag kind">Em branco (gravável)</span>');
+        else if (m.media_state === 'appendable') tags.push('<span class="tag kind">Multisessão aberta</span>');
+        else if (m.media_state === 'complete') tags.push('<span class="tag">Finalizado</span>');
+        if (m.label) tags.push(`<span class="tag">Rótulo: ${esc(m.label)}</span>`);
+        if (m.fstype) tags.push(`<span class="tag">${esc(m.fstype)}</span>`);
+        if (d.size) tags.push(`<span class="tag">${fmtBytes(d.size)}</span>`);
+        if (d.mountpoint) tags.push(`<span class="tag good">Montado em ${esc(d.mountpoint)}</span>`);
+        const isRw = Boolean(m.media_type && /(RW|RE|RAM)/i.test(m.media_type));
+        return `
+          <article class="media-card" data-opt="${esc(d.device)}" data-label="${esc(m.label || 'disco')}">
+            <div class="media-card-head">
+              <div class="media-ico optical">${MEDIA_ICO.optical}</div>
+              <div style="min-width:0;">
+                <div class="media-title">${esc(d.model)}</div>
+                <div class="media-sub">${esc(d.device)}${d.capabilities && d.capabilities.length ? ` · ${esc(d.capabilities.join(', '))}` : ''}</div>
+              </div>
+            </div>
+            <div class="tags">${tags.join('')}</div>
+            <div class="media-actions-row">
+              ${d.mountpoint
+                ? `<button type="button" class="btn primary" data-opt-open="${esc(d.mountpoint)}">Abrir arquivos</button>
+                   <button type="button" class="btn" data-opt-ctrl="umount">Desmontar</button>`
+                : `<button type="button" class="btn" data-opt-ctrl="mount">Montar e ler arquivos</button>`}
+              <button type="button" class="btn" data-opt-op="read_iso">Ler para .ISO</button>
+              <button type="button" class="btn primary" data-opt-op="write_files">Gravar arquivos</button>
+              <button type="button" class="btn" data-opt-op="write_iso">Gravar .ISO</button>
+            </div>
+            <div class="media-actions-row">
+              <button type="button" class="fm-btn-sm" data-opt-ctrl="eject">Ejetar</button>
+              <button type="button" class="fm-btn-sm" data-opt-ctrl="close_tray">Fechar bandeja</button>
+              ${isRw ? `<button type="button" class="fm-btn-sm danger" data-opt-ctrl="blank_fast">Apagar mídia RW</button>` : ''}
+            </div>
+          </article>`;
+      }).join('') : '<div class="note">Nenhum leitor ou gravador de CD/DVD (<code>/dev/sr*</code>) detectado neste servidor.</div>';
+    }
+
+    const JOB_STATE = { queued: 'Na fila', running: 'Em andamento', done: 'Concluída', error: 'Erro', cancelled: 'Cancelada' };
+    function renderJobs() {
+      if (!jobs.length) {
+        jobsEl.innerHTML = '<div class="note">Nenhuma tarefa de fita ou disco registrada ainda.</div>';
+        return;
+      }
+      jobsEl.innerHTML = jobs.map((j) => {
+        const pct = j.status === 'done' ? 100 : (j.progress || (j.bytes_total > 0 ? Math.min(99, Math.round((j.bytes_done / j.bytes_total) * 100)) : 0));
+        const active = j.status === 'queued' || j.status === 'running';
+        const stateCls = j.status === 'done' ? 'online' : (j.status === 'error' || j.status === 'cancelled') ? 'faulty' : 'syncing';
+        const metaParts = [];
+        if (j.bytes_total) metaParts.push(`${fmtBytes(j.bytes_done)} / ${fmtBytes(j.bytes_total)}`);
+        else if (j.bytes_done) metaParts.push(fmtBytes(j.bytes_done));
+        if (j.files_done) metaParts.push(plural(j.files_done, 'arquivo', 'arquivos'));
+        if (j.speed_bps) metaParts.push(fmtRate(j.speed_bps));
+        return `
+          <div class="media-job">
+            <div class="fm-tf-top">
+              <span class="fm-tf-name">${esc(j.label)}</span>
+              <span class="state ${stateCls}">${esc(JOB_STATE[j.status] || j.status)}</span>
+              ${active ? `<button type="button" class="fm-btn-sm danger" data-job-cancel="${esc(j.id)}">Cancelar</button>` : ''}
+              ${j.kind === 'lto_list' && j.entries && j.entries.length ? `<button type="button" class="fm-btn-sm primary" data-job-entries="${esc(j.id)}">Ver índice (${j.entries.length})</button>` : ''}
+              ${j.logs && j.logs.length ? `<button type="button" class="fm-btn-sm" data-job-log="${esc(j.id)}">Ver log</button>` : ''}
+            </div>
+            ${j.current_file || metaParts.length ? `<div class="fm-tf-meta"><span>${esc(j.current_file || '')}</span><span>${esc(metaParts.join(' · '))}</span></div>` : ''}
+            ${j.error && j.status === 'error' ? `<div class="form-error" style="min-height:0;">${esc(j.error)}</div>` : ''}
+            <div class="fm-tf-bar"><i style="width:${pct}%"></i></div>
+          </div>`;
+      }).join('');
+    }
+
+    async function refreshDevices() {
+      try {
+        inventory = await api('/api/media/devices');
+        renderInventory();
+      } catch (e) {
+        ltoEl.innerHTML = `<div class="note warn">${esc(e.message)}</div>`;
+        optEl.innerHTML = '';
+      }
+    }
+
+    async function refreshJobs() {
+      try {
+        const res = await api('/api/media/jobs');
+        jobs = res.jobs || [];
+        const activeIds = new Set(jobs.filter((j) => j.status === 'queued' || j.status === 'running').map((j) => j.id));
+        const finishedOne = [...prevActiveIds].some((id) => !activeIds.has(id));
+        prevActiveIds = activeIds;
+        renderJobs();
+        if (finishedOne) refreshDevices();
+      } catch { /* erro já tratado ou beta desativado */ }
+    }
+
+    // ---- Modais de operação LTO ----
+    async function openLtoReadModal(device, preselectedMembers = []) {
+      const places = await loadPlacesPaths();
+      const body = openModal({
+        title: `Ler / Extrair da fita LTO (${device})`,
+        subtitle: 'A extração via tar roda em segundo plano no servidor.',
+        wide: true,
+        html: `
+          <label class="field">Pasta de destino no servidor
+            <div class="input-row">
+              <input type="text" id="ml-dst" value="${esc(store.home || '/')}" spellcheck="false">
+              <button type="button" class="btn" id="ml-pick-dst">Procurar…</button>
+            </div>
+          </label>
+          <div id="ml-picker" hidden></div>
+          <div class="fm-dest-list">
+            ${places.map((p) => `<button type="button" class="fm-dest-pick" data-dst="${esc(p.path)}"><span>${esc(p.label)}</span><span class="muted">${esc(p.path)}</span></button>`).join('')}
+          </div>
+          <div class="fields">
+            <label class="field">Fator de bloco tar (opcional, ex.: 128 = 64 KiB)
+              <input type="number" id="ml-blk" min="1" placeholder="Padrão do sistema">
+            </label>
+            <label class="field">Arquivos específicos (1 por linha; vazio = tudo)
+              <textarea id="ml-members" rows="2" placeholder="Opcional">${esc(preselectedMembers.join('\n'))}</textarea>
+            </label>
+          </div>
+          <label class="toggle-row"><input type="checkbox" id="ml-rewind" checked> <span>Rebobinar a fita antes de ler</span></label>
+          <div class="toolbar"><button type="button" class="btn primary" id="ml-go">Iniciar extração no servidor</button></div>`,
+      });
+      $$('.fm-dest-pick', body).forEach((b) => b.addEventListener('click', () => { $('#ml-dst', body).value = b.dataset.dst; }));
+      $('#ml-pick-dst', body).addEventListener('click', () => {
+        attachInlinePicker($('#ml-picker', body), {
+          mode: 'dir',
+          startPath: $('#ml-dst', body).value.trim() || store.home || '/',
+          onApply: (p) => { $('#ml-dst', body).value = p; },
+        });
+      });
+      $('#ml-go', body).addEventListener('click', async () => {
+        const dst_dir = $('#ml-dst', body).value.trim();
+        const blk = $('#ml-blk', body).value.trim();
+        const members = $('#ml-members', body).value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        try {
+          await api('/api/media/lto/read', {
+            method: 'POST',
+            body: JSON.stringify({
+              device,
+              dst_dir,
+              rewind_first: $('#ml-rewind', body).checked,
+              block_factor: blk ? Number(blk) : null,
+              members,
+            }),
+          });
+          closeModal();
+          toast('Extração da fita LTO iniciada no servidor.');
+          refreshJobs();
+        } catch (err) { toast(err.message, true); }
+      });
+    }
+
+    function openLtoWriteModal(device) {
+      const body = openModal({
+        title: `Escrever na fita LTO (${device})`,
+        subtitle: 'Grava arquivos ou pastas do servidor na fita usando tar.',
+        wide: true,
+        html: `
+          <label class="field">Arquivos ou pastas de origem no servidor (1 caminho por linha)
+            <div class="input-row">
+              <textarea id="mw-src" rows="3" placeholder="/srv/backups&#10;/home/usuario/arquivo.tar.gz"></textarea>
+              <button type="button" class="btn" id="mw-pick-src">Escolher…</button>
+            </div>
+          </label>
+          <div id="mw-picker" hidden></div>
+          <div class="fields">
+            <label class="field">Modo de gravação na fita
+              <select id="mw-mode">
+                <option value="append">Anexar ao final dos dados (EOD)</option>
+                <option value="overwrite">Sobrescrever do início da fita (Rebobinar)</option>
+              </select>
+            </label>
+            <label class="field">Fator de bloco tar (opcional)
+              <input type="number" id="mw-blk" min="1" placeholder="Padrão do sistema">
+            </label>
+          </div>
+          <div class="toolbar"><button type="button" class="btn primary" id="mw-go">Iniciar gravação na fita</button></div>`,
+      });
+      $('#mw-pick-src', body).addEventListener('click', () => {
+        attachInlinePicker($('#mw-picker', body), {
+          mode: 'multi',
+          startPath: store.home || '/',
+          onApply: (paths) => {
+            const cur = $('#mw-src', body).value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+            $('#mw-src', body).value = [...new Set([...cur, ...paths])].join('\n');
+          },
+        });
+      });
+      $('#mw-go', body).addEventListener('click', async () => {
+        const sources = $('#mw-src', body).value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        const mode = $('#mw-mode', body).value;
+        const blk = $('#mw-blk', body).value.trim();
+        if (mode === 'overwrite' && !confirm(`ATENÇÃO: sobrescrever a partir do início da fita em ${device} apagará gravações anteriores. Continuar?`)) return;
+        try {
+          await api('/api/media/lto/write', {
+            method: 'POST',
+            body: JSON.stringify({ device, sources, mode, block_factor: blk ? Number(blk) : null }),
+          });
+          closeModal();
+          toast('Gravação na fita LTO iniciada no servidor.');
+          refreshJobs();
+        } catch (err) { toast(err.message, true); }
+      });
+    }
+
+    // ---- Modais de operação CD / DVD ----
+    async function openOpticalReadIsoModal(device, defaultLabel) {
+      const places = await loadPlacesPaths();
+      const body = openModal({
+        title: `Extrair imagem .ISO (${device})`,
+        subtitle: 'Cria uma cópia exata em arquivo .iso no servidor.',
+        wide: true,
+        html: `
+          <div class="fields">
+            <label class="field">Pasta de destino no servidor
+              <div class="input-row">
+                <input type="text" id="oi-dst" value="${esc(store.home || '/')}" spellcheck="false">
+                <button type="button" class="btn" id="oi-pick">Procurar…</button>
+              </div>
+            </label>
+            <label class="field">Nome do arquivo .iso
+              <input type="text" id="oi-name" value="${esc((defaultLabel || 'disco') + '.iso')}">
+            </label>
+          </div>
+          <div id="oi-picker" hidden></div>
+          <div class="fm-dest-list">
+            ${places.map((p) => `<button type="button" class="fm-dest-pick" data-dst="${esc(p.path)}"><span>${esc(p.label)}</span><span class="muted">${esc(p.path)}</span></button>`).join('')}
+          </div>
+          <div class="toolbar"><button type="button" class="btn primary" id="oi-go">Iniciar extração .ISO</button></div>`,
+      });
+      $$('.fm-dest-pick', body).forEach((b) => b.addEventListener('click', () => { $('#oi-dst', body).value = b.dataset.dst; }));
+      $('#oi-pick', body).addEventListener('click', () => {
+        attachInlinePicker($('#oi-picker', body), {
+          mode: 'dir',
+          startPath: $('#oi-dst', body).value.trim() || store.home || '/',
+          onApply: (p) => { $('#oi-dst', body).value = p; },
+        });
+      });
+      $('#oi-go', body).addEventListener('click', async () => {
+        try {
+          await api('/api/media/optical/read_iso', {
+            method: 'POST',
+            body: JSON.stringify({
+              device,
+              dst_dir: $('#oi-dst', body).value.trim(),
+              filename: $('#oi-name', body).value.trim() || 'disco.iso',
+            }),
+          });
+          closeModal();
+          toast('Extração de ISO iniciada no servidor.');
+          refreshJobs();
+        } catch (err) { toast(err.message, true); }
+      });
+    }
+
+    function openOpticalWriteFilesModal(device) {
+      const body = openModal({
+        title: `Gravar arquivos em CD / DVD (${device})`,
+        subtitle: 'Cria sistema ISO9660/Joliet/RockRidge e grava direto na mídia.',
+        wide: true,
+        html: `
+          <label class="field">Arquivos ou pastas para gravar (1 caminho por linha)
+            <div class="input-row">
+              <textarea id="of-src" rows="3" placeholder="/home/usuario/arquivos"></textarea>
+              <button type="button" class="btn" id="of-pick">Escolher…</button>
+            </div>
+          </label>
+          <div id="of-picker" hidden></div>
+          <div class="fields">
+            <label class="field">Rótulo do disco
+              <input type="text" id="of-label" value="COBALTDECK" maxlength="32">
+            </label>
+            <label class="field">Velocidade (opcional)
+              <input type="number" id="of-speed" min="1" max="64" placeholder="Automática">
+            </label>
+          </div>
+          <label class="toggle-row"><input type="checkbox" id="of-multi"> <span>Manter multisessão aberta (permite gravar mais depois)</span></label>
+          <label class="toggle-row"><input type="checkbox" id="of-eject" checked> <span>Ejetar disco ao concluir</span></label>
+          <div class="toolbar"><button type="button" class="btn primary" id="of-go">Iniciar gravação em CD/DVD</button></div>`,
+      });
+      $('#of-pick', body).addEventListener('click', () => {
+        attachInlinePicker($('#of-picker', body), {
+          mode: 'multi',
+          startPath: store.home || '/',
+          onApply: (paths) => {
+            const cur = $('#of-src', body).value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+            $('#of-src', body).value = [...new Set([...cur, ...paths])].join('\n');
+          },
+        });
+      });
+      $('#of-go', body).addEventListener('click', async () => {
+        const sources = $('#of-src', body).value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        const speed = $('#of-speed', body).value.trim();
+        try {
+          await api('/api/media/optical/write_files', {
+            method: 'POST',
+            body: JSON.stringify({
+              device,
+              sources,
+              volume_label: $('#of-label', body).value.trim() || 'COBALTDECK',
+              multisession: $('#of-multi', body).checked,
+              speed: speed ? Number(speed) : null,
+              eject_after: $('#of-eject', body).checked,
+            }),
+          });
+          closeModal();
+          toast('Gravação do disco iniciada no servidor.');
+          refreshJobs();
+        } catch (err) { toast(err.message, true); }
+      });
+    }
+
+    function openOpticalWriteIsoModal(device) {
+      const body = openModal({
+        title: `Gravar imagem .ISO em CD / DVD (${device})`,
+        subtitle: 'Grava uma imagem .iso existente no servidor diretamente no disco.',
+        wide: true,
+        html: `
+          <label class="field">Arquivo .iso no servidor
+            <div class="input-row">
+              <input type="text" id="ob-iso" placeholder="/home/usuario/debian.iso" spellcheck="false">
+              <button type="button" class="btn" id="ob-pick">Procurar .iso…</button>
+            </div>
+          </label>
+          <div id="ob-picker" hidden></div>
+          <label class="field" style="max-width:240px;">Velocidade (opcional)
+            <input type="number" id="ob-speed" min="1" max="64" placeholder="Automática">
+          </label>
+          <label class="toggle-row"><input type="checkbox" id="ob-eject" checked> <span>Ejetar disco ao concluir</span></label>
+          <div class="toolbar"><button type="button" class="btn primary" id="ob-go">Gravar imagem .ISO</button></div>`,
+      });
+      $('#ob-pick', body).addEventListener('click', () => {
+        attachInlinePicker($('#ob-picker', body), {
+          mode: 'file',
+          extFilter: '.iso',
+          startPath: store.home || '/',
+          onApply: (p) => { $('#ob-iso', body).value = p; },
+        });
+      });
+      $('#ob-go', body).addEventListener('click', async () => {
+        const speed = $('#ob-speed', body).value.trim();
+        try {
+          await api('/api/media/optical/write_iso', {
+            method: 'POST',
+            body: JSON.stringify({
+              device,
+              iso_path: $('#ob-iso', body).value.trim(),
+              speed: speed ? Number(speed) : null,
+              eject_after: $('#ob-eject', body).checked,
+            }),
+          });
+          closeModal();
+          toast('Gravação da imagem ISO iniciada no servidor.');
+          refreshJobs();
+        } catch (err) { toast(err.message, true); }
+      });
+    }
+
+    function openTapeIndexModal(job) {
+      const entries = job.entries || [];
+      const body = openModal({
+        title: `Conteúdo da fita (${job.device})`,
+        subtitle: plural(entries.length, 'entrada encontrada', 'entradas encontradas'),
+        wide: true,
+        html: `
+          <div class="table-wrap"><table class="tbl">
+            <thead><tr><th style="width:36px;"></th><th>Caminho na fita</th><th class="r">Tamanho</th><th>Modificado</th></tr></thead>
+            <tbody>
+              ${entries.map((e, i) => `
+                <tr>
+                  <td><input type="checkbox" class="tape-pick" value="${esc(e.name)}" aria-label="Selecionar ${esc(e.name)}"></td>
+                  <td class="name" title="${esc(e.name)}">${esc(e.name)}</td>
+                  <td class="r">${e.is_dir ? 'pasta' : fmtBytes(e.size)}</td>
+                  <td>${esc(e.mtime)}</td>
+                </tr>`).join('')}
+            </tbody>
+          </table></div>
+          <div class="toolbar">
+            <button type="button" class="btn primary" id="tp-extract-sel">Extrair selecionados</button>
+            <button type="button" class="btn" id="tp-extract-all">Extrair tudo</button>
+          </div>`,
+      });
+      $('#tp-extract-sel', body).addEventListener('click', () => {
+        const picked = $$('.tape-pick:checked', body).map((c) => c.value);
+        if (!picked.length) { toast('Marque ao menos um item.', true); return; }
+        openLtoReadModal(job.device, picked);
+      });
+      $('#tp-extract-all', body).addEventListener('click', () => openLtoReadModal(job.device, []));
+    }
+
+    // ---- Eventos ----
+    $('#md-refresh', root).addEventListener('click', refreshDevices);
+    $('#md-jobs-clear', root).addEventListener('click', async () => {
+      try { await api('/api/media/jobs', { method: 'DELETE' }); refreshJobs(); }
+      catch (err) { toast(err.message, true); }
+    });
+
+    ltoEl.addEventListener('click', async (e) => {
+      const card = e.target.closest('[data-lto]');
+      if (!card) return;
+      const device = card.dataset.lto;
+      const opBtn = e.target.closest('[data-lto-op]');
+      if (opBtn) {
+        const op = opBtn.dataset.ltoOp;
+        if (op === 'list') {
+          try {
+            await api('/api/media/lto/list', { method: 'POST', body: JSON.stringify({ device, rewind_first: true }) });
+            toast(`Leitura do índice de ${device} iniciada.`);
+            refreshJobs();
+          } catch (err) { toast(err.message, true); }
+        } else if (op === 'read') openLtoReadModal(device);
+        else if (op === 'write') openLtoWriteModal(device);
+        return;
+      }
+      const mtBtn = e.target.closest('[data-lto-mt]');
+      if (mtBtn) {
+        const action = mtBtn.dataset.ltoMt;
+        if (action === 'erase' && !confirm(`ATENÇÃO: apagar a fita inteira em ${device} pode levar horas e destrói todos os dados. Continuar?`)) return;
+        try {
+          const res = await api('/api/media/lto/control', { method: 'POST', body: JSON.stringify({ device, action }) });
+          if (action === 'status') { toast('Status da fita atualizado.'); refreshDevices(); }
+          else if (res.job) { toast(`${res.job.label} iniciada.`); refreshJobs(); }
+        } catch (err) { toast(err.message, true); }
+      }
+    });
+
+    optEl.addEventListener('click', async (e) => {
+      const openBtn = e.target.closest('[data-opt-open]');
+      if (openBtn) {
+        location.hash = `#/files?path=${encodeURIComponent(openBtn.dataset.optOpen)}`;
+        return;
+      }
+      const card = e.target.closest('[data-opt]');
+      if (!card) return;
+      const device = card.dataset.opt;
+      const label = card.dataset.label;
+      const opBtn = e.target.closest('[data-opt-op]');
+      if (opBtn) {
+        const op = opBtn.dataset.optOp;
+        if (op === 'read_iso') openOpticalReadIsoModal(device, label);
+        else if (op === 'write_files') openOpticalWriteFilesModal(device);
+        else if (op === 'write_iso') openOpticalWriteIsoModal(device);
+        return;
+      }
+      const ctrlBtn = e.target.closest('[data-opt-ctrl]');
+      if (ctrlBtn) {
+        const action = ctrlBtn.dataset.optCtrl;
+        if (action === 'blank_fast' && !confirm(`Apagar a mídia regravável em ${device}?`)) return;
+        try {
+          const res = await api('/api/media/optical/control', { method: 'POST', body: JSON.stringify({ device, action }) });
+          if (res.job) { toast(`${res.job.label} iniciada.`); refreshJobs(); }
+          else {
+            toast(action === 'mount' ? `Disco montado em ${res.mountpoint}` : 'Comando executado.');
+            refreshDevices();
+          }
+        } catch (err) { toast(err.message, true); }
+      }
+    });
+
+    jobsEl.addEventListener('click', async (e) => {
+      const cancelBtn = e.target.closest('[data-job-cancel]');
+      if (cancelBtn) {
+        try { await api(`/api/media/jobs/${encodeURIComponent(cancelBtn.dataset.jobCancel)}/cancel`, { method: 'POST' }); refreshJobs(); }
+        catch (err) { toast(err.message, true); }
+        return;
+      }
+      const entriesBtn = e.target.closest('[data-job-entries]');
+      if (entriesBtn) {
+        const job = jobs.find((x) => x.id === entriesBtn.dataset.jobEntries);
+        if (job) openTapeIndexModal(job);
+        return;
+      }
+      const logBtn = e.target.closest('[data-job-log]');
+      if (logBtn) {
+        const job = jobs.find((x) => x.id === logBtn.dataset.jobLog);
+        if (job) {
+          openModal({
+            title: `Log da tarefa`,
+            subtitle: job.label,
+            wide: true,
+            html: `<pre class="media-log">${esc((job.logs || []).join('\n') || 'Sem saída registrada.')}</pre>`,
+          });
+        }
+      }
+    });
+
+    refreshDevices();
+    refreshJobs();
+    const timer = setInterval(refreshJobs, 1500);
+    viewCleanup.push(() => clearInterval(timer));
+  }
+
+  // ------------------------------------------------------------------------
+  // IPMI (energia, tensões, temperaturas, ventoinhas e controle PWM)
+  // ------------------------------------------------------------------------
+  function viewIpmi(root) {
+    const fmtRpm = (v) => `${nf0.format(v)} RPM`;
+    const fmtTemp = (v) => `${nf1.format(v)} °C`;
+    const CAT_LABEL = { power: 'Energia', current: 'Corrente', voltage: 'Tensão', fan: 'Ventoinha', temp: 'Temperatura', other: 'Outros' };
+    const ST_LABEL = { ok: 'OK', warn: 'Atenção', critical: 'Crítico', na: 'N/D', info: 'Ativo' };
+    const PROFILE_LABEL = {
+      auto: 'Auto-detectado',
+      dell: 'Dell iDRAC',
+      supermicro: 'Supermicro',
+      intel: 'Intel BMC',
+      asrock: 'ASRock Rack',
+      hwmon: 'PWM do Kernel (hwmon)',
+    };
+
+    root.innerHTML = `
+      <section class="strip" aria-label="Informações da controladora IPMI">
+        <div><span class="k">Controladora BMC</span><strong id="ip-mfg">Carregando…</strong></div>
+        <div><span class="k">Produto / Firmware</span><strong id="ip-fw">—</strong></div>
+        <div><span class="k">Ventoinhas</span><strong id="ip-mode">—</strong></div>
+        <div><span class="k">Saúde dos sensores</span><strong id="ip-health">—</strong></div>
+      </section>
+      <div id="ip-unavail" class="note warn" hidden></div>
+      <div id="ip-main">
+        <div class="bento">
+          <article class="tile tile-ipmi-half">
+            <header><h2>Consumo de energia</h2><span class="hint" id="ip-pow-hint">IPMI</span></header>
+            <div class="readout"><span class="num" id="ip-pow-val">—</span><span class="unit">W</span></div>
+            <div class="sub" id="ip-pow-sub">Aguardando leitura…</div>
+            <div class="scope"><canvas id="ip-c-pow"></canvas></div>
+          </article>
+
+          <article class="tile tile-ipmi-half">
+            <header><h2>Ventoinhas</h2><span class="hint" id="ip-fan-hint">—</span></header>
+            <div class="readout"><span class="num" id="ip-fan-val">—</span><span class="unit">RPM</span></div>
+            <div class="sub" id="ip-fan-sub"></div>
+            <div class="scope"><canvas id="ip-c-fan"></canvas></div>
+            <div class="fan-ctl" aria-label="Controle de velocidade das ventoinhas">
+              <div class="fan-row">
+                <button type="button" class="fan-step" id="ip-fan-dec" title="Diminuir 5%" aria-label="Diminuir velocidade em 5%">−</button>
+                <input type="range" class="fan-range" id="ip-fan-range" min="10" max="100" step="1" value="50" aria-label="Velocidade alvo das ventoinhas">
+                <button type="button" class="fan-step" id="ip-fan-inc" title="Aumentar 5%" aria-label="Aumentar velocidade em 5%">+</button>
+                <input type="number" class="fan-num" id="ip-fan-num" min="10" max="100" value="50" aria-label="Velocidade objetiva em porcentagem">
+                <span class="muted">%</span>
+                <button type="button" class="btn primary" id="ip-fan-apply">Definir</button>
+              </div>
+              <div class="fan-presets">
+                <div class="fan-presets-btns">
+                  <button type="button" class="fm-btn-sm" data-fan-pct="25">25%</button>
+                  <button type="button" class="fm-btn-sm" data-fan-pct="50">50%</button>
+                  <button type="button" class="fm-btn-sm" data-fan-pct="75">75%</button>
+                  <button type="button" class="fm-btn-sm" data-fan-pct="100">100%</button>
+                  <button type="button" class="fm-btn-sm" id="ip-fan-auto">↺ Automático</button>
+                </div>
+                <select class="fan-profile" id="ip-fan-profile" aria-label="Perfil de controle da BMC">
+                  ${Object.entries(PROFILE_LABEL).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('')}
+                </select>
+              </div>
+              <div class="muted" id="ip-fan-note" style="font-size:12.5px;"></div>
+            </div>
+          </article>
+
+          <article class="tile tile-ipmi-half">
+            <header><h2>Temperaturas</h2><span class="hint" id="ip-temp-hint">Pico / Média</span></header>
+            <div class="readout"><span class="num" id="ip-temp-val">—</span><span class="unit">°C</span></div>
+            <div class="sub" id="ip-temp-sub"></div>
+            <div class="scope"><canvas id="ip-c-temp"></canvas></div>
+          </article>
+
+          <article class="tile tile-ipmi-half">
+            <header><h2>Tensões (Voltagem)</h2><span class="hint" id="ip-volt-hint">—</span></header>
+            <div class="volt-grid" id="ip-volt-grid">
+              <div class="muted">Lendo trilhos de tensão…</div>
+            </div>
+          </article>
+        </div>
+
+        <div class="toolbar" style="margin:24px 0 12px; justify-content:space-between;">
+          <div class="ipmi-chips" id="ip-cats" role="group" aria-label="Filtrar sensores por categoria">
+            <button type="button" class="ipmi-chip" data-cat="all" aria-pressed="true">Todos</button>
+            <button type="button" class="ipmi-chip" data-cat="power" aria-pressed="false">Energia</button>
+            <button type="button" class="ipmi-chip" data-cat="voltage" aria-pressed="false">Tensões</button>
+            <button type="button" class="ipmi-chip" data-cat="fan" aria-pressed="false">Ventoinhas</button>
+            <button type="button" class="ipmi-chip" data-cat="temp" aria-pressed="false">Temperaturas</button>
+            <button type="button" class="ipmi-chip" data-cat="other" aria-pressed="false">Outros</button>
+          </div>
+          <input type="search" id="ip-filter" placeholder="Filtrar sensor…" aria-label="Filtrar sensores IPMI">
+        </div>
+        <div class="table-wrap">
+          <table class="tbl">
+            <thead>
+              <tr><th>Sensor</th><th>Categoria</th><th class="r">Leitura</th><th class="r">Mín (LCR)</th><th class="r">Máx (UCR)</th><th>Estado</th></tr>
+            </thead>
+            <tbody id="ip-tbody"></tbody>
+          </table>
+        </div>
+      </div>`;
+
+    const cPow = new LiveChart($('#ip-c-pow', root), { series: [{ color: '--c-pow' }], fmt: fmtWatts, glow: true, autoFeed: false, rowFn: (h) => [h.w || 0] });
+    const cFan = new LiveChart($('#ip-c-fan', root), { series: [{ color: '--c-up' }, { color: '--c-cpu' }], fmt: fmtRpm, glow: true, autoFeed: false, rowFn: (h) => [h.fan_avg || 0, (h.fans && h.fans[0]) || 0] });
+    const cTemp = new LiveChart($('#ip-c-temp', root), { series: [{ color: '--c-pow' }, { color: '--c-ram' }], fmt: fmtTemp, glow: true, autoFeed: false, rowFn: (h) => [h.temp_max || 0, h.temp_avg || 0] });
+    viewCleanup.push(() => { cPow.destroy(); cFan.destroy(); cTemp.destroy(); });
+
+    const rangeEl = $('#ip-fan-range', root);
+    const numEl = $('#ip-fan-num', root);
+    const autoBtn = $('#ip-fan-auto', root);
+    const profEl = $('#ip-fan-profile', root);
+    let lastData = null;
+    let activeCat = 'all';
+    let filterText = '';
+    let fanBusy = false;
+
+    const syncInputs = (pct) => {
+      const v = Math.max(10, Math.min(100, Math.round(Number(pct) || 50)));
+      if (document.activeElement !== rangeEl) rangeEl.value = String(v);
+      if (document.activeElement !== numEl) numEl.value = String(v);
+    };
+
+    const renderSensorsTable = () => {
+      if (!lastData) return;
+      const f = filterText.toLowerCase();
+      const rows = (lastData.sensors || []).filter((s) => {
+        if (activeCat !== 'all') {
+          if (activeCat === 'power' && s.category !== 'power' && s.category !== 'current') return false;
+          if (activeCat !== 'power' && s.category !== activeCat) return false;
+        }
+        return !f || s.name.toLowerCase().includes(f);
+      });
+      $('#ip-tbody', root).innerHTML = rows.map((s) => {
+        const valText = s.value != null ? `${nf1.format(s.value)}${s.unit ? ` ${esc(s.unit)}` : ''}` : esc(s.raw_value || '—');
+        const stCls = s.status === 'ok' ? 'online' : s.status === 'critical' ? 'faulty' : s.status === 'warn' ? 'degraded' : 'unknown';
+        return `<tr>
+          <td class="name">${esc(s.name)}</td>
+          <td>${esc(CAT_LABEL[s.category] || s.category)}</td>
+          <td class="r"><b>${valText}</b></td>
+          <td class="r">${s.lcr != null ? nf1.format(s.lcr) : '—'}</td>
+          <td class="r">${s.ucr != null ? nf1.format(s.ucr) : '—'}</td>
+          <td><span class="state ${stCls}">${esc(ST_LABEL[s.status] || s.raw_status || '—')}</span></td>
+        </tr>`;
+      }).join('') || '<tr><td colspan="6" class="muted">Nenhum sensor encontrado neste filtro.</td></tr>';
+    };
+
+    const applySnapshot = (d) => {
+      lastData = d;
+      const bmc = d.bmc || {};
+      setText($('#ip-mfg', root), bmc.manufacturer || (d.available ? 'BMC IPMI' : 'Indisponível'));
+      setText($('#ip-fw', root), [bmc.product, bmc.firmware ? `fw ${bmc.firmware}` : null].filter(Boolean).join(' · ') || '—');
+
+      const ctl = d.fan_control || {};
+      const isManual = ctl.mode === 'manual';
+      setText($('#ip-mode', root), isManual ? `Manual (${ctl.target_pct}%)` : 'Automático (BMC)');
+
+      const badCount = (d.sensors || []).filter((s) => s.status === 'critical' || s.status === 'warn').length;
+      setText($('#ip-health', root), !d.available ? 'Sem IPMI' : badCount ? `${plural(badCount, 'alerta', 'alertas')}` : 'Normal (OK)');
+
+      const unavail = $('#ip-unavail', root);
+      const mainEl = $('#ip-main', root);
+      if (!d.available) {
+        unavail.hidden = false;
+        unavail.innerHTML = `<b>IPMI não disponível:</b> ${esc(d.reason || 'Verifique o dispositivo /dev/ipmi0.')}<br>
+          <span class="muted">No Debian, instale e carregue os módulos com: <code>sudo apt install ipmitool &amp;&amp; sudo modprobe ipmi_devintf ipmi_si</code></span>`;
+        mainEl.hidden = true;
+        return;
+      }
+      unavail.hidden = true;
+      mainEl.hidden = false;
+
+      // Consumo em watts
+      setText($('#ip-pow-val', root), d.power_w != null ? nf1.format(d.power_w) : '—');
+      const dcmi = d.dcmi;
+      if (dcmi && (dcmi.min_w != null || dcmi.max_w != null || dcmi.avg_w != null)) {
+        $('#ip-pow-sub', root).innerHTML = `Mín <b>${dcmi.min_w != null ? fmtWatts(dcmi.min_w) : '—'}</b> · Médio <b>${dcmi.avg_w != null ? fmtWatts(dcmi.avg_w) : '—'}</b> · Máx <b>${dcmi.max_w != null ? fmtWatts(dcmi.max_w) : '—'}</b>`;
+        setText($('#ip-pow-hint', root), 'DCMI em tempo real');
+      } else {
+        const pList = (d.powers || []).slice(0, 3).map((p) => `${esc(p.name)}: <b>${p.value != null ? nf1.format(p.value) : '—'} ${esc(p.unit)}</b>`).join(' · ');
+        $('#ip-pow-sub', root).innerHTML = pList || 'Sem leitura DCMI de watts';
+        setText($('#ip-pow-hint', root), 'Sensores IPMI');
+      }
+
+      // Ventoinhas
+      const fans = d.fans || [];
+      setText($('#ip-fan-val', root), d.fan_avg_rpm != null ? nf0.format(d.fan_avg_rpm) : '—');
+      setText($('#ip-fan-hint', root), `${plural(fans.length, 'ventoinha', 'ventoinhas')} · ${isManual ? `Manual ${ctl.target_pct}%` : 'Automático'}`);
+      $('#ip-fan-sub', root).innerHTML = fans.slice(0, 4).map((f) => `${esc(f.name)}: <b>${f.value != null ? nf0.format(f.value) : '—'} RPM</b>`).join(' · ') || 'Nenhuma ventoinha reportada';
+
+      if (!fanBusy) syncInputs(ctl.target_pct || 50);
+      autoBtn.classList.toggle('primary', !isManual);
+      if (document.activeElement !== profEl && ctl.profile) profEl.value = ctl.profile;
+      const profNote = ctl.profile === 'auto' ? `Detectado: ${PROFILE_LABEL[ctl.detected_profile] || ctl.detected_profile}` : `Perfil: ${PROFILE_LABEL[ctl.profile] || ctl.profile}`;
+      setText($('#ip-fan-note', root), isManual
+        ? `Controle manual ativo (${ctl.target_pct}%). ${profNote}. Clique em Automático para devolver o controle à BMC.`
+        : `Controle térmico automático da BMC ativo. ${profNote}.`);
+
+      // Temperaturas
+      const temps = d.temps || [];
+      setText($('#ip-temp-val', root), d.temp_max_c != null ? nf1.format(d.temp_max_c) : '—');
+      $('#ip-temp-sub', root).innerHTML = temps.slice(0, 4).map((t) => `${esc(t.name)}: <b>${t.value != null ? nf1.format(t.value) : '—'} °C</b>`).join(' · ') || 'Sem sensores térmicos';
+
+      // Tensões
+      const volts = d.voltages || [];
+      setText($('#ip-volt-hint', root), plural(volts.length, 'trilho', 'trilhos'));
+      $('#ip-volt-grid', root).innerHTML = volts.length ? volts.map((v) => {
+        const cls = v.status === 'critical' ? 'bad' : v.status === 'warn' ? 'warn' : '';
+        const lim = (v.lcr != null && v.ucr != null) ? `${nf1.format(v.lcr)}–${nf1.format(v.ucr)} V` : (v.status === 'ok' ? 'Normal' : ST_LABEL[v.status] || '');
+        return `
+          <div class="volt-item ${cls}">
+            <div class="volt-top"><span class="volt-name" title="${esc(v.name)}">${esc(v.name)}</span></div>
+            <div class="volt-val">${v.value != null ? `${nf1.format(v.value)} V` : esc(v.raw_value || '—')}</div>
+            <div class="volt-limits">${esc(lim)}</div>
+          </div>`;
+      }).join('') : '<div class="muted">Nenhum sensor de tensão reportado.</div>';
+
+      // Gráficos
+      const hist = d.history || [];
+      cPow.feed(hist);
+      cFan.feed(hist);
+      cTemp.feed(hist);
+      renderSensorsTable();
+    };
+
+    const sendFan = async (mode, targetPct = null) => {
+      fanBusy = true;
+      try {
+        const body = { mode, profile: profEl.value };
+        if (targetPct != null) body.target_pct = Math.max(10, Math.min(100, Math.round(targetPct)));
+        const res = await api('/api/ipmi/fan', { method: 'POST', body: JSON.stringify(body) });
+        toast(mode === 'auto' ? 'Ventoinhas em modo automático (BMC).' : `Velocidade das ventoinhas definida para ${res.fan_control.target_pct}%.`);
+        const snap = await api('/api/ipmi');
+        applySnapshot(snap);
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        fanBusy = false;
+      }
+    };
+
+    rangeEl.addEventListener('input', () => { numEl.value = rangeEl.value; });
+    numEl.addEventListener('input', () => {
+      const v = Math.max(10, Math.min(100, Number(numEl.value) || 10));
+      rangeEl.value = String(v);
+    });
+    $('#ip-fan-dec', root).addEventListener('click', () => {
+      const next = Math.max(10, (Number(numEl.value) || 50) - 5);
+      syncInputs(next);
+      sendFan('manual', next);
+    });
+    $('#ip-fan-inc', root).addEventListener('click', () => {
+      const next = Math.min(100, (Number(numEl.value) || 50) + 5);
+      syncInputs(next);
+      sendFan('manual', next);
+    });
+    $('#ip-fan-apply', root).addEventListener('click', () => sendFan('manual', Number(numEl.value) || 50));
+    numEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') sendFan('manual', Number(numEl.value) || 50); });
+    $$('[data-fan-pct]', root).forEach((b) => {
+      b.addEventListener('click', () => {
+        const p = Number(b.dataset.fanPct);
+        syncInputs(p);
+        sendFan('manual', p);
+      });
+    });
+    autoBtn.addEventListener('click', () => sendFan('auto'));
+    profEl.addEventListener('change', () => {
+      if (lastData && lastData.fan_control) {
+        sendFan(lastData.fan_control.mode || 'auto', Number(numEl.value) || 50);
+      }
+    });
+
+    $('#ip-cats', root).addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-cat]');
+      if (!btn) return;
+      activeCat = btn.dataset.cat;
+      $$('[data-cat]', root).forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+      renderSensorsTable();
+    });
+    $('#ip-filter', root).addEventListener('input', (e) => {
+      filterText = e.target.value;
+      renderSensorsTable();
+    });
+
+    const stop = poll(async () => {
+      const snap = await api('/api/ipmi');
+      applySnapshot(snap);
+    }, 2500);
+    viewCleanup.push(stop);
+  }
+
+  // ------------------------------------------------------------------------
   // Rotas
   // ------------------------------------------------------------------------
   const ROUTES = {
     overview: { title: 'Visão geral', render: viewOverview },
     disks: { title: 'Discos', render: viewDisks },
     files: { title: 'Arquivos', render: viewFiles },
+    media: { title: 'Fitas LTO e CD/DVD', render: viewMedia },
+    ipmi: { title: 'IPMI', render: viewIpmi },
     terminal: { title: 'Terminal', render: viewTerminal },
     settings: { title: 'Configurações', render: viewSettings },
   };
@@ -2437,6 +3487,7 @@
     viewCleanup.forEach((fn) => fn());
     viewCleanup = [];
     applyAccent(null);
+    setBetaMedia(false);
     $('#app').hidden = true;
     $('#login').hidden = false;
     $('#login-form [name=username]').focus();
@@ -2445,6 +3496,7 @@
   async function startApp() {
     store.sys = await api('/api/system');
     try { applyAccent((await api('/api/preferences')).accent); } catch { applyAccent(null); }
+    try { setBetaMedia((await api('/api/settings')).settings?.beta_media_drives); } catch { setBetaMedia(false); }
     store.active = true;
     store.last = null;
     $('#login').hidden = true;

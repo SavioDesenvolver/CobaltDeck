@@ -70,6 +70,26 @@ Gerenciador de arquivos completo, dentro do navegador:
 
 ---
 
+### 🔌 IPMI (Energia, Tensões e Ventoinhas)
+
+Telemetria da controladora BMC direto no painel (`ipmitool`):
+
+- **Consumo de energia** em watts em tempo real (gráfico ao vivo + DCMI Mín/Médio/Máx)
+- **Ventoinhas (RPM)** em gráfico ao vivo + **controle manual de velocidade** (`-` / `+`, slider, % objetivo) e retorno ao modo **Automático (BMC)**, com suporte a perfis Dell iDRAC, Supermicro, Intel BMC, ASRock Rack e PWM hwmon
+- **Temperaturas** (pico e média em tempo real) e **Tensões (V)** com limites LCR/UCR
+- Tabela completa de sensores com filtros por categoria e busca
+
+---
+
+### 📼 Mídias: Fita LTO e CD/DVD *(Beta)*
+
+Ativável em **Configurações → Leitor de fita LTO e CD/DVD (Beta)**:
+
+- **Fitas LTO (`/dev/nst*`)**: status `mt`, rebobinar/EOD/ejetar/apagar, ler índice (`tar -tvf`), extrair e gravar em segundo plano
+- **CD / DVD (`/dev/sr*`)**: montar somente leitura para abrir em **Arquivos**, extrair `.iso`, gravar arquivos/pastas ou gravar `.iso` via `xorriso` / `growisofs` / `wodim`
+
+---
+
 ### 🖥️ Terminal
 
 Shell completo no navegador:
@@ -220,11 +240,13 @@ painel/
 │   ├── config.py        # Settings e preferências de usuário
 │   ├── files.py         # Gerenciador de arquivos (browse, upload, download, delete)
 │   ├── mounts.py        # Montagem SMB e FTP/FTPS
+│   ├── media.py         # Suporte beta a fitas LTO e CD/DVD em background
 │   ├── transfers.py     # Transferências em background no servidor
 │   ├── terminal.py      # WebSocket PTY (shell no navegador)
 │   └── collectors/
 │       ├── system.py    # CPU, RAM, rede, watts, info do SO
 │       ├── disks.py     # Inventário de discos, RAID, ZFS, Btrfs, LVM
+│       ├── ipmi.py      # Sensores IPMI (energia, tensões, RPM) e controle PWM
 │       ├── procs.py     # Tabela de processos por CPU/RAM
 │       └── netproc.py   # Processos por rede com destinos
 ├── static/
@@ -239,7 +261,9 @@ painel/
 ├── tests/
 │   ├── test_api.py
 │   ├── test_disks.py
-│   └── test_files_transfers.py
+│   ├── test_files_transfers.py
+│   ├── test_ipmi.py
+│   └── test_media.py
 └── requirements.txt
 ```
 

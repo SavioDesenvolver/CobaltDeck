@@ -17,11 +17,14 @@ from starlette.background import BackgroundTask
 
 from . import auth
 from . import files as fm
+from . import media as media_mod
 from .collectors.disks import InventoryService
+from .collectors.ipmi import IpmiService
 from .collectors.netproc import NetworkProcessMonitor
 from .collectors.procs import ProcessTable
 from .collectors.system import Sampler, system_info
 from .config import Settings, UserPrefs
+from .media import MediaJobManager
 from .mounts import MountManager, is_ftp_path
 from .transfers import TransferManager
 
@@ -32,10 +35,12 @@ settings = Settings()
 user_prefs = UserPrefs()
 mounts = MountManager()
 transfers = TransferManager(mounts)
+media_jobs = MediaJobManager()
 sampler = Sampler(settings.get)
 processes = ProcessTable()
 net_procs = NetworkProcessMonitor()
 inventory = InventoryService()
+ipmi_svc = IpmiService()
 SYSTEM = system_info()
 
 
@@ -43,6 +48,7 @@ SYSTEM = system_info()
 async def lifespan(_: FastAPI):
     if not sampler.is_alive():
         sampler.start()  # thread daemon: encerra junto com o processo
+    ipmi_svc.start_sampler()
     yield
 
 
@@ -163,6 +169,30 @@ async def get_disks(_: str = Depends(current_user)):
     return await asyncio.to_thread(inventory.get)
 
 
+class IpmiFanBody(BaseModel):
+    mode: str  # auto | manual
+    target_pct: int | None = None
+    profile: str | None = None
+
+
+@app.get("/api/ipmi")
+async def get_ipmi(_: str = Depends(current_user)):
+    return await asyncio.to_thread(ipmi_svc.snapshot)
+
+
+@app.post("/api/ipmi/fan")
+async def post_ipmi_fan(body: IpmiFanBody, _: str = Depends(current_user)):
+    try:
+        ctl = await asyncio.to_thread(
+            ipmi_svc.set_fan, mode=body.mode, target_pct=body.target_pct, profile=body.profile,
+        )
+        return {"fan_control": ctl}
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 class PreferencesBody(BaseModel):
     accent: str | None = None  # nulo volta para a cor padrão
 
@@ -184,6 +214,7 @@ class SettingsBody(BaseModel):
     power_idle_w: float | None = None
     power_max_w: float | None = None
     resolve_dns: bool | None = None
+    beta_media_drives: bool | None = None
 
 
 @app.get("/api/settings")
@@ -527,6 +558,208 @@ async def cancel_transfer(job_id: str, _: str = Depends(current_user)):
 @app.delete("/api/transfers")
 async def clear_transfers(_: str = Depends(current_user)):
     return transfers.clear_finished()
+
+
+# --------------------------------------------------------------------------
+# Mídias removíveis: Fitas LTO e CD/DVD (recurso beta)
+# --------------------------------------------------------------------------
+def require_beta_media(user: str = Depends(current_user)) -> str:
+    if not settings.get().get("beta_media_drives"):
+        raise HTTPException(
+            status_code=403,
+            detail="O suporte beta a fitas LTO e CD/DVD está desativado em Configurações.",
+        )
+    return user
+
+
+def _run_media_job(fn):
+    try:
+        return {"job": fn()}
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (FileNotFoundError, FileExistsError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+class LtoControlBody(BaseModel):
+    device: str
+    action: str  # status | rewind | eod | retension | fsf | bsf | erase | eject | offline
+
+
+class LtoListBody(BaseModel):
+    device: str
+    rewind_first: bool = True
+    block_factor: int | None = None
+
+
+class LtoReadBody(BaseModel):
+    device: str
+    dst_dir: str
+    rewind_first: bool = True
+    members: list[str] = []
+    block_factor: int | None = None
+
+
+class LtoWriteBody(BaseModel):
+    device: str
+    sources: list[str]
+    mode: str = "append"  # append | overwrite
+    block_factor: int | None = None
+
+
+class OpticalControlBody(BaseModel):
+    device: str
+    action: str  # mount | umount | eject | close_tray | blank_fast | blank_all
+
+
+class OpticalReadIsoBody(BaseModel):
+    device: str
+    dst_dir: str
+    filename: str = "disco.iso"
+
+
+class OpticalWriteIsoBody(BaseModel):
+    device: str
+    iso_path: str
+    speed: int | None = None
+    eject_after: bool = True
+
+
+class OpticalWriteFilesBody(BaseModel):
+    device: str
+    sources: list[str]
+    volume_label: str = "COBALTDECK"
+    multisession: bool = False
+    speed: int | None = None
+    eject_after: bool = True
+
+
+@app.get("/api/media/devices")
+async def media_devices(_: str = Depends(require_beta_media)):
+    return await asyncio.to_thread(media_mod.list_media_inventory)
+
+
+@app.get("/api/media/jobs")
+async def media_jobs_list(_: str = Depends(require_beta_media)):
+    return {"jobs": media_jobs.list_jobs()}
+
+
+@app.get("/api/media/jobs/{job_id}")
+async def media_job_detail(job_id: str, _: str = Depends(require_beta_media)):
+    try:
+        return {"job": media_jobs.get_job(job_id)}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/media/jobs/{job_id}/cancel")
+async def media_job_cancel(job_id: str, _: str = Depends(require_beta_media)):
+    try:
+        return {"job": media_jobs.cancel(job_id)}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.delete("/api/media/jobs")
+async def media_jobs_clear(_: str = Depends(require_beta_media)):
+    return media_jobs.clear_finished()
+
+
+@app.post("/api/media/lto/control")
+async def media_lto_control(body: LtoControlBody, user: str = Depends(require_beta_media)):
+    if body.action == "status":
+        try:
+            return await asyncio.to_thread(media_mod.lto_quick_status, body.device)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    action = "offline" if body.action == "eject" else body.action
+    return _run_media_job(lambda: media_jobs.enqueue_lto_control(device=body.device, action=action, user=user))
+
+
+@app.post("/api/media/lto/list")
+async def media_lto_list(body: LtoListBody, user: str = Depends(require_beta_media)):
+    return _run_media_job(
+        lambda: media_jobs.enqueue_lto_list(
+            device=body.device, rewind_first=body.rewind_first, block_factor=body.block_factor, user=user,
+        )
+    )
+
+
+@app.post("/api/media/lto/read")
+async def media_lto_read(body: LtoReadBody, user: str = Depends(require_beta_media)):
+    return _run_media_job(
+        lambda: media_jobs.enqueue_lto_read(
+            device=body.device,
+            dst_dir=body.dst_dir,
+            rewind_first=body.rewind_first,
+            members=body.members,
+            block_factor=body.block_factor,
+            user=user,
+        )
+    )
+
+
+@app.post("/api/media/lto/write")
+async def media_lto_write(body: LtoWriteBody, user: str = Depends(require_beta_media)):
+    return _run_media_job(
+        lambda: media_jobs.enqueue_lto_write(
+            device=body.device,
+            sources=body.sources,
+            mode=body.mode,
+            block_factor=body.block_factor,
+            user=user,
+        )
+    )
+
+
+@app.post("/api/media/optical/control")
+async def media_optical_control(body: OpticalControlBody, user: str = Depends(require_beta_media)):
+    if body.action in ("blank_fast", "blank_all"):
+        mode = "fast" if body.action == "blank_fast" else "all"
+        return _run_media_job(lambda: media_jobs.enqueue_optical_blank(device=body.device, mode=mode, user=user))
+    try:
+        return await asyncio.to_thread(media_mod.optical_control, body.device, body.action)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/media/optical/read_iso")
+async def media_optical_read_iso(body: OpticalReadIsoBody, user: str = Depends(require_beta_media)):
+    return _run_media_job(
+        lambda: media_jobs.enqueue_optical_read_iso(
+            device=body.device, dst_dir=body.dst_dir, filename=body.filename, user=user,
+        )
+    )
+
+
+@app.post("/api/media/optical/write_iso")
+async def media_optical_write_iso(body: OpticalWriteIsoBody, user: str = Depends(require_beta_media)):
+    return _run_media_job(
+        lambda: media_jobs.enqueue_optical_write_iso(
+            device=body.device, iso_path=body.iso_path, speed=body.speed, eject_after=body.eject_after, user=user,
+        )
+    )
+
+
+@app.post("/api/media/optical/write_files")
+async def media_optical_write_files(body: OpticalWriteFilesBody, user: str = Depends(require_beta_media)):
+    return _run_media_job(
+        lambda: media_jobs.enqueue_optical_write_files(
+            device=body.device,
+            sources=body.sources,
+            volume_label=body.volume_label,
+            multisession=body.multisession,
+            speed=body.speed,
+            eject_after=body.eject_after,
+            user=user,
+        )
+    )
 
 
 # --------------------------------------------------------------------------
