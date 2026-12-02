@@ -36,12 +36,18 @@ DEFAULTS: dict = {
     "resolve_dns": True,
     # Recurso beta: aba para leitores/gravadores de fita LTO e CD/DVD.
     "beta_media_drives": False,
+    # Aba Energia: preço do kWh e símbolo da moeda usado nos custos.
+    "energy_price_per_kwh": 0.0,
+    "energy_currency": "R$",
 }
 
 LIMITS: dict[str, tuple[float, float]] = {
     "power_idle_w": (0.0, 5000.0),
     "power_max_w": (1.0, 10000.0),
+    "energy_price_per_kwh": (0.0, 100000.0),
 }
+
+CURRENCY_RE = re.compile(r"^[^<>{}\"'&\\]{1,6}$")
 
 
 HEX_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
@@ -116,6 +122,13 @@ class Settings:
             if isinstance(default, bool):
                 if not isinstance(value, bool):
                     raise ValueError(f"{key}: esperado verdadeiro ou falso")
+                clean[key] = value
+            elif isinstance(default, str):
+                if not isinstance(value, str):
+                    raise ValueError(f"{key}: esperado um texto")
+                value = value.strip()
+                if not CURRENCY_RE.match(value):
+                    raise ValueError(f"{key}: use um símbolo curto (até 6 caracteres), ex.: R$, $, €")
                 clean[key] = value
             else:
                 if isinstance(value, bool) or not isinstance(value, (int, float)):

@@ -169,6 +169,48 @@ def parse_ipmi_sensors(text: str | None) -> list[dict]:
     return sensors
 
 
+PSU_NAME_RE = re.compile(r"\b(PS\d+|PSU\s?\d+|PWR\s?\d+|POWER\s?\d+)\b", re.I)
+
+
+def group_psu_sensors(sensors: list[dict]) -> list[dict]:
+    """Agrupa sensores de tensão/corrente/potência por fonte (PS1, PS2, PSU1…).
+
+    Sensores cujo nome cita uma fonte entram no grupo dela; os demais ficam
+    fora (tensões de trilho da placa, etc.). Usado pela aba Energia.
+    """
+    groups: dict[str, list[dict]] = {}
+    for sensor in sensors:
+        if sensor.get("category") not in ("voltage", "current", "power"):
+            continue
+        match = PSU_NAME_RE.search(sensor.get("name") or "")
+        if not match:
+            continue
+        key = re.sub(r"\s+", "", match.group(1)).upper()
+        groups.setdefault(key, []).append(sensor)
+    out = []
+    for key in sorted(groups, key=lambda g: (len(g), g)):
+        members = sorted(groups[key], key=lambda s: s.get("name") or "")
+        volts = [s["value"] for s in members if s["category"] == "voltage" and s["value"] is not None]
+        amps = [s["value"] for s in members if s["category"] == "current" and s["value"] is not None]
+        watts = [s["value"] for s in members if s["category"] == "power" and s["value"] is not None]
+        status = "ok"
+        for s in members:
+            if s.get("status") == "critical":
+                status = "critical"
+                break
+            if s.get("status") == "warn":
+                status = "warn"
+        out.append({
+            "id": key,
+            "status": status,
+            "voltage_v": volts[0] if len(volts) == 1 else (volts or None),
+            "current_a": amps[0] if len(amps) == 1 else (amps or None),
+            "power_w": watts[0] if len(watts) == 1 else (watts or None),
+            "sensors": members,
+        })
+    return out
+
+
 def detect_vendor_profile(manufacturer: str | None, board: str | None = None) -> str:
     hay = f"{manufacturer or ''} {board or ''}".lower()
     if "dell" in hay:
@@ -393,6 +435,7 @@ class IpmiService:
                     "powers": [],
                     "others": [],
                     "fan_control": dict(self._fan_state),
+                    "psu": [],
                     "history": [],
                     "ts": time.time(),
                 }
@@ -473,6 +516,7 @@ class IpmiService:
             "powers": powers,
             "others": others,
             "sensors": sensors,
+            "psu": group_psu_sensors(sensors),
             "fan_control": fan_ctl,
             "history": history,
             "ts": now,

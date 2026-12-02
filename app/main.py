@@ -23,7 +23,8 @@ from .collectors.ipmi import IpmiService
 from .collectors.netproc import NetworkProcessMonitor
 from .collectors.procs import ProcessTable
 from .collectors.system import Sampler, system_info
-from .config import Settings, UserPrefs
+from .config import DATA_DIR, Settings, UserPrefs
+from .energy import EnergyRecorder
 from .media import MediaJobManager
 from .mounts import MountManager, is_ftp_path
 from .transfers import TransferManager
@@ -41,6 +42,7 @@ processes = ProcessTable()
 net_procs = NetworkProcessMonitor()
 inventory = InventoryService()
 ipmi_svc = IpmiService()
+energy_rec = EnergyRecorder(sampler, settings.get, DATA_DIR)
 SYSTEM = system_info()
 
 
@@ -49,7 +51,10 @@ async def lifespan(_: FastAPI):
     if not sampler.is_alive():
         sampler.start()  # thread daemon: encerra junto com o processo
     ipmi_svc.start_sampler()
+    if not energy_rec.is_alive():
+        energy_rec.start()
     yield
+    energy_rec.flush_now()  # grava o balde da hora em curso ao desligar
 
 
 app = FastAPI(title="Painel", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -196,6 +201,28 @@ async def post_ipmi_fan(body: IpmiFanBody, _: str = Depends(current_user)):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+# --------------------------------------------------------------------------
+# Energia: consumo integrado, custos e fontes
+# --------------------------------------------------------------------------
+@app.get("/api/energy/summary")
+async def energy_summary(_: str = Depends(current_user)):
+    return await asyncio.to_thread(energy_rec.summary)
+
+
+@app.get("/api/energy/history")
+async def energy_history(
+    grouping: str = Query("day", pattern="^(hour|day|week|month|year)$"),
+    days: int = Query(30, ge=1, le=1000),
+    _: str = Depends(current_user),
+):
+    return await asyncio.to_thread(energy_rec.history, grouping, days)
+
+
+@app.get("/api/energy/profile")
+async def energy_profile(days: int = Query(30, ge=1, le=365), _: str = Depends(current_user)):
+    return await asyncio.to_thread(energy_rec.profile, days)
+
+
 class PreferencesBody(BaseModel):
     accent: str | None = None  # nulo volta para a cor padrão
 
@@ -218,6 +245,8 @@ class SettingsBody(BaseModel):
     power_max_w: float | None = None
     resolve_dns: bool | None = None
     beta_media_drives: bool | None = None
+    energy_price_per_kwh: float | None = None
+    energy_currency: str | None = None
 
 
 @app.get("/api/settings")

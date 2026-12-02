@@ -83,6 +83,23 @@ Telemetria da controladora BMC direto no painel (`ipmitool`):
 
 ---
 
+### ⚡ Energia (consumo, custos e fontes)
+
+Contador de energia elétrica que transforma o consumo em dinheiro:
+
+- **Consumo em watts ao vivo** com a melhor fonte disponível — **IPMI primeiro**, depois RAPL, hwmon, bateria e estimativa pela CPU
+- **Tensões (V) e correntes (A) das fontes** reportadas pela BMC (sensores PS1/PS2/PSU), quando existirem
+- **Tarifa configurável**: preço do kWh e símbolo da moeda (R$, $, €, etc.), guardado no servidor
+- **Custos calculados em tempo real**: custo por hora, projeção de 24 h, hoje, mês e total desde o início
+- **Gráficos por período**: dia a dia (30 dias), por semana, por mês e por ano — alternando entre custo e kWh
+- **Horário de maior gasto**: perfil das 24 horas do dia com a média por dia e o pico destacado (quantidade e preço)
+- **Histórico persistente**: o consumo é integrado por hora em `/var/lib/painel/` e sobrevive a reinicializações — cada balde guarda a tarifa vigente, então mudar o preço não reescreve o passado
+- Retenção de ~2 anos de dados horários, coleta a cada 5 s, lacunas longas (servidor desligado) não são contabilizadas
+
+> Os custos dependem da tarifa que você informar. Sem IPMI/RAPL, o consumo é estimado pela carga da CPU e os valores são aproximados.
+
+---
+
 ### 📼 Mídias: Fita LTO e CD/DVD *(Beta)*
 
 Ativável em **Configurações → Leitor de fita LTO e CD/DVD (Beta)**:
@@ -246,6 +263,7 @@ painel/
 │   ├── mounts.py        # Montagem SMB e FTP/FTPS
 │   ├── media.py         # Suporte beta a fitas LTO e CD/DVD em background
 │   ├── transfers.py     # Transferências em background no servidor
+│   ├── energy.py        # Contador de energia: integração horária, custos e agregações
 │   ├── terminal.py      # WebSocket PTY (shell no navegador)
 │   └── collectors/
 │       ├── system.py    # CPU, RAM, rede, watts, info do SO
@@ -265,6 +283,7 @@ painel/
 ├── tests/
 │   ├── test_api.py
 │   ├── test_disks.py
+│   ├── test_energy.py
 │   ├── test_files_transfers.py
 │   ├── test_ipmi.py
 │   └── test_media.py

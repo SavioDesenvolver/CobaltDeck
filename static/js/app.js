@@ -3406,6 +3406,352 @@
   }
 
   // ------------------------------------------------------------------------
+  // Energia: consumo integrado, custos e fontes (IPMI primeiro)
+  // ------------------------------------------------------------------------
+  class BarChart {
+    constructor(canvas, opts = {}) {
+      this.canvas = canvas;
+      this.ctx = canvas.getContext('2d');
+      this.o = { fmtTip: null, fmtX: null, fmtMax: String, highlight: -1, color: '--c-pow', ...opts };
+      this.rows = [];
+      this.hover = null;
+      this.w = 0;
+      this.h = 0;
+      this.ro = new ResizeObserver(() => this.resize());
+      this.ro.observe(canvas.parentElement);
+      canvas.addEventListener('mousemove', (e) => {
+        const n = this.rows.length;
+        if (!n) return;
+        const i = Math.floor((e.clientX - canvas.getBoundingClientRect().left) / (this.w / n));
+        this.hover = clamp(i, 0, n - 1);
+        this.draw();
+      });
+      canvas.addEventListener('mouseleave', () => { this.hover = null; this.draw(); });
+      charts.add(this);
+      this.resize();
+    }
+
+    destroy() { this.ro.disconnect(); charts.delete(this); }
+
+    set(rows, highlight = -1) { this.rows = rows; this.o.highlight = highlight; this.draw(); }
+
+    resize() {
+      const rect = this.canvas.parentElement.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      this.w = rect.width;
+      this.h = rect.height;
+      this.canvas.width = Math.max(1, Math.round(rect.width * dpr));
+      this.canvas.height = Math.max(1, Math.round(rect.height * dpr));
+      this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      this.draw();
+    }
+
+    draw() {
+      const { ctx, o } = this;
+      const W = this.w;
+      const H = this.h;
+      if (!W || !H) return;
+      ctx.clearRect(0, 0, W, H);
+      const n = this.rows.length;
+      const padT = 14;
+      const padB = 22;
+      const plotH = H - padT - padB;
+      let max = 0;
+      for (const r of this.rows) max = Math.max(max, r.v || 0);
+      max = niceMax(max * 1.15 || 1);
+
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = cssVar('--grid');
+      ctx.setLineDash([]);
+      for (let i = 0; i <= 4; i += 1) {
+        const y = Math.round(padT + (plotH * i) / 4) + 0.5;
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+      }
+
+      const slot = W / Math.max(n, 1);
+      const bw = Math.max(2, Math.min(slot * 0.62, 46));
+      const font = `11px ${getComputedStyle(document.body).fontFamily}`;
+      ctx.font = font;
+      this.rows.forEach((r, i) => {
+        const bh = plotH * clamp((r.v || 0) / max);
+        const x = slot * i + (slot - bw) / 2;
+        const y = padT + plotH - bh;
+        if (bh > 0.5) {
+          ctx.fillStyle = i === o.highlight ? cssVar('--accent') : cssVar(o.color);
+          ctx.beginPath();
+          ctx.roundRect(x, y, bw, bh, Math.min(4, bw / 2));
+          ctx.fill();
+        }
+        const every = Math.ceil(n / 14);
+        if (i % every === 0) {
+          ctx.fillStyle = cssVar('--muted');
+          ctx.textAlign = 'center';
+          ctx.fillText(o.fmtX ? o.fmtX(r, i) : r.key, slot * i + slot / 2, H - 8);
+        }
+      });
+      ctx.textAlign = 'left';
+      ctx.fillStyle = cssVar('--muted');
+      ctx.fillText(o.fmtMax(max), 6, 10);
+
+      if (this.hover != null && this.rows[this.hover]) {
+        const r = this.rows[this.hover];
+        const lines = o.fmtTip ? o.fmtTip(r) : [r.key];
+        ctx.font = font;
+        const bw2 = Math.max(92, ...lines.map((t) => ctx.measureText(t).width)) + 16;
+        const bh2 = 8 + lines.length * 16;
+        const cx = slot * this.hover + slot / 2;
+        const bx = clamp(cx - bw2 / 2, 4, W - bw2 - 4);
+        const by = Math.max(2, padT + 2);
+        ctx.fillStyle = cssVar('--surface-2');
+        ctx.strokeStyle = cssVar('--line');
+        ctx.beginPath(); ctx.roundRect(bx, by, bw2, bh2, 8); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = cssVar('--text');
+        lines.forEach((t, i) => ctx.fillText(t, bx + 8, by + 16 + i * 16));
+      }
+    }
+  }
+
+  function viewEnergy(root) {
+    const nf2 = new Intl.NumberFormat('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const nf3 = new Intl.NumberFormat('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 3 });
+    let cur = 'R$';
+    const fmtMoney = (v) => `${cur} ${nf2.format(v || 0)}`;
+    const fmtKwh = (v) => v == null ? '—' : v >= 100 ? `${nf0.format(v)} kWh` : v >= 1 ? `${nf2.format(v)} kWh` : `${nf3.format(v)} kWh`;
+    const fmtW = (v) => `${nf1.format(v)} W`;
+    const fmtDate = (ts) => new Date(ts * 1000).toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric' });
+    const MON = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
+
+    root.innerHTML = `
+      <section class="strip" aria-label="Resumo de energia">
+        <div><span class="k">Fonte do consumo</span><strong id="en-src">—</strong></div>
+        <div><span class="k">Preço do kWh</span><strong id="en-price">—</strong></div>
+        <div><span class="k">Custo agora</span><strong id="en-rate">—</strong></div>
+        <div><span class="k">Coletando desde</span><strong id="en-since">—</strong></div>
+      </section>
+      <div class="bento">
+        <article class="tile tile-energy-live">
+          <header><h2>Consumo agora</h2><span class="hint" id="en-hint"></span></header>
+          <div class="readout"><span class="num" id="en-w">0</span><span class="unit">W</span></div>
+          <div class="sub" id="en-sub">Aguardando leitura…</div>
+          <div class="scope"><canvas id="en-c-live"></canvas></div>
+        </article>
+        <article class="tile tile-energy-costs">
+          <header><h2>Custos</h2><span class="hint" id="en-cost-hint"></span></header>
+          <ul class="cost-list">
+            <li><span>Projeção 24 h (consumo atual)</span><b id="en-proj">—</b></li>
+            <li><span>Hoje</span><b id="en-today">—</b><i id="en-today-k">—</i></li>
+            <li><span>Este mês</span><b id="en-month">—</b><i id="en-month-k">—</i></li>
+            <li><span>Desde o início</span><b id="en-total">—</b><i id="en-total-k">—</i></li>
+          </ul>
+        </article>
+      </div>
+
+      <section class="panel">
+        <h2>Gasto por período</h2>
+        <div class="toolbar" style="justify-content:space-between;">
+          <div class="seg" id="en-seg" role="group" aria-label="Período do gráfico">
+            <button type="button" data-g="day" data-days="30" aria-pressed="true">30 dias</button>
+            <button type="button" data-g="week" data-days="90" aria-pressed="false">12 semanas</button>
+            <button type="button" data-g="month" data-days="365" aria-pressed="false">12 meses</button>
+            <button type="button" data-g="year" data-days="1000" aria-pressed="false">Anos</button>
+          </div>
+          <div class="seg" id="en-mode" role="group" aria-label="Grandeza exibida">
+            <button type="button" data-m="cost" aria-pressed="true">Custo</button>
+            <button type="button" data-m="kwh" aria-pressed="false">Energia</button>
+          </div>
+        </div>
+        <div class="energy-bars"><canvas id="en-c-bars"></canvas></div>
+        <div class="muted" id="en-bars-note"></div>
+      </section>
+
+      <section class="panel">
+        <h2>Horário de maior gasto</h2>
+        <p class="muted" id="en-prof-sub">Média por dia com dados nos últimos 30 dias.</p>
+        <div class="energy-bars"><canvas id="en-c-prof"></canvas></div>
+        <div class="muted" id="en-prof-note">Carregando…</div>
+      </section>
+
+      <section class="panel">
+        <h2>Fontes e trilhos (IPMI)</h2>
+        <p class="muted">Tensões (V) e correntes (A) das fontes reportadas pela BMC, quando disponíveis.</p>
+        <div id="en-psu"><div class="muted">Lendo sensores IPMI…</div></div>
+      </section>
+
+      <section class="panel">
+        <h2>Tarifa</h2>
+        <p class="muted">Preço cobrado por kWh na sua conta de luz — usado para converter consumo em dinheiro.</p>
+        <div class="fields">
+          <label class="field">Preço do kWh<input type="number" id="en-p" min="0" step="0.01"></label>
+          <label class="field">Símbolo da moeda<input type="text" id="en-c" maxlength="6" placeholder="R$, $, €…"></label>
+        </div>
+        <div><button type="button" class="btn primary" id="en-save">Salvar tarifa</button></div>
+      </section>`;
+
+    const canvases = $$('canvas', root);
+    const live = new LiveChart(canvases[0], {
+      series: [{ color: '--c-pow' }], fmt: fmtW, glow: true, rowFn: (h) => [h.w || 0],
+    });
+    const bars = new BarChart(canvases[1], { fmtMax: (v) => fmtKwh(v) });
+    const prof = new BarChart(canvases[2], { fmtMax: (v) => fmtKwh(v), highlight: -1 });
+    viewCleanup.push(() => { live.destroy(); bars.destroy(); prof.destroy(); });
+
+    let grouping = 'day';
+    let days = 30;
+    let mode = 'cost';
+    let lastSummary = null;
+    let price = 0;
+
+    const sumList = (points, field) => points.reduce((a, p) => a + (p[field] || 0), 0);
+
+    function applySummary(s) {
+      lastSummary = s;
+      cur = s.currency || 'R$';
+      price = s.price || 0;
+      setText($('#en-price', root), price > 0 ? `${fmtMoney(price)} / kWh` : 'configure abaixo');
+      const p = s.power;
+      setText($('#en-src', root), p ? p.label : 'sem sensor');
+      setText($('#en-hint', root), p ? (p.estimated ? 'estimado' : 'medido') : '');
+      setText($('#en-w', root), p && p.w != null ? nf1.format(p.w) : '—');
+      setText($('#en-sub', root), p ? `${fmtMoney(s.cost_per_hour || 0)} por hora neste consumo` : 'Sem leitura de potência no momento.');
+      setText($('#en-rate', root), s.cost_per_hour != null ? `${fmtMoney(s.cost_per_hour)}/h` : '—');
+      setText($('#en-proj', root), s.cost_per_day_projected != null ? fmtMoney(s.cost_per_day_projected) : '—');
+      const set = (id, d) => {
+        setText($(`#${id}`, root), fmtMoney(d.cost));
+        setText($(`#${id}-k`, root), fmtKwh(d.kwh));
+      };
+      set('en-today', s.today);
+      set('en-month', s.month);
+      set('en-total', s.total);
+      setText($('#en-since', root), s.since ? fmtDate(s.since) : '—');
+      setText($('#en-cost-hint', root), price > 0 ? `tarifa ${fmtMoney(price)}/kWh` : 'sem tarifa');
+      if (document.activeElement !== $('#en-p', root)) $('#en-p', root).value = price || '';
+      if (document.activeElement !== $('#en-c', root)) $('#en-c', root).value = cur;
+    }
+
+    function xLabel(r, key) {
+      if (grouping === 'day') return `${key.slice(8, 10)}/${key.slice(5, 7)}`;
+      if (grouping === 'week') return `S${key.slice(6)}`;
+      if (grouping === 'month') return `${MON[Number(key.slice(5, 7)) - 1]}/${key.slice(2, 4)}`;
+      return key;
+    }
+
+    async function loadPeriod() {
+      const data = await api(`/api/energy/history?grouping=${grouping}&days=${days}`);
+      const points = data.points || [];
+      bars.set(points.map((p) => ({ ...p, v: mode === 'cost' ? p.cost : p.kwh })));
+      const total = { kwh: sumList(points, 'kwh'), cost: sumList(points, 'cost') };
+      const peakW = points.reduce((a, p) => Math.max(a, p.wmax || 0), 0);
+      const primeiro = points.length ? fmtDate(points[0].t) : '—';
+      const ultimo = points.length ? fmtDate(points[points.length - 1].t + 86399) : '—';
+      setText($('#en-bars-note', root), points.length
+        ? `Total ${primeiro.slice(0, 5)}–${ultimo.slice(0, 5)}: ${fmtKwh(total.kwh)} • ${fmtMoney(total.cost)} — pico de ${fmtW(peakW)}`
+        : 'Sem dados coletados ainda — o contador começa a registrar assim que o painel fica ligado.');
+    }
+
+    async function loadProfile() {
+      const data = await api(`/api/energy/profile?days=${days}`);
+      const peak = data.peak;
+      prof.set((data.rows || []).map((r) => ({ ...r, v: mode === 'cost' ? r.cost_avg : r.kwh_avg })), peak ? peak.hour : -1);
+      setText($('#en-prof-sub', root), `Média por dia com dados nos últimos ${data.days_window} dias (${data.days} dia(s) com coleta).`);
+      setText($('#en-prof-note', root), peak
+        ? `Pico: ${peak.hour}h — ${fmtKwh(peak.kwh_avg)} (~${fmtMoney(peak.cost_avg)}) por dia, em média.`
+        : 'Sem dados coletados ainda.');
+    }
+
+    function applyMode() {
+      $$('#en-mode button', root).forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.m === mode)));
+      loadPeriod();
+      loadProfile();
+    }
+
+    $('#en-seg', root).addEventListener('click', (e) => {
+      const b = e.target.closest('[data-g]');
+      if (!b) return;
+      grouping = b.dataset.g;
+      days = Number(b.dataset.days);
+      $$('#en-seg button', root).forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+      loadPeriod();
+      loadProfile();
+    });
+    $('#en-mode', root).addEventListener('click', (e) => {
+      const b = e.target.closest('[data-m]');
+      if (!b) return;
+      mode = b.dataset.m;
+      applyMode();
+    });
+
+    bars.o.fmtTip = (r) => [
+      grouping === 'day' ? fmtDate(r.t) : xLabel(r, r.key),
+      `${fmtMoney(r.cost)} • ${fmtKwh(r.kwh)}`,
+      r.wmax ? `pico ${fmtW(r.wmax)}` : '',
+    ].filter(Boolean);
+    prof.o.fmtTip = (r) => [
+      `${r.hour}h`,
+      `${fmtKwh(r.kwh_avg)} / dia (~${fmtMoney(r.cost_avg)})`,
+      `total no período: ${fmtKwh(r.kwh_total)}`,
+    ];
+    bars.o.fmtX = (r) => xLabel(r, r.key);
+    prof.o.fmtX = (r) => `${r.hour}h`;
+
+    // Fontes via IPMI: tensões e correntes por PSU.
+    const ST = { ok: 'OK', warn: 'Atenção', critical: 'Crítico', na: 'N/D', info: 'Ativo' };
+    const fmtArr = (v, unit) => {
+      if (v == null) return '—';
+      const list = Array.isArray(v) ? v : [v];
+      return `${list.map((x) => nf1.format(x)).join(' / ')} ${unit}`;
+    };
+    function renderPsu(snap) {
+      const el = $('#en-psu', root);
+      if (!snap) return;
+      if (!snap.available) {
+        el.innerHTML = `<div class="note">${esc(snap.reason || 'IPMI não disponível neste servidor.')}</div>`;
+        return;
+      }
+      const psus = snap.psu || [];
+      if (!psus.length) {
+        el.innerHTML = `<div class="note">A BMC não expõe sensores identificados por fonte (PS1, PS2…). `
+          + `Sensores de tensão/corrente genéricos aparecem na aba <b>IPMI</b>.</div>`;
+        return;
+      }
+      el.innerHTML = `<div class="psu-grid">${psus.map((p) => `
+        <article class="tile tile-psu">
+          <header><h2>${esc(p.id)}</h2><span class="hint">${esc(ST[p.status] || p.status)}</span></header>
+          <div class="psu-rows">
+            <div><span class="k">Tensão</span><strong>${esc(fmtArr(p.voltage_v, 'V'))}</strong></div>
+            <div><span class="k">Corrente</span><strong>${esc(fmtArr(p.current_a, 'A'))}</strong></div>
+            <div><span class="k">Potência</span><strong>${esc(fmtArr(p.power_w, 'W'))}</strong></div>
+          </div>
+        </article>`).join('')}</div>`;
+    }
+
+    viewCleanup.push(poll(async () => {
+      applySummary(await api('/api/energy/summary'));
+    }, 5000));
+    viewCleanup.push(poll(() => loadPeriod(), 60000));
+    viewCleanup.push(poll(() => loadProfile(), 60000));
+    viewCleanup.push(poll(async () => {
+      renderPsu(await api('/api/ipmi'));
+    }, 5000));
+
+    $('#en-save', root).addEventListener('click', async () => {
+      const rawP = $('#en-p', root).value.trim();
+      const body = {
+        energy_currency: $('#en-c', root).value.trim() || 'R$',
+      };
+      if (rawP !== '') body.energy_price_per_kwh = Number(rawP);
+      try {
+        const res = await api('/api/settings', { method: 'POST', body: JSON.stringify(body) });
+        applySummary({ ...lastSummary, price: res.settings.energy_price_per_kwh, currency: res.settings.energy_currency });
+        toast('Tarifa salva. Os gráficos de custo já consideram o novo preço.');
+        loadPeriod();
+        loadProfile();
+      } catch (ex) {
+        toast(ex.message, true);
+      }
+    });
+  }
+
+  // ------------------------------------------------------------------------
   // Rotas
   // ------------------------------------------------------------------------
   const ROUTES = {
@@ -3414,6 +3760,7 @@
     files: { title: 'Arquivos', render: viewFiles },
     media: { title: 'Fitas LTO e CD/DVD', render: viewMedia },
     ipmi: { title: 'IPMI', render: viewIpmi },
+    energy: { title: 'Energia', render: viewEnergy },
     terminal: { title: 'Terminal', render: viewTerminal },
     settings: { title: 'Configurações', render: viewSettings },
   };
