@@ -184,6 +184,35 @@ def test_recorder_without_samples_is_safe(tmp_path):
     assert snap["total"]["kwh"] == 0.0
 
 
+def test_recorder_prunes_buckets_older_than_retention(tmp_path):
+    sampler = FakeSampler()
+    rec = make_recorder(tmp_path, sampler)
+    old = hour_start(time.time()) - 731 * 86400  # além dos ~2 anos de retenção
+    recent = hour_start(time.time()) - 3600
+    with rec._lock:
+        rec._buckets[old] = {"h": old, "wh": 100.0, "wmax": 100.0, "n": 1, "src": "", "price": 1.0}
+        rec._buckets[recent] = {"h": recent, "wh": 100.0, "wmax": 100.0, "n": 1, "src": "", "price": 1.0}
+        rec._close_current_locked()  # qualquer fechamento dispara a poda
+    assert old not in rec._buckets
+    assert recent in rec._buckets
+    # O arquivo é reescrito sem o balde podado.
+    hs = [json.loads(l)["h"] for l in (tmp_path / "energy_history.jsonl").open() if l.strip()]
+    assert old not in hs and recent in hs
+
+
+def test_flush_now_persists_current_bucket(tmp_path):
+    sampler = FakeSampler()
+    rec = make_recorder(tmp_path, sampler)
+    base = hour_start(time.time()) + 50
+    sampler.push(base, 100.0)
+    rec._integrate(base)
+    sampler.push(base + 5, 150.0)
+    rec._integrate(base + 5)
+    rec.flush_now()
+    data = json.loads((tmp_path / "energy_current.json").read_text())
+    assert data["wh"] > 0 and data["n"] == 1
+
+
 # --------------------------------------------------------------------------
 # API
 # --------------------------------------------------------------------------
