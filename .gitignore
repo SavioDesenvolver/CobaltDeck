@@ -35,3 +35,7 @@ Thumbs.db
 # Zip de distribuição
 *.zip
 *.tar.gz
+
+# Rust
+# target/ (evitar nome genérico)
+rust/target/

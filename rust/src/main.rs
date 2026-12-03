@@ -1,0 +1,153 @@
+//! CobaltDeck em Rust — Fase 1 da migração.
+//!
+//! Servidor HTTP (axum/tokio) que replica os contratos JSON do backend Python
+//! e serve o mesmo frontend em `static/` sem alterações. Variáveis idênticas:
+//! PANEL_HOST, PANEL_PORT, PANEL_DATA_DIR, PANEL_STATIC_DIR, PANEL_DEV_AUTH.
+//! TLS e módulos restantes (discos, IPMI, arquivos, terminal) entram nas
+//! próximas fases — veja rust/MIGRACAO.md.
+
+mod auth;
+mod energy;
+mod metrics;
+mod procs;
+mod routes;
+mod settings;
+mod ws;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+
+use axum::extract::Request;
+use axum::http::{header, HeaderValue};
+use axum::middleware::Next;
+use axum::response::Response;
+use tower_http::services::ServeDir;
+
+use metrics::Sample;
+
+fn data_dir() -> PathBuf {
+    let wanted = PathBuf::from(std::env::var("PANEL_DATA_DIR").unwrap_or_else(|_| "/var/lib/painel".into()));
+    if wanted.is_dir() || std::fs::create_dir_all(&wanted).is_ok() {
+        let probe = wanted.join(".write-test");
+        if std::fs::write(&probe, b"ok").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            return wanted;
+        }
+    }
+    let fallback = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../data");
+    let _ = std::fs::create_dir_all(&fallback);
+    eprintln!("aviso: sem permissão em {}; usando {}", wanted.display(), fallback.display());
+    fallback
+}
+
+fn static_dir() -> PathBuf {
+    std::env::var("PANEL_STATIC_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../static"))
+}
+
+const CSP: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; \
+media-src 'self' blob:; frame-src 'self'; connect-src 'self' ws: wss:; frame-ancestors 'none'; \
+base-uri 'none'; form-action 'self'";
+
+/// Mesmos headers do middleware Python (inclui no-store para /api).
+async fn security_headers(req: Request, next: Next) -> Response {
+    let is_api = req.uri().path().starts_with("/api/");
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert("X-Content-Type-Options", HeaderValue::from_static("nosniff"));
+    h.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
+    h.insert("Referrer-Policy", HeaderValue::from_static("same-origin"));
+    if let Ok(v) = HeaderValue::from_str(CSP) {
+        h.insert("Content-Security-Policy", v);
+    }
+    if is_api {
+        h.insert("Cache-Control", HeaderValue::from_static("no-store"));
+    }
+    resp
+}
+
+async fn shutdown_signal(state: routes::SharedState) {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    // Como o lifespan do Python: grava o balde da hora em curso ao desligar.
+    state.energy.flush(true);
+    eprintln!("balde de energia gravado; encerrando");
+}
+
+#[tokio::main]
+async fn main() {
+    let host = std::env::var("PANEL_HOST").unwrap_or_else(|_| "0.0.0.0".into());
+    let port: u16 = std::env::var("PANEL_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(9443);
+    let data = data_dir();
+    let static_path = static_dir();
+    if !static_path.join("index.html").exists() {
+        eprintln!(
+            "aviso: index.html não encontrado em {}; defina PANEL_STATIC_DIR",
+            static_path.display()
+        );
+    }
+
+    let settings = Arc::new(settings::Settings::load(&data));
+    let prefs = Arc::new(settings::UserPrefs::load(&data));
+
+    let mut sys = sysinfo::System::new_all();
+    let system_info = metrics::system_info(&sys);
+
+    let latest: Arc<RwLock<Option<Sample>>> = Arc::new(RwLock::new(None));
+    let sampler = Arc::new(metrics::Sampler::new(latest.clone()));
+    let energy_rec = Arc::new(energy::EnergyRecorder::new(&data, latest.clone()));
+
+    let state: routes::SharedState = Arc::new(routes::AppState {
+        auth: auth::Auth::new(),
+        settings: settings.clone(),
+        prefs,
+        sampler: sampler.clone(),
+        system_info,
+        energy: energy_rec.clone(),
+        procs: sampler.procs.clone(),
+    });
+
+    // Tarefas de fundo: amostrador (1 s) e contador de energia (5 s).
+    tokio::spawn(metrics::run_sampler(sys, sampler.clone(), settings.clone()));
+    tokio::spawn(energy_rec.clone().run(settings.clone()));
+
+    let static_svc = ServeDir::new(&static_path);
+    let app = routes::router(state.clone())
+        .fallback_service(static_svc)
+        .layer(axum::middleware::from_fn(security_headers));
+
+    let addr: SocketAddr = format!("{host}:{port}")
+        .parse()
+        .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], port)));
+    eprintln!("CobaltDeck (Rust, Fase 1) em http://{addr}");
+    if std::env::var("PANEL_TLS_CERT").is_ok() || std::env::var("PANEL_TLS_KEY").is_ok() {
+        eprintln!("aviso: TLS ainda não implementado na Fase 1 da migração — respondendo em HTTP puro");
+    }
+
+    let listener = tokio::net::TcpListener::bind(addr).await.expect("falha ao vincular a porta");
+    if let Err(exc) = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal(state.clone()))
+        .await
+    {
+        eprintln!("erro no servidor: {exc}");
+    }
+}
