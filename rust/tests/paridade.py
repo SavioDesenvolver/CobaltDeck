@@ -30,6 +30,21 @@ PY_PORT, RS_PORT = 9445, 9444
 FALHAS: list[str] = []
 
 
+MOCK_IPMI = {
+    "bmc": {"manufacturer": "Dell Inc.", "product": "PowerEdge R750", "firmware": "2.86"},
+    "dcmi": {"instant_w": 148.0, "min_w": 120.0, "max_w": 210.0, "avg_w": 150.0, "state": "active"},
+    "sensors": [
+        {"name": "PS1 Voltage 1", "category": "voltage", "value": 231.5, "unit": "Volts", "status": "ok"},
+        {"name": "PS1 Input Current", "category": "current", "value": 0.72, "unit": "Amps", "status": "ok"},
+        {"name": "PS1 Power", "category": "power", "value": 148, "unit": "Watts", "status": "ok"},
+        {"name": "PS2 Voltage 1", "category": "voltage", "value": 229.8, "unit": "Volts", "status": "ok"},
+        {"name": "PS2 Input Current", "category": "current", "value": 0.03, "unit": "Amps", "status": "ok"},
+        {"name": "CPU Fan1", "category": "fan", "value": 4320, "unit": "RPM", "status": "ok"},
+        {"name": "CPU1 Temp", "category": "temp", "value": 46, "unit": "degrees C", "status": "ok"},
+    ],
+}
+
+
 def seed_energy(dirpath: Path, dias: int = 9) -> None:
     """Baldes sintéticos idênticos para os dois backends (âncora: meia-noite local)."""
     now = time.time()
@@ -114,9 +129,12 @@ def main() -> int:
             "beta_media_drives": False, "energy_price_per_kwh": 0.85, "energy_currency": "R$",
         }))
         (d / "users.json").write_text(json.dumps({"dev": {"accent": "#36d6c0"}}))
+    fixture = Path("/tmp/opencode/paridade-mock-ipmi.json")
+    fixture.write_text(json.dumps(MOCK_IPMI))
 
     env_comum = {
         **os.environ, "PANEL_DEV_AUTH": "dev:dev", "PANEL_HOST": "127.0.0.1",
+        "PANEL_MOCK_IPMI": str(fixture),
     }
     py_bin = os.environ.get("PANEL_PYTHON", "/tmp/opencode/cobaltdeck-venv/bin/python")
     py = subprocess.Popen(
@@ -193,8 +211,37 @@ def main() -> int:
         py_401, rs_401 = req(PY_PORT, "/api/energy/summary"), req(RS_PORT, "/api/energy/summary")
         checar("401 sem sessão", py_401 == rs_401 and py_401[0] == 401, f"{py_401} vs {rs_401}")
 
-        # 9. rate-limit: 5 erros → 429 (o contador de segundos varia ±1 entre
-        # chamadas, então compara status + formato da mensagem)
+        # 9. processes: mesmo formato de linha
+        py_pr = req(PY_PORT, "/api/processes?sort=cpu&limit=5", py_ck)[1].get("rows", [])
+        rs_pr = req(RS_PORT, "/api/processes?sort=cpu&limit=5", rs_ck)[1].get("rows", [])
+        chaves_py = sorted(py_pr[0]) if py_pr else []
+        chaves_rs = sorted(rs_pr[0]) if rs_pr else []
+        checar("processes: mesmas chaves de linha", chaves_py == chaves_rs,
+               f"py={chaves_py} rs={chaves_rs}")
+        tipos_ok = all(
+            isinstance(r.get(k), type(p.get(k)))
+            for p, r in zip(py_pr, rs_pr)
+            for k in chaves_py
+        )
+        checar("processes: mesmos tipos", tipos_ok)
+
+        # 10. IPMI (mock igual nos dois): comparar sem history/ts (racy)
+        py_i, rs_i = req(PY_PORT, "/api/ipmi", py_ck)[1], req(RS_PORT, "/api/ipmi", rs_ck)[1]
+        for campo in ("available", "mock", "power_w", "bmc", "dcmi", "psu", "sensors",
+                      "fans", "voltages", "temps", "powers", "others", "fan_avg_rpm", "temp_max_c"):
+            checar(f"ipmi.{campo} idêntico", py_i[campo] == rs_i[campo],
+                   f"py={json.dumps(py_i[campo])[:200]} rs={json.dumps(rs_i[campo])[:200]}")
+        # controle de ventoinha: mesmo resultado nos dois
+        py_f = req(PY_PORT, "/api/ipmi/fan", py_ck, "POST",
+                   {"mode": "manual", "target_pct": 80, "profile": "dell"})[1]
+        rs_f = req(RS_PORT, "/api/ipmi/fan", rs_ck, "POST",
+                   {"mode": "manual", "target_pct": 80, "profile": "dell"})[1]
+        checar("ipmi/fan idêntico", py_f == rs_f, f"py={py_f} rs={rs_f}")
+        py_fan = req(PY_PORT, "/api/ipmi", py_ck)[1]["fan_control"]
+        rs_fan = req(RS_PORT, "/api/ipmi", rs_ck)[1]["fan_control"]
+        checar("ipmi fan_control persistido", py_fan == rs_fan, f"{py_fan} vs {rs_fan}")
+
+        # 11. rate-limit POR ÚLTIMO: 5 erros → 429 trava 127.0.0.1 nos dois
         import re as _re
         for _ in range(5):
             req(PY_PORT, "/api/login", method="POST", body={"username": "dev", "password": "errada"})
@@ -210,21 +257,7 @@ def main() -> int:
             f"py={py_429} rs={rs_429}",
         )
 
-        # 10. processes: mesmo formato de linha
-        py_pr = req(PY_PORT, "/api/processes?sort=cpu&limit=5", py_ck)[1].get("rows", [])
-        rs_pr = req(RS_PORT, "/api/processes?sort=cpu&limit=5", rs_ck)[1].get("rows", [])
-        chaves_py = sorted(py_pr[0]) if py_pr else []
-        chaves_rs = sorted(rs_pr[0]) if rs_pr else []
-        checar("processes: mesmas chaves de linha", chaves_py == chaves_rs,
-               f"py={chaves_py} rs={chaves_rs}")
-        tipos_ok = all(
-            isinstance(r.get(k), type(p.get(k)))
-            for p, r in zip(py_pr, rs_pr)
-            for k in chaves_py
-        )
-        checar("processes: mesmos tipos", tipos_ok)
-
-        # 11. logout encerra a sessão nos dois
+        # 12. logout encerra a sessão nos dois
         req(PY_PORT, "/api/logout", py_ck, "POST")
         req(RS_PORT, "/api/logout", rs_ck, "POST")
         py_out, rs_out = req(PY_PORT, "/api/me", py_ck), req(RS_PORT, "/api/me", rs_ck)

@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -91,24 +91,35 @@ impl Auth {
         self.inner.lock().unwrap().throttle.remove(&ip);
     }
 
-    /// Autenticação: "ok" | "bad". Fase 1: apenas credenciais de desenvolvimento.
+    /// Autenticação: "ok" | "bad". PANEL_DEV_AUTH vence (paridade com o Python);
+    /// sem dev auth, usa o PAM real do sistema (usuários do Debian).
     pub fn authenticate(&self, username: &str, password: &str) -> &'static str {
         if username.is_empty() || password.is_empty() || username.len() > 64 || password.len() > 1024 {
             return "bad";
         }
-        match dev_credentials() {
-            Some((dev_user, dev_pass)) => {
-                let ok_user = subtle_eq(username.as_bytes(), dev_user.as_bytes());
-                let ok_pass = subtle_eq(password.as_bytes(), dev_pass.as_bytes());
-                if ok_user && ok_pass {
+        if let Some((dev_user, dev_pass)) = dev_credentials() {
+            let ok_user = subtle_eq(username.as_bytes(), dev_user.as_bytes());
+            let ok_pass = subtle_eq(password.as_bytes(), dev_pass.as_bytes());
+            return if ok_user && ok_pass { "ok" } else { "bad" };
+        }
+        let service = std::env::var("PANEL_PAM_SERVICE").unwrap_or_else(|_| "login".into());
+        match pam_authenticate(&service, username, password) {
+            PamResult::Ok => {
+                if in_allowed_group(username) {
                     "ok"
                 } else {
-                    "bad"
+                    eprintln!(
+                        "aviso: login recusado para {username:?}: senha correta, mas o usuário não está nos grupos permitidos"
+                    );
+                    "forbidden"
                 }
             }
-            None => {
-                // Sem PANEL_DEV_AUTH e sem PAM (Fase 2): recusa com aviso claro.
-                tracing_warn_once();
+            PamResult::Denied => "bad",
+            PamResult::Unavailable => {
+                // Equivalente ao Python sem python-pam instalado.
+                WARN.call_once(|| {
+                    eprintln!("aviso: PAM indisponível (libpam não carregada) — login recusado");
+                });
                 "bad"
             }
         }
@@ -139,13 +150,6 @@ fn purge(sessions: &mut HashMap<String, (String, Instant)>) {
 
 use std::sync::Once;
 static WARN: Once = Once::new();
-fn tracing_warn_once() {
-    WARN.call_once(|| {
-        eprintln!(
-            "aviso: PANEL_DEV_AUTH não definido e PAM chega na Fase 2 da migração Rust; login recusado"
-        );
-    });
-}
 
 /// Extrai o valor do cookie de sessão de um cabeçalho `Cookie`.
 pub fn cookie_from(header: Option<&str>, name: &str) -> Option<String> {
@@ -157,6 +161,167 @@ pub fn cookie_from(header: Option<&str>, name: &str) -> Option<String> {
         }
     }
     None
+}
+
+// --------------------------------------------------------------------------
+// PAM real via dlopen (paridade com python-pam, sem headers nem crate)
+// --------------------------------------------------------------------------
+pub enum PamResult {
+    Ok,
+    Denied,
+    Unavailable, // libpam ausente
+}
+
+const PAM_SUCCESS: i32 = 0;
+const PAM_PROMPT_ECHO_OFF: i32 = 1;
+/// Grupos autorizados (PANEL_ALLOWED_GROUPS); root sempre pode — como no Python.
+fn in_allowed_group(username: &str) -> bool {
+    let allowed: Vec<String> = std::env::var("PANEL_ALLOWED_GROUPS")
+        .unwrap_or_else(|_| "sudo,root,wheel".into())
+        .split(',')
+        .map(|g| g.trim().to_string())
+        .filter(|g| !g.is_empty())
+        .collect();
+    if allowed.is_empty() {
+        return true;
+    }
+    unsafe {
+        let c_user = match std::ffi::CString::new(username) {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        let mut pwd: libc::passwd = std::mem::zeroed();
+        let mut buf = vec![0i8; 4096];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        if libc::getpwnam_r(c_user.as_ptr(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result) != 0
+            || result.is_null()
+        {
+            return false;
+        }
+        if pwd.pw_uid == 0 {
+            return true;
+        }
+        let mut groups: Vec<libc::gid_t> = vec![0; 64];
+        let mut n = groups.len() as libc::c_int;
+        if libc::getgrouplist(c_user.as_ptr(), pwd.pw_gid, groups.as_mut_ptr(), &mut n) < 0 {
+            groups.resize(n.max(0) as usize, 0);
+            let mut n2 = groups.len() as libc::c_int;
+            if libc::getgrouplist(c_user.as_ptr(), pwd.pw_gid, groups.as_mut_ptr(), &mut n2) < 0 {
+                return false;
+            }
+            groups.truncate(n2.max(0) as usize);
+        } else {
+            groups.truncate(n.max(0) as usize);
+        }
+        groups.iter().any(|gid| {
+            let g = unsafe { libc::getgrgid(*gid) };
+            !g.is_null()
+                && allowed.contains(&unsafe { std::ffi::CStr::from_ptr((*g).gr_name) }.to_string_lossy().to_string())
+        })
+    }
+}
+
+type PamConvFn =
+    unsafe extern "C" fn(i32, *mut *const PamMessage, *mut *mut PamResponse, *mut std::ffi::c_void) -> i32;
+
+#[repr(C)]
+struct PamMessage {
+    msg_style: i32,
+    msg: *const std::ffi::c_char,
+}
+#[repr(C)]
+struct PamResponse {
+    resp: *mut std::ffi::c_char,
+    resp_retcode: i32,
+}
+#[repr(C)]
+struct PamConv {
+    conv: PamConvFn,
+    appdata_ptr: *mut std::ffi::c_void,
+}
+
+struct PamCtx {
+    password: std::ffi::CString,
+}
+
+unsafe extern "C" fn conv_cb(
+    num_msg: i32,
+    msg: *mut *const PamMessage,
+    resp: *mut *mut PamResponse,
+    appdata: *mut std::ffi::c_void,
+) -> i32 {
+    if appdata.is_null() || num_msg <= 0 {
+        return 19; // PAM_CONV_ERR
+    }
+    let ctx = &*(appdata as *const PamCtx);
+    let block = libc::calloc(num_msg as usize, std::mem::size_of::<PamResponse>()) as *mut PamResponse;
+    if block.is_null() {
+        return 19;
+    }
+    for i in 0..num_msg as usize {
+        let m = *msg.add(i);
+        if (*m).msg_style == PAM_PROMPT_ECHO_OFF {
+            let copy = libc::malloc(ctx.password.as_bytes_with_nul().len());
+            if !copy.is_null() {
+                std::ptr::copy_nonoverlapping(ctx.password.as_ptr() as *const u8, copy as *mut u8, ctx.password.as_bytes_with_nul().len());
+                (*block.add(i)).resp = copy as *mut std::ffi::c_char;
+            }
+        }
+    }
+    *resp = block;
+    PAM_SUCCESS
+}
+
+/// Autentica via PAM carregando `libpam.so.0` em runtime (dlopen).
+fn pam_authenticate(service: &str, user: &str, password: &str) -> PamResult {
+    static FN_CACHE: OnceLock<Option<PamFns>> = OnceLock::new();
+    struct PamFns {
+        start: unsafe extern "C" fn(*const std::ffi::c_char, *const std::ffi::c_char, *const PamConv, *mut *mut std::ffi::c_void) -> i32,
+        authenticate: unsafe extern "C" fn(*mut std::ffi::c_void, i32) -> i32,
+        end: unsafe extern "C" fn(*mut std::ffi::c_void, i32) -> i32,
+    }
+
+    let fns = FN_CACHE.get_or_init(|| unsafe {
+        let handle = libc::dlopen(b"libpam.so.0\0".as_ptr() as *const std::ffi::c_char, libc::RTLD_NOW);
+        if handle.is_null() {
+            return None;
+        }
+        let sym = |name: &[u8]| -> *mut std::ffi::c_void {
+            libc::dlsym(handle, name.as_ptr() as *const std::ffi::c_char)
+        };
+        let start = sym(b"pam_start\0");
+        let authenticate = sym(b"pam_authenticate\0");
+        let end = sym(b"pam_end\0");
+        if start.is_null() || authenticate.is_null() || end.is_null() {
+            return None;
+        }
+        Some(PamFns {
+            start: std::mem::transmute(start),
+            authenticate: std::mem::transmute(authenticate),
+            end: std::mem::transmute(end),
+        })
+    });
+
+    let Some(fns) = fns else { return PamResult::Unavailable };
+
+    let Ok(c_service) = std::ffi::CString::new(service) else { return PamResult::Denied };
+    let Ok(c_user) = std::ffi::CString::new(user) else { return PamResult::Denied };
+    let Ok(c_pass) = std::ffi::CString::new(password) else { return PamResult::Denied };
+    let ctx = PamCtx { password: c_pass };
+    let conv = PamConv { conv: conv_cb, appdata_ptr: &ctx as *const PamCtx as *mut std::ffi::c_void };
+    unsafe {
+        let mut handle: *mut std::ffi::c_void = std::ptr::null_mut();
+        if (fns.start)(c_service.as_ptr(), c_user.as_ptr(), &conv, &mut handle) != PAM_SUCCESS {
+            return PamResult::Denied;
+        }
+        let rc = (fns.authenticate)(handle, 0);
+        (fns.end)(handle, rc);
+        if rc == PAM_SUCCESS {
+            PamResult::Ok
+        } else {
+            PamResult::Denied
+        }
+    }
 }
 
 #[cfg(test)]

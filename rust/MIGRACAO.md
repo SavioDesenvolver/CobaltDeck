@@ -35,13 +35,29 @@ Medido nesta máquina (mesma carga, amostrador a 1 s + processos):
       mesmas validações do Python
 - [x] `data_dir()` com fallback e variáveis de ambiente idênticas
 
-### Fase 2 — coletores pesados
+### Fase 2 — coletores pesados (parcial)
 
-- [ ] PAM real (crates `pam`/`rpassword` alternativas; derivação do grupo via `getgrouplist`)
+- [x] **PAM real** via `dlopen("libpam.so.0")` em runtime (sem crate/headers —
+      funciona em qualquer máquina; se a lib não existir, recusa como o Python
+      sem python-pam). Checagem de grupos via `getgrouplist` com
+      `PANEL_ALLOWED_GROUPS`; login fora dos grupos → 403 como no Python.
+- [x] **IPMI completo** (`ipmi.rs`): parsers `mc info`/`dcmi`/`sensor`,
+      categorização e normalização de status, agrupamento de PSUs, histórico de
+      300 pontos, loop de coleta a 2,5 s com cache TTL 2 s, controle de
+      ventoinha (perfis Dell/Supermicro/Intel/ASRock/hwmon PWM) com estado
+      persistido e `PANEL_MOCK_IPMI`. Rotas `/api/ipmi` e `/api/ipmi/fan` com
+      a mesma semântica de erro 422/400.
 - [ ] Discos: lsblk JSON + mdadm + ZFS (`zpool list -j`) + Btrfs + LVM + SMART (cache 10 min)
-- [ ] IPMI: parser de `ipmitool sensor`/`mc info`/`dcmi`, agrupamento de PSUs,
-      controle de ventoinha (perfis Dell/Supermicro/Intel/ASRock/hwmon PWM)
 - [ ] Rede por processo (`ss -tinp` + DNS reverso com cache)
+
+### Validação da Fase 2 (parcial)
+
+- cargo test: **24/24** (novos: tabela de sensores, DCMI, mc info, agrupamento
+  de PSUs, detecção de fabricante, fixture mock, unavailable, set_fan)
+- harness de paridade: IPMI inteiro comparado campo a campo contra o Python
+  (mock igual nos dois) — paridade total, incluindo `fan_control` persistido
+- PAM validado por HTTP (usuário inexistente/senha errada → 401; libpam
+  carregada por dlopen sem crash)
 
 ### Fase 3 — recursos de interação
 

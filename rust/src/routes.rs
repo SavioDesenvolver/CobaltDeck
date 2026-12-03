@@ -15,6 +15,7 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 
 use crate::auth::{Auth, COOKIE, SESSION_TTL};
+use crate::ipmi::IpmiService;
 use crate::settings::{Settings, UserPrefs};
 use crate::{energy, metrics, procs, ws};
 
@@ -25,6 +26,7 @@ pub struct AppState {
     pub sampler: Arc<metrics::Sampler>,
     pub system_info: Value,
     pub energy: Arc<energy::EnergyRecorder>,
+    pub ipmi: Arc<IpmiService>,
     pub procs: Arc<Mutex<sysinfo::System>>,
 }
 
@@ -63,6 +65,8 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/energy/summary", get(energy_summary))
         .route("/api/energy/history", get(energy_history))
         .route("/api/energy/profile", get(energy_profile))
+        .route("/api/ipmi", get(get_ipmi))
+        .route("/api/ipmi/fan", post(post_ipmi_fan))
         .route("/ws/metrics", get(ws_metrics))
         .route(
             "/api/{*rest}",
@@ -113,10 +117,21 @@ async fn login(State(state): State<SharedState>, headers: HeaderMap, body: axum:
         Err(resp) => return resp,
     };
     let username = creds.username.trim().to_string();
-    if state.auth.authenticate(&username, &creds.password) != "ok" {
-        state.auth.failure(ip);
-        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-        return api_error(StatusCode::UNAUTHORIZED, "Usuário ou senha incorretos.");
+    match state.auth.authenticate(&username, &creds.password) {
+        "ok" => {}
+        "forbidden" => {
+            state.auth.failure(ip);
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            return api_error(
+                StatusCode::FORBIDDEN,
+                "Este usuário não tem permissão para usar o painel. Peça para adicioná-lo ao grupo sudo.",
+            );
+        }
+        _ => {
+            state.auth.failure(ip);
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            return api_error(StatusCode::UNAUTHORIZED, "Usuário ou senha incorretos.");
+        }
     }
     state.auth.success(ip);
     let token = state.auth.create_session(&username);
@@ -341,6 +356,53 @@ async fn energy_profile(
         Err(r) => return r,
     };
     ok_json(state.energy.profile(days as i64, &state.settings))
+}
+
+// --------------------------------------------------------------------------
+// IPMI (energia, tensões, ventoinhas)
+// --------------------------------------------------------------------------
+async fn get_ipmi(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    if require_user(&state, &headers).is_err() {
+        return unauthorized();
+    }
+    let state2 = state.clone();
+    let snap = tokio::task::spawn_blocking(move || state2.ipmi.snapshot(false))
+        .await
+        .unwrap_or_else(|_| state.ipmi.snapshot(true));
+    let latest = state.sampler.latest.read().unwrap().clone();
+    let mut snap = snap;
+    snap["fallback_power"] = match latest.map(|s| json!({ "w": (s.power.w * 10.0).round() / 10.0, "label": s.power.label, "estimated": s.power.estimated })) {
+        Some(p) => p,
+        None => Value::Null,
+    };
+    ok_json(snap)
+}
+
+async fn post_ipmi_fan(State(state): State<SharedState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    if require_user(&state, &headers).is_err() {
+        return unauthorized();
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido.");
+    };
+    let mode = v["mode"].as_str().unwrap_or("").to_string();
+    let target_pct = v["target_pct"].as_u64().map(|n| n as u32);
+    let profile = v["profile"].as_str().map(|s| s.to_string());
+    let state2 = state.clone();
+    let res = tokio::task::spawn_blocking(move || state2.ipmi.set_fan(&mode, target_pct, profile.as_deref()))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(fan_control) => ok_json(json!({ "fan_control": fan_control })),
+        Err(msg) => {
+            // Mesma semântica do Python: 422 para valor inválido, 400 para falha na BMC.
+            if msg.starts_with("Modo inválido") || msg.starts_with("Perfil de ventoinha inválido") {
+                api_error(StatusCode::UNPROCESSABLE_ENTITY, &msg)
+            } else {
+                api_error(StatusCode::BAD_REQUEST, &msg)
+            }
+        }
+    }
 }
 
 async fn ws_metrics(

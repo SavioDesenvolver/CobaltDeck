@@ -8,6 +8,7 @@
 
 mod auth;
 mod energy;
+mod ipmi;
 mod metrics;
 mod procs;
 mod routes;
@@ -115,6 +116,7 @@ async fn main() {
     let latest: Arc<RwLock<Option<Sample>>> = Arc::new(RwLock::new(None));
     let sampler = Arc::new(metrics::Sampler::new(latest.clone()));
     let energy_rec = Arc::new(energy::EnergyRecorder::new(&data, latest.clone()));
+    let ipmi = ipmi::IpmiService::new(&data);
 
     let state: routes::SharedState = Arc::new(routes::AppState {
         auth: auth::Auth::new(),
@@ -123,12 +125,16 @@ async fn main() {
         sampler: sampler.clone(),
         system_info,
         energy: energy_rec.clone(),
+        ipmi: ipmi.clone(),
         procs: sampler.procs.clone(),
     });
 
-    // Tarefas de fundo: amostrador (1 s) e contador de energia (5 s).
+    // Tarefas de fundo: amostrador (1 s), contador de energia (5 s) e IPMI (2,5 s).
     tokio::spawn(metrics::run_sampler(sys, sampler.clone(), settings.clone()));
     tokio::spawn(energy_rec.clone().run(settings.clone()));
+    if std::env::var("PANEL_MOCK_IPMI").is_ok() || (ipmi::which_ipmitool() && ipmi::has_ipmi_device()) {
+        ipmi.start_loop();
+    }
 
     let static_svc = ServeDir::new(&static_path);
     let app = routes::router(state.clone())
