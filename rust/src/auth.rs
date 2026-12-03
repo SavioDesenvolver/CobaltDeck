@@ -158,3 +158,62 @@ pub fn cookie_from(header: Option<&str>, name: &str) -> Option<String> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_lifecycle_and_expiry() {
+        let auth = Auth::new();
+        let token = auth.create_session("savio");
+        assert_eq!(auth.get_session(Some(&token)), Some("savio".to_string()));
+        auth.delete_session(Some(&token));
+        assert_eq!(auth.get_session(Some(&token)), None);
+        // token inválido / ausente
+        assert_eq!(auth.get_session(Some("lixo")), None);
+        assert_eq!(auth.get_session(None), None);
+    }
+
+    #[test]
+    fn dev_auth_credentials_and_lengths() {
+        std::env::set_var("PANEL_DEV_AUTH", "dev:segredo");
+        let auth = Auth::new();
+        assert_eq!(auth.authenticate("dev", "segredo"), "ok");
+        assert_eq!(auth.authenticate("dev", "errada"), "bad");
+        assert_eq!(auth.authenticate("", "segredo"), "bad");
+        assert_eq!(auth.authenticate("dev", ""), "bad");
+        let long = "x".repeat(1025);
+        assert_eq!(auth.authenticate("dev", &long), "bad");
+        std::env::remove_var("PANEL_DEV_AUTH");
+    }
+
+    #[test]
+    fn throttle_locks_after_five_failures() {
+        let auth = Auth::new();
+        let ip: std::net::IpAddr = "10.0.0.9".parse().unwrap();
+        for _ in 0..4 {
+            auth.failure(ip);
+            assert_eq!(auth.locked_for(ip), 0);
+        }
+        auth.failure(ip); // quinto erro → bloqueio
+        assert!(auth.locked_for(ip) > 0);
+        auth.success(ip); // acerto limpa o estado
+        assert_eq!(auth.locked_for(ip), 0);
+    }
+
+    #[test]
+    fn cookie_parsing_like_python() {
+        let header = "painel_session=abc123; other=x";
+        assert_eq!(cookie_from(Some(header), "painel_session"), Some("abc123".into()));
+        assert_eq!(cookie_from(Some(header), "outro"), None);
+        assert_eq!(cookie_from(None, "painel_session"), None);
+    }
+
+    #[test]
+    fn subtle_eq_matches_constant_time_compare() {
+        assert!(subtle_eq(b"abc", b"abc"));
+        assert!(!subtle_eq(b"abc", b"abd"));
+        assert!(!subtle_eq(b"abc", b"abcd"));
+    }
+}

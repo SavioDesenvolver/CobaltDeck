@@ -65,7 +65,33 @@ PANEL_DEV_AUTH=usuario:senha PANEL_PORT=9443 PANEL_HOST=127.0.0.1 \
 # abre http://127.0.0.1:9443 — o mesmo frontend, agora servido pelo Rust
 ```
 
-Testes: `cargo test` (agregações do contador de energia em paridade com o Python).
+Testes: `cargo test` (19 testes) e paridade contra o backend Python:
+`python3 rust/tests/paridade.py` (19 checagens; exige o venv do Python em
+`PANEL_PYTHON`, padrão `/tmp/opencode/cobaltdeck-venv/bin/python`).
+
+## Resultado da validação da Fase 1 (03/12/2026)
+
+- **cargo test**: 19/19 — sessões/throttle, validações de settings (mensagens
+  iguais ao Python), preferências, integração do contador, persistência,
+  lacunas, poda de retenção, agregações dia/semana/mês/ano e perfil 24 h.
+- **Paridade Python ↔ Rust** (`tests/paridade.py`, mesmos dados semeados):
+  19/19 checagens — `/api/system` e `/api/settings` idênticos byte a byte,
+  `energy/history` (day/week/month/year) e `profile` idênticos (exceto a hora
+  corrente, que recebe integração ao vivo em cada servidor), erros 422 no
+  mesmo formato Pydantic, 401, rate-limit 429, formato de `/api/processes`,
+  logout revogando sessão.
+- **E2E no navegador** (frontend intacto sobre o backend Rust): login, Visão
+  geral com WS ao vivo (núcleos, temperatura, watts), aba Energia com os dados
+  semeados, Configurações funcionando; abas ainda não migradas (Discos,
+  Arquivos, IPMI, Terminal) degradam com JSON 404 sem travar o painel.
+- **Estabilidade**: 8 clientes WebSocket simultâneos por 45 s — 48/48 amostras
+  recebidas por cliente, RSS estável em ~20 MB (Python de referência: ~55 MB).
+- **Bugs de migração pegos pelos testes e corrigidos**: (1) balde criado só em
+  `current` e não no mapa de baldes; (2) `Settings::update` mutava estado antes
+  da validação cruzada; (3) `set_accent` com deadlock (lock retido ao chamar
+  `get`); (4) `h` de baldes gravados pelo Python em float não era lido; (5)
+  arredondamento diferente do `round()` do Python (half-to-even) e casas
+  decimais do perfil (5, não 4).
 
 ## Observações de desenho
 

@@ -64,6 +64,10 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/energy/history", get(energy_history))
         .route("/api/energy/profile", get(energy_profile))
         .route("/ws/metrics", get(ws_metrics))
+        .route(
+            "/api/{*rest}",
+            get(api_not_found).post(api_not_found).put(api_not_found).delete(api_not_found),
+        )
         .with_state(state)
 }
 
@@ -246,15 +250,44 @@ async fn post_prefs(State(state): State<SharedState>, headers: HeaderMap, body: 
 // --------------------------------------------------------------------------
 // Energia
 // --------------------------------------------------------------------------
+/// Erro de query no mesmo formato do Pydantic/FastAPI (detail como lista).
+fn query_error(kind: &str, msg: &str, field: &str, input: &str, ctx: Value) -> Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({ "detail": [{
+            "type": kind, "loc": ["query", field], "msg": msg,
+            "input": input, "ctx": ctx,
+        }]})),
+    )
+        .into_response()
+}
+
 fn q_usize(query: &HashMap<String, String>, name: &str, default: usize, lo: usize, hi: usize) -> Result<usize, Response> {
 
     match query.get(name) {
         None => Ok(default),
         Some(raw) => match raw.parse::<usize>() {
-            Ok(v) if (lo..=hi).contains(&v) => Ok(v),
-            _ => Err(api_error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                &format!("{name}: use um valor entre {lo} e {hi}."),
+            Ok(v) if v < lo => Err(query_error(
+                "greater_than_equal",
+                &format!("Input should be greater than or equal to {lo}"),
+                name,
+                raw,
+                json!({ "ge": lo }),
+            )),
+            Ok(v) if v > hi => Err(query_error(
+                "less_than_equal",
+                &format!("Input should be less than or equal to {hi}"),
+                name,
+                raw,
+                json!({ "le": hi }),
+            )),
+            Ok(v) => Ok(v),
+            Err(_) => Err(query_error(
+                "int_parsing",
+                "Input should be a valid integer, unable to parse string as an integer",
+                name,
+                raw,
+                json!({}),
             )),
         },
     }
@@ -277,7 +310,13 @@ async fn energy_history(
     }
     let grouping = q.get("grouping").map(|s| s.as_str()).unwrap_or("day");
     if !matches!(grouping, "hour" | "day" | "week" | "month" | "year") {
-        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "grouping inválido.");
+        return query_error(
+            "string_pattern_mismatch",
+            "String should match pattern '^(hour|day|week|month|year)$'",
+            "grouping",
+            grouping,
+            json!({ "pattern": "^(hour|day|week|month|year)$" }),
+        );
     }
     let days = match q_usize(&q, "days", 30, 1, 1000) {
         Ok(d) => d,
@@ -310,4 +349,9 @@ async fn ws_metrics(
     upgrade: WebSocketUpgrade,
 ) -> Response {
     ws::metrics_socket(state, headers, upgrade).await
+}
+
+/// Endpoints ainda não migrados: JSON 404 (o fallback estático devolveria HTML).
+pub async fn api_not_found() -> Response {
+    (StatusCode::NOT_FOUND, Json(json!({ "detail": "Not Found" }))).into_response()
 }

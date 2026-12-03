@@ -40,7 +40,8 @@ impl Bucket {
 
 fn bucket_from(v: &Value) -> Option<Bucket> {
     Some(Bucket {
-        h: v.get("h")?.as_i64()?,
+        // O Python grava "h" como float (1795402800.0) — aceitar int e float.
+        h: v.get("h")?.as_f64()? as i64,
         wh: v.get("wh")?.as_f64().unwrap_or(0.0),
         wmax: v.get("wmax")?.as_f64().unwrap_or(0.0),
         n: v.get("n")?.as_u64().unwrap_or(0),
@@ -53,8 +54,14 @@ pub fn hour_start(ts: i64) -> i64 {
     ts - ts.rem_euclid(3600)
 }
 
-fn round4(v: f64) -> f64 { (v * 10_000.0).round() / 10_000.0 }
-fn round1(v: f64) -> f64 { (v * 10.0).round() / 10.0 }
+/// Arredondamento compatível com o `round()` do Python (half-to-even sobre o
+/// valor binário exato — via formatação decimal correta do Rust).
+fn round_digits(v: f64, digits: usize) -> f64 {
+    format!("{:.*}", digits, v).parse::<f64>().unwrap_or(v)
+}
+fn round4(v: f64) -> f64 { round_digits(v, 4) }
+fn round5(v: f64) -> f64 { round_digits(v, 5) }
+fn round1(v: f64) -> f64 { round_digits(v, 1) }
 
 fn bucket_kwh(b: &Bucket) -> f64 {
     (b.wh.max(0.0)) / 1000.0
@@ -167,9 +174,9 @@ pub fn profile_by_hour(buckets: &[Bucket], current_price: f64) -> Value {
         let row = json!({
             "hour": hour,
             "kwh_total": round4(kwh_total),
-            "kwh_avg": round4(kwh_avg),
+            "kwh_avg": round5(kwh_avg),
             "cost_total": round4(kwh_total * current_price.max(0.0)),
-            "cost_avg": round4(cost_avg),
+            "cost_avg": round5(cost_avg),
         });
         if n_days > 0.0 && peak.as_ref().map_or(true, |p| {
             row["cost_avg"].as_f64() > p["cost_avg"].as_f64()
@@ -207,7 +214,8 @@ pub struct EnergyRecorder {
 
 struct EnergyInner {
     buckets: BTreeMap<i64, Bucket>,
-    current: Option<Bucket>,
+    /// Hora aberta (chave em `buckets`) — sem clone, sem divergência de estado.
+    current_h: Option<i64>,
     prev: Option<(f64, f64, String)>,
     last_flush: Instant,
 }
@@ -225,7 +233,7 @@ impl EnergyRecorder {
             cur_path,
             inner: Mutex::new(EnergyInner {
                 buckets: BTreeMap::new(),
-                current: None,
+                current_h: None,
                 prev: None,
                 last_flush: Instant::now(),
             }),
@@ -256,10 +264,10 @@ impl EnergyRecorder {
                 if let Some(b) = bucket_from(&v) {
                     if inner.buckets.contains_key(&b.h) {
                         // Balde já fechado no histórico: a hora corrente recomeça.
-                        inner.current = None;
+                        inner.current_h = None;
                     } else {
-                        inner.buckets.insert(b.h, b.clone());
-                        inner.current = Some(b);
+                        inner.current_h = Some(b.h);
+                        inner.buckets.insert(b.h, b);
                     }
                 }
             }
@@ -288,8 +296,9 @@ impl EnergyRecorder {
         }
     }
 
-    fn write_current(&self, current: &Option<Bucket>) {
-        let Some(b) = current else { return };
+    fn write_current(&self, inner: &EnergyInner) {
+        let Some(h) = inner.current_h else { return };
+        let Some(b) = inner.buckets.get(&h) else { return };
         let tmp = self.cur_path.with_extension("tmp");
         if fs::write(&tmp, serde_json::to_string(&b.to_json()).unwrap_or_default())
             .and_then(|_| fs::rename(&tmp, &self.cur_path))
@@ -300,12 +309,14 @@ impl EnergyRecorder {
     }
 
     fn close_current(&self, inner: &mut EnergyInner) {
-        if let Some(b) = &inner.current {
-            if b.n > 0 {
-                self.append_history(b);
+        if let Some(h) = inner.current_h {
+            if let Some(b) = inner.buckets.get(&h) {
+                if b.n > 0 {
+                    self.append_history(b);
+                }
             }
         }
-        inner.current = None;
+        inner.current_h = None;
         let cutoff = hour_start(unix_now()) - (RETENTION_DAYS as i64) * 86_400;
         let before = inner.buckets.len();
         inner.buckets.retain(|h, _| *h >= cutoff);
@@ -337,22 +348,17 @@ impl EnergyRecorder {
             if dt > 0.0 && dt <= MAX_CREDIT_SECS {
                 let h = hour_start(ts as i64);
                 let wh = (prev_w + w) / 2.0 * dt / 3600.0;
-                let needs_new = match &inner.current {
-                    Some(c) => c.h != h,
-                    None => true,
-                };
+                let needs_new = inner.current_h != Some(h);
                 if needs_new {
                     self.close_current(&mut inner);
-                    inner.current = Some(Bucket {
+                    inner.buckets.insert(
                         h,
-                        wh: 0.0,
-                        wmax: 0.0,
-                        n: 0,
-                        src: label.clone(),
-                        price,
-                    });
+                        Bucket { h, wh: 0.0, wmax: 0.0, n: 0, src: label.clone(), price },
+                    );
+                    inner.current_h = Some(h);
                 }
-                if let Some(b) = inner.current.as_mut() {
+                // A hora aberta vive só no mapa: uma única fonte de verdade.
+                if let Some(b) = inner.buckets.get_mut(&h) {
                     b.wh += wh;
                     b.wmax = b.wmax.max(w);
                     b.n += 1;
@@ -363,8 +369,8 @@ impl EnergyRecorder {
         }
         inner.prev = Some((ts, w, label));
         if !credited {
-            if let Some(c) = &inner.current {
-                if hour_start(ts as i64) > c.h {
+            if let Some(ch) = inner.current_h {
+                if hour_start(ts as i64) > ch {
                     // Lacuna atravessou a virada de hora: fecha sem dados novos.
                     self.close_current(&mut inner);
                 }
@@ -375,7 +381,7 @@ impl EnergyRecorder {
     pub fn flush(&self, force: bool) {
         let mut inner = self.inner.lock().unwrap();
         if force || inner.last_flush.elapsed() >= Duration::from_secs(30) {
-            self.write_current(&inner.current);
+            self.write_current(&inner);
             inner.last_flush = Instant::now();
         }
     }
@@ -394,8 +400,8 @@ impl EnergyRecorder {
             // Hora virou sem amostra? Fecha o balde anterior.
             {
                 let mut inner = self.inner.lock().unwrap();
-                if let Some(c) = &inner.current {
-                    if hour_start(unix_now()) > c.h {
+                if let Some(ch) = inner.current_h {
+                    if hour_start(unix_now()) > ch {
                         self.close_current(&mut inner);
                     }
                 }
@@ -589,5 +595,89 @@ mod tests {
     fn hour_start_matches_python() {
         assert_eq!(hour_start(1795428123), 1795428000);
         assert_eq!(hour_start(0), 0);
+    }
+
+    #[test]
+    fn recorder_integrates_and_persists_across_restart() {
+        let dir = std::env::temp_dir().join(format!("cobaltdeck-energy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = std::sync::Arc::new(crate::settings::Settings::load(&dir));
+        settings.update(&serde_json::json!({ "energy_price_per_kwh": 0.85 })).unwrap();
+        let latest = std::sync::Arc::new(std::sync::RwLock::new(None));
+
+        let rec = EnergyRecorder::new(&dir, latest.clone());
+        let base = hour_start(unix_now()) + 100;
+        // Amostra base + crédito de 5 s a 150 W médios = 0,2083 Wh.
+        rec.integrate(Some((base as f64, Some((100.0, "IPMI".into())))), &settings);
+        rec.integrate(Some((base as f64 + 5.0, Some((200.0, "IPMI".into())))), &settings);
+        rec.flush(true);
+        let total = rec.summary(&settings)["total"]["kwh"].as_f64().unwrap();
+        assert_eq!(total, round4((100.0 + 200.0) / 2.0 * 5.0 / 3600.0 / 1000.0));
+
+        // Persistência: nova instância carrega o balde em curso do disco.
+        let rec2 = EnergyRecorder::new(&dir, latest.clone());
+        assert_eq!(rec2.summary(&settings)["total"]["kwh"].as_f64().unwrap(), total);
+        // Preço do balde registrado para o custo.
+        let cost = rec2.summary(&settings)["total"]["cost"].as_f64().unwrap();
+        assert_eq!(cost, round4(total * 0.85));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recorder_ignores_gaps_and_closes_hour() {
+        let dir = std::env::temp_dir().join(format!("cobalt-energy-gap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = std::sync::Arc::new(crate::settings::Settings::load(&dir));
+        let rec = EnergyRecorder::new(&dir, std::sync::Arc::new(std::sync::RwLock::new(None)));
+        let past = hour_start(unix_now()) - 7200 + 60;
+        rec.integrate(Some((past as f64, Some((1000.0, "IPMI".into())))), &settings);
+        rec.integrate(Some((past as f64 + 20.0, Some((1000.0, "IPMI".into())))), &settings);
+        // Amostra na hora corrente, depois de lacuna: fecha o balde antigo sem creditar.
+        let now_h = hour_start(unix_now());
+        rec.integrate(Some(((now_h + 10) as f64, Some((500.0, "IPMI".into())))), &settings);
+        let lines = std::fs::read_to_string(dir.join("energy_history.jsonl")).unwrap();
+        let closed: Bucket = bucket_from(&serde_json::from_str::<Value>(&lines).unwrap()).unwrap();
+        assert_eq!(closed.h, past - 60); // início da hora passada
+        assert!(closed.wh > 0.0);
+        // Lacuna não creditada: nada de balde novo até um par dentro da janela.
+        assert!(rec.summary(&settings)["total"]["kwh"].as_f64().unwrap() >= round4(closed.wh / 1000.0));
+        rec.integrate(Some(((now_h + 20) as f64, Some((500.0, "IPMI".into())))), &settings);
+        rec.integrate(Some(((now_h + 25) as f64, Some((500.0, "IPMI".into())))), &settings);
+        assert!(rec.summary(&settings)["today"]["kwh"].as_f64().unwrap() > 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recorder_prunes_retention() {
+        let dir = std::env::temp_dir().join(format!("cobalt-energy-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = std::sync::Arc::new(crate::settings::Settings::load(&dir));
+        let rec = EnergyRecorder::new(&dir, std::sync::Arc::new(std::sync::RwLock::new(None)));
+        let old = hour_start(unix_now()) - (RETENTION_DAYS as i64 + 1) * 86_400;
+        let recent = hour_start(unix_now()) - 3600;
+        {
+            let mut inner = rec.inner.lock().unwrap();
+            inner.buckets.insert(old, Bucket { h: old, wh: 1.0, wmax: 1.0, n: 1, src: String::new(), price: 1.0 });
+            inner.buckets.insert(recent, Bucket { h: recent, wh: 2.0, wmax: 2.0, n: 1, src: String::new(), price: 1.0 });
+            rec.close_current(&mut inner); // fechamento dispara a poda
+        }
+        assert!(!rec.summary(&settings)["total"].is_null());
+        let text = std::fs::read_to_string(dir.join("energy_history.jsonl")).unwrap();
+        assert!(!text.contains(&old.to_string()));
+        assert!(text.contains(&recent.to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn summary_costs_use_bucket_price_first() {
+        // Balde antigo com preço 1,00 e atual com preço atual 2,00.
+        let b1 = mk(ts(2026, 11, 20, 5), 100.0, 1.0);
+        let b2 = mk(ts(2026, 11, 20, 6), 100.0, 0.0);
+        let pts = aggregate(&[b1, b2], "day", 2.0).unwrap();
+        // custo = 0,1 kWh × 1,00 + 0,1 kWh × 2,00 = 0,3
+        assert_eq!(pts[0]["cost"], json!(round4(0.3)));
     }
 }

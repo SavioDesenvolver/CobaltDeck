@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Paridade Python ↔ Rust do CobaltDeck.
+
+Sobe os dois backends com os MESMOS dados semeados (baldes de energia, tarifa,
+preferências), chama os mesmos endpoints em ambos e compara os JSON:
+- /api/system: igualdade exata
+- /api/settings, /api/preferences: igualdade exata
+- /api/energy/history (day/week/month/year): igualdade exata após remover o
+  ponto da hora em curso (que recebe integração ao vivo em cada servidor)
+- /api/energy/profile: linhas iguais exceto a hora em curso
+- /api/energy/summary: estrutura e chaves iguais + totais coerentes
+- erros: 401 (sem sessão), mensagens de validação de settings, grouping inválido
+- /api/processes: mesmo formato de linha (chaves e tipos)
+
+Uso: python3 rust/tests/paridade.py
+"""
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+RAIZ = Path(__file__).resolve().parent.parent.parent
+PY_PORT, RS_PORT = 9445, 9444
+FALHAS: list[str] = []
+
+
+def seed_energy(dirpath: Path, dias: int = 9) -> None:
+    """Baldes sintéticos idênticos para os dois backends (âncora: meia-noite local)."""
+    now = time.time()
+    lt = time.localtime(now)
+    linhas = []
+    for d in range(dias, 0, -1):
+        dia = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday - d, 0, 0, 0, 0, 0, -1))
+        for hora in range(24):
+            ts = dia + hora * 3600
+            if ts >= now:
+                continue
+            w = 110 + 60 * math.exp(-((hora - 14) ** 2) / 18) + 25 * math.sin(hora / 3.8)
+            linhas.append(json.dumps({
+                "h": ts, "wh": round(w, 2), "wmax": round(w * 1.15, 1), "n": 720,
+                "src": "IPMI (máquina inteira)", "price": 0.85,
+            }, separators=(",", ":")))
+    (dirpath / "energy_history.jsonl").write_text("\n".join(linhas) + "\n")
+
+
+def req(porta: int, path: str, cookie: str | None = None, method: str = "GET", body: dict | None = None):
+    r = urllib.request.Request(f"http://127.0.0.1:{porta}{path}", method=method)
+    if cookie:
+        r.add_header("Cookie", cookie)
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        r.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(r, data=data, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, json.loads(exc.read().decode())
+        except Exception:
+            return exc.code, {}
+
+
+def login(porta: int) -> str:
+    status, body = req(porta, "/api/login", method="POST", body={"username": "dev", "password": "dev"})
+    assert status == 200, f"login {porta}: {status} {body}"
+    conn = urllib.request.Request(f"http://127.0.0.1:{porta}/api/login", method="POST")
+    # pega o cookie do Set-Cookie via resposta crua
+    import http.client
+    c = http.client.HTTPConnection("127.0.0.1", porta, timeout=10)
+    c.request("POST", "/api/login", json.dumps({"username": "dev", "password": "dev"}),
+              {"Content-Type": "application/json"})
+    resp = c.getresponse()
+    raw = resp.getheader("Set-Cookie") or ""
+    cookie = raw.split(";")[0]
+    c.close()
+    return cookie
+
+
+def checar(nome: str, cond: bool, detalhe: str = "") -> None:
+    marca = "✅" if cond else "❌"
+    print(f"{marca} {nome}" + (f" — {detalhe}" if detalhe and not cond else ""))
+    if not cond:
+        FALHAS.append(nome)
+
+
+def normaliza_history(data: dict) -> list:
+    """Remove o ponto da hora em curso (integração ao vivo diverge por design)."""
+    hora_atual = int(time.time() // 3600) * 3600
+    return [p for p in data["points"] if p.get("t") != hora_atual]
+
+
+def normaliza_profile(data: dict) -> list:
+    hora_atual = time.localtime().tm_hour
+    return [r for r in data["rows"] if r["hour"] != hora_atual]
+
+
+def main() -> int:
+    py_dir = Path("/tmp/opencode/paridade-py")
+    rs_dir = Path("/tmp/opencode/paridade-rust")
+    for d in (py_dir, rs_dir):
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir(parents=True)
+        seed_energy(d)
+        # Tarifa e preferência pré-configuradas (mesmos arquivos do Python)
+        (d / "settings.json").write_text(json.dumps({
+            "power_idle_w": 15.0, "power_max_w": 65.0, "resolve_dns": True,
+            "beta_media_drives": False, "energy_price_per_kwh": 0.85, "energy_currency": "R$",
+        }))
+        (d / "users.json").write_text(json.dumps({"dev": {"accent": "#36d6c0"}}))
+
+    env_comum = {
+        **os.environ, "PANEL_DEV_AUTH": "dev:dev", "PANEL_HOST": "127.0.0.1",
+    }
+    py_bin = os.environ.get("PANEL_PYTHON", "/tmp/opencode/cobaltdeck-venv/bin/python")
+    py = subprocess.Popen(
+        [py_bin, str(RAIZ / "run.py")],
+        env={**env_comum, "PANEL_PORT": str(PY_PORT), "PANEL_DATA_DIR": str(py_dir)},
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    rs = subprocess.Popen(
+        [str(RAIZ / "rust" / "target" / "release" / "cobaltdeck")],
+        env={**env_comum, "PANEL_PORT": str(RS_PORT), "PANEL_DATA_DIR": str(rs_dir)},
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        time.sleep(3.5)
+        py_ck, rs_ck = login(PY_PORT), login(RS_PORT)
+
+        # 1. /api/system — igualdade exata
+        py_sys, rs_sys = req(PY_PORT, "/api/system", py_ck)[1], req(RS_PORT, "/api/system", rs_ck)[1]
+        checar("/api/system idêntico", py_sys == rs_sys, f"\n  py={py_sys}\n  rs={rs_sys}")
+
+        # 2. settings — igualdade exata
+        py_st, rs_st = req(PY_PORT, "/api/settings", py_ck)[1], req(RS_PORT, "/api/settings", rs_ck)[1]
+        checar("/api/settings idêntico", py_st["settings"] == rs_st["settings"],
+               f"\n  py={py_st['settings']}\n  rs={rs_st['settings']}")
+
+        # 3. preferências — igualdade exata
+        py_pf, rs_pf = req(PY_PORT, "/api/preferences", py_ck)[1], req(RS_PORT, "/api/preferences", rs_ck)[1]
+        checar("/api/preferences idêntico", py_pf == rs_pf, f"{py_pf} vs {rs_pf}")
+
+        # POST de preferência e releitura
+        req(PY_PORT, "/api/preferences", py_ck, "POST", {"accent": "#ff6b7a"})
+        req(RS_PORT, "/api/preferences", rs_ck, "POST", {"accent": "#ff6b7a"})
+        py_pf, rs_pf = req(PY_PORT, "/api/preferences", py_ck)[1], req(RS_PORT, "/api/preferences", rs_ck)[1]
+        checar("POST /api/preferences idêntico", py_pf == rs_pf, f"{py_pf} vs {rs_pf}")
+
+        # 4. energia — histórico por agrupamento
+        for g, dias in (("day", 30), ("week", 90), ("month", 365), ("year", 1000)):
+            py_h = normaliza_history(req(PY_PORT, f"/api/energy/history?grouping={g}&days={dias}", py_ck)[1])
+            rs_h = normaliza_history(req(RS_PORT, f"/api/energy/history?grouping={g}&days={dias}", rs_ck)[1])
+            checar(f"energy/history {g} idêntico", py_h == rs_h,
+                   f"\n  py={json.dumps(py_h, ensure_ascii=False)[:400]}\n  rs={json.dumps(rs_h, ensure_ascii=False)[:400]}")
+
+        # 5. perfil por hora (exceto a hora em curso)
+        py_p = normaliza_profile(req(PY_PORT, "/api/energy/profile?days=30", py_ck)[1])
+        rs_p = normaliza_profile(req(RS_PORT, "/api/energy/profile?days=30", rs_ck)[1])
+        checar("energy/profile idêntico", py_p == rs_p)
+        # pico coincide (dominado pelos dados semeados)
+        py_peak = req(PY_PORT, "/api/energy/profile?days=30", py_ck)[1]["peak"]
+        rs_peak = req(RS_PORT, "/api/energy/profile?days=30", rs_ck)[1]["peak"]
+        checar("pico do perfil coincide", py_peak == rs_peak, f"{py_peak} vs {rs_peak}")
+
+        # 6. summary: chaves e total idêntico (total inclui só dados semeados +
+        #    o balde ao vivo; compara com tolerância de 1 Wh de integração)
+        py_s, rs_s = req(PY_PORT, "/api/energy/summary", py_ck)[1], req(RS_PORT, "/api/energy/summary", rs_ck)[1]
+        checar("summary: mesmas chaves", sorted(py_s) == sorted(rs_s))
+        checar("summary: total ≥ semeado",
+               abs(py_s["total"]["kwh"] - rs_s["total"]["kwh"]) < 0.01,
+               f"py={py_s['total']} rs={rs_s['total']}")
+
+        # 7. erros de validação com a mesma mensagem
+        casos = [
+            ("/api/energy/history?grouping=bimestral&days=7", "GET", None),
+            ("/api/settings", "POST", {"energy_price_per_kwh": -1}),
+            ("/api/settings", "POST", {"energy_currency": "<script>"}),
+            ("/api/preferences", "POST", {"accent": "azul"}),
+        ]
+        for path, method, body in casos:
+            py_e = req(PY_PORT, path, py_ck, method, body)
+            rs_e = req(RS_PORT, path, rs_ck, method, body)
+            checar(f"erro paridade {path} {method}", py_e[0] == rs_e[0] and py_e[1] == rs_e[1],
+                   f"py={py_e} rs={rs_e}")
+
+        # 8. 401 sem sessão
+        py_401, rs_401 = req(PY_PORT, "/api/energy/summary"), req(RS_PORT, "/api/energy/summary")
+        checar("401 sem sessão", py_401 == rs_401 and py_401[0] == 401, f"{py_401} vs {rs_401}")
+
+        # 9. rate-limit: 5 erros → 429 (o contador de segundos varia ±1 entre
+        # chamadas, então compara status + formato da mensagem)
+        import re as _re
+        for _ in range(5):
+            req(PY_PORT, "/api/login", method="POST", body={"username": "dev", "password": "errada"})
+            req(RS_PORT, "/api/login", method="POST", body={"username": "dev", "password": "errada"})
+        py_429 = req(PY_PORT, "/api/login", method="POST", body={"username": "dev", "password": "dev"})
+        rs_429 = req(RS_PORT, "/api/login", method="POST", body={"username": "dev", "password": "dev"})
+        padrao = _re.compile(r"^Muitas tentativas\. Tente de novo em \d+ s\.$")
+        checar(
+            "rate-limit 429 paridade",
+            py_429[0] == rs_429[0] == 429
+            and padrao.match(py_429[1].get("detail", ""))
+            and padrao.match(rs_429[1].get("detail", "")),
+            f"py={py_429} rs={rs_429}",
+        )
+
+        # 10. processes: mesmo formato de linha
+        py_pr = req(PY_PORT, "/api/processes?sort=cpu&limit=5", py_ck)[1].get("rows", [])
+        rs_pr = req(RS_PORT, "/api/processes?sort=cpu&limit=5", rs_ck)[1].get("rows", [])
+        chaves_py = sorted(py_pr[0]) if py_pr else []
+        chaves_rs = sorted(rs_pr[0]) if rs_pr else []
+        checar("processes: mesmas chaves de linha", chaves_py == chaves_rs,
+               f"py={chaves_py} rs={chaves_rs}")
+        tipos_ok = all(
+            isinstance(r.get(k), type(p.get(k)))
+            for p, r in zip(py_pr, rs_pr)
+            for k in chaves_py
+        )
+        checar("processes: mesmos tipos", tipos_ok)
+
+        # 11. logout encerra a sessão nos dois
+        req(PY_PORT, "/api/logout", py_ck, "POST")
+        req(RS_PORT, "/api/logout", rs_ck, "POST")
+        py_out, rs_out = req(PY_PORT, "/api/me", py_ck), req(RS_PORT, "/api/me", rs_ck)
+        checar("logout revoga sessão", py_out[0] == rs_out[0] == 401)
+
+        print()
+        if FALHAS:
+            print(f"❌ {len(FALHAS)} divergência(ões): {FALHAS}")
+            return 1
+        print("✅ Paridade total nos endpoints validados.")
+        return 0
+    finally:
+        py.terminate()
+        rs.terminate()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

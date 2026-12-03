@@ -103,15 +103,19 @@ impl Settings {
             }
         }
         let mut data = self.data.lock().unwrap();
+        // Valida sobre uma cópia mesclada: patch que falha não altera o estado
+        // (mesma semântica do Python, que só comita após todas as checagens).
+        let mut merged = data.clone();
         for (k, v) in clean {
-            data.insert(k, v);
+            merged.insert(k, v);
         }
-        if data["power_max_w"].as_f64() < data["power_idle_w"].as_f64() {
+        if merged["power_max_w"].as_f64() < merged["power_idle_w"].as_f64() {
             return Err("power_max_w: não pode ser menor que power_idle_w".into());
         }
-        if let Err(exc) = atomic_write_json(&self.path, &Value::Object(data.clone())) {
+        if let Err(exc) = atomic_write_json(&self.path, &Value::Object(merged.clone())) {
             eprintln!("aviso: não foi possível salvar as configurações: {exc}");
         }
+        *data = merged;
         Ok(data.clone())
     }
 }
@@ -172,14 +176,22 @@ impl UserPrefs {
                 );
             }
         }
+        // Resulta já sob o lock (get() não pode ser chamado com o lock preso).
+        let accent_now = data
+            .get(user)
+            .and_then(|e| e.get("accent"))
+            .and_then(|a| a.as_str())
+            .filter(|a| valid_hex_color(a));
+        let result = json!({ "accent": accent_now });
         let out: serde_json::Map<String, Value> = data
             .iter()
             .map(|(k, v)| (k.clone(), Value::Object(v.clone())))
             .collect();
+        drop(data);
         if let Err(exc) = atomic_write_json(&self.path, &Value::Object(out)) {
             eprintln!("aviso: não foi possível salvar as preferências: {exc}");
         }
-        Ok(self.get(user))
+        Ok(result)
     }
 }
 
@@ -200,4 +212,105 @@ pub fn atomic_write_json(path: &Path, value: &Value) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, serde_json::to_string_pretty(value).unwrap())?;
     fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cobaltdeck-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn settings_defaults_and_persistence() {
+        let dir = temp_dir("settings");
+        let s = Settings::load(&dir);
+        assert_eq!(s.get()["power_idle_w"], json!(15.0));
+        assert_eq!(s.get()["energy_currency"], json!("R$"));
+        // Atualiza e recarrega em nova instância.
+        s.update(&json!({ "energy_price_per_kwh": 0.62 })).unwrap();
+        let s2 = Settings::load(&dir);
+        assert_eq!(s2.get()["energy_price_per_kwh"], json!(0.62));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_validation_matches_python_messages() {
+        let dir = temp_dir("settings-val");
+        let s = Settings::load(&dir);
+        // Fora dos limites
+        assert_eq!(
+            s.update(&json!({ "energy_price_per_kwh": -1.0 })).unwrap_err(),
+            "energy_price_per_kwh: use um valor entre 0 e 100000"
+        );
+        // Booleano com número
+        assert_eq!(
+            s.update(&json!({ "resolve_dns": 1 })).unwrap_err(),
+            "resolve_dns: esperado verdadeiro ou falso"
+        );
+        // Moeda inválida
+        assert_eq!(
+            s.update(&json!({ "energy_currency": "<script>" })).unwrap_err(),
+            "energy_currency: use um símbolo curto (até 6 caracteres), ex.: R$, $, €"
+        );
+        assert!(s.update(&json!({ "energy_currency": "US$" })).is_ok());
+        // power_max < power_idle
+        assert_eq!(
+            s.update(&json!({ "power_idle_w": 90.0 })).unwrap_err(),
+            "power_max_w: não pode ser menor que power_idle_w"
+        );
+        // Chave desconhecida é ignorada, sem erro
+        assert!(s.update(&json!({ "chave_inexistente": 1 })).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_load_ignores_wrong_types() {
+        let dir = temp_dir("settings-types");
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"power_idle_w": "quebra", "resolve_dns": true, "hack": 1}"#,
+        )
+        .unwrap();
+        let s = Settings::load(&dir);
+        assert_eq!(s.get()["power_idle_w"], json!(15.0)); // tipo errado → padrão
+        assert_eq!(s.get()["resolve_dns"], json!(true));
+        assert!(s.get().get("hack").is_none()); // desconhecida nunca entra
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_prefs_accent_roundtrip() {
+        let dir = temp_dir("prefs");
+        let p = UserPrefs::load(&dir);
+        assert_eq!(p.get("savio"), json!({ "accent": null }));
+        p.set_accent("savio", Some("#4AA8FF")).unwrap();
+        // Salvo em minúsculas e persistido em nova instância.
+        assert_eq!(p.get("savio"), json!({ "accent": "#4aa8ff" }));
+        let p2 = UserPrefs::load(&dir);
+        assert_eq!(p2.get("savio"), json!({ "accent": "#4aa8ff" }));
+        // Inválida → erro com a mesma mensagem do Python
+        assert_eq!(
+            p2.set_accent("savio", Some("azul")).unwrap_err(),
+            "accent: use uma cor no formato #rrggbb"
+        );
+        // null remove e limpa a entrada vazia
+        p2.set_accent("savio", None).unwrap();
+        assert_eq!(p2.get("savio"), json!({ "accent": null }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn valid_hex_color_rules() {
+        assert!(valid_hex_color("#4aa8ff"));
+        assert!(valid_hex_color("#FFFFFF"));
+        assert!(!valid_hex_color("4aa8ff"));
+        assert!(!valid_hex_color("#4a8"));
+        assert!(!valid_hex_color("#4aa8ffg"));
+    }
 }
