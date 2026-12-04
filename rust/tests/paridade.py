@@ -131,9 +131,12 @@ def checar(nome: str, cond: bool, detalhe: str = "") -> None:
 
 
 def normaliza_history(data: dict) -> list:
-    """Remove o ponto da hora em curso (integração ao vivo diverge por design)."""
-    hora_atual = int(time.time() // 3600) * 3600
-    return [p for p in data["points"] if p.get("t") != hora_atual]
+    """Remove o ponto do período corrente em qualquer agrupamento — ele recebe
+    integração ao vivo em cada servidor (consumos medidos divergem por design)."""
+    points = list(data["points"])
+    if points:
+        points.pop()  # último ponto sempre cobre "agora" (baldes são cronológicos)
+    return points
 
 
 def normaliza_profile(data: dict) -> list:
