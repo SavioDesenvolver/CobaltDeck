@@ -7,9 +7,11 @@
 //! próximas fases — veja rust/MIGRACAO.md.
 
 mod auth;
+mod disks;
 mod energy;
 mod ipmi;
 mod metrics;
+mod netproc;
 mod procs;
 mod routes;
 mod settings;
@@ -117,6 +119,8 @@ async fn main() {
     let sampler = Arc::new(metrics::Sampler::new(latest.clone()));
     let energy_rec = Arc::new(energy::EnergyRecorder::new(&data, latest.clone()));
     let ipmi = ipmi::IpmiService::new(&data);
+    let disks_svc = disks::InventoryService::new();
+    let netproc = Arc::new(netproc::NetworkProcessMonitor::new());
 
     let state: routes::SharedState = Arc::new(routes::AppState {
         auth: auth::Auth::new(),
@@ -126,6 +130,8 @@ async fn main() {
         system_info,
         energy: energy_rec.clone(),
         ipmi: ipmi.clone(),
+        disks: disks_svc.clone(),
+        netproc,
         procs: sampler.procs.clone(),
     });
 

@@ -15,7 +15,9 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 
 use crate::auth::{Auth, COOKIE, SESSION_TTL};
+use crate::disks::InventoryService;
 use crate::ipmi::IpmiService;
+use crate::netproc::NetworkProcessMonitor;
 use crate::settings::{Settings, UserPrefs};
 use crate::{energy, metrics, procs, ws};
 
@@ -27,6 +29,8 @@ pub struct AppState {
     pub system_info: Value,
     pub energy: Arc<energy::EnergyRecorder>,
     pub ipmi: Arc<IpmiService>,
+    pub disks: Arc<InventoryService>,
+    pub netproc: Arc<NetworkProcessMonitor>,
     pub procs: Arc<Mutex<sysinfo::System>>,
 }
 
@@ -67,6 +71,8 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/energy/profile", get(energy_profile))
         .route("/api/ipmi", get(get_ipmi))
         .route("/api/ipmi/fan", post(post_ipmi_fan))
+        .route("/api/disks", get(get_disks))
+        .route("/api/network/processes", get(get_network_processes))
         .route("/ws/metrics", get(ws_metrics))
         .route(
             "/api/{*rest}",
@@ -403,6 +409,37 @@ async fn post_ipmi_fan(State(state): State<SharedState>, headers: HeaderMap, bod
             }
         }
     }
+}
+
+async fn get_network_processes(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if require_user(&state, &headers).is_err() {
+        return unauthorized();
+    }
+    // Python: local=... resolve=... (query bool; default False/True)
+    let local = matches!(q.get("local").map(|s| s.as_str()), Some("1") | Some("true") | Some("True"));
+    let resolve = !matches!(q.get("resolve").map(|s| s.as_str()), Some("0") | Some("false") | Some("False"));
+    let state2 = state.clone();
+    let snap = tokio::task::spawn_blocking(move || state2.netproc.snapshot(local, resolve))
+        .await
+        .unwrap_or_else(|_| json!({ "rows": [], "rates": false }));
+    let mut snap = snap;
+    snap["tool"] = json!(state.netproc.available);
+    ok_json(snap)
+}
+
+async fn get_disks(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    if require_user(&state, &headers).is_err() {
+        return unauthorized();
+    }
+    let state2 = state.clone();
+    let inv = tokio::task::spawn_blocking(move || state2.disks.get())
+        .await
+        .unwrap_or_else(|_| state.disks.get());
+    ok_json(inv)
 }
 
 async fn ws_metrics(

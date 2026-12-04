@@ -44,6 +44,31 @@ MOCK_IPMI = {
     ],
 }
 
+MOCK_DISKS = {
+    "lsblk": [
+        {"name": "sda", "kname": "sda", "path": "/dev/sda", "type": "disk", "size": "500107862016",
+         "rota": "1", "tran": "sata", "model": "WDC WD5000AZLX", "vendor": "ATA", "serial": "WD-123",
+         "fstype": None, "mountpoints": None, "label": None, "uuid": None, "ro": "0", "hotplug": "0",
+         "children": [
+             {"name": "sda1", "kname": "sda1", "type": "part", "size": "107374182400", "fstype": "ext4",
+              "mountpoints": ["/"], "label": "raiz", "uuid": "abc-1", "ro": "0"},
+             {"name": "sda2", "kname": "sda2", "type": "part", "size": "392736792576",
+              "fstype": "linux_raid_member", "mountpoints": None, "label": None, "uuid": None, "ro": "0"},
+         ]},
+        {"name": "sdb", "kname": "sdb", "path": "/dev/sdb", "type": "disk", "size": "500107862016",
+         "rota": "1", "tran": "sata", "model": "WDC WD5000AZLX", "vendor": "ATA", "serial": "WD-456",
+         "fstype": None, "mountpoints": None, "ro": "0", "hotplug": "0", "children": [
+             {"name": "sdb1", "kname": "sdb1", "type": "part", "size": "392736792576",
+              "fstype": "linux_raid_member", "mountpoints": None, "ro": "0"}]},
+        {"name": "md0", "kname": "md0", "type": "raid1", "size": "392736743424", "fstype": "ext4",
+         "mountpoints": ["/dados"], "label": "raid", "uuid": "md-uuid", "ro": "0"},
+    ],
+    "mdstat": "md0 : active raid1 sdb1[1] sda2[0]\n      392736743424 blocks super 1.2 [2/2] [UU]\n",
+    "zpool_list": None,
+    "zpool_status": None,
+    "zfs_list": None,
+}
+
 
 def seed_energy(dirpath: Path, dias: int = 9) -> None:
     """Baldes sintéticos idênticos para os dois backends (âncora: meia-noite local)."""
@@ -131,10 +156,12 @@ def main() -> int:
         (d / "users.json").write_text(json.dumps({"dev": {"accent": "#36d6c0"}}))
     fixture = Path("/tmp/opencode/paridade-mock-ipmi.json")
     fixture.write_text(json.dumps(MOCK_IPMI))
+    disks_fixture = Path("/tmp/opencode/paridade-mock-disks.json")
+    disks_fixture.write_text(json.dumps(MOCK_DISKS))
 
     env_comum = {
         **os.environ, "PANEL_DEV_AUTH": "dev:dev", "PANEL_HOST": "127.0.0.1",
-        "PANEL_MOCK_IPMI": str(fixture),
+        "PANEL_MOCK_IPMI": str(fixture), "PANEL_MOCK_DISKS": str(disks_fixture),
     }
     py_bin = os.environ.get("PANEL_PYTHON", "/tmp/opencode/cobaltdeck-venv/bin/python")
     py = subprocess.Popen(
@@ -240,6 +267,33 @@ def main() -> int:
         py_fan = req(PY_PORT, "/api/ipmi", py_ck)[1]["fan_control"]
         rs_fan = req(RS_PORT, "/api/ipmi", rs_ck)[1]["fan_control"]
         checar("ipmi fan_control persistido", py_fan == rs_fan, f"{py_fan} vs {rs_fan}")
+
+        # 10b. Discos (fixture lsblk/mdstat igual nos dois): remove ts e compara
+        py_d = req(PY_PORT, "/api/disks", py_ck)[1]
+        rs_d = req(RS_PORT, "/api/disks", rs_ck)[1]
+        py_d.pop("ts", None)
+        rs_d.pop("ts", None)
+        checar("api/disks idêntico", py_d == rs_d,
+               f"\n  py={json.dumps(py_d, ensure_ascii=False)[:600]}\n  rs={json.dumps(rs_d, ensure_ascii=False)[:600]}")
+
+        # 10c. Rede por processo: estrutura e rates (conexões ao vivo divergem)
+        py_n = req(PY_PORT, "/api/network/processes?resolve=false", py_ck)[1]
+        rs_n = req(RS_PORT, "/api/network/processes?resolve=false", rs_ck)[1]
+        checar("netproc: rates idêntico", py_n["rates"] == rs_n["rates"],
+               f"py={py_n['rates']} rs={rs_n['rates']}")
+        checar("netproc: tool idêntico", py_n["tool"] == rs_n["tool"],
+               f"py={py_n['tool']} rs={rs_n['tool']}")
+        py_row = py_n["rows"][0] if py_n["rows"] else None
+        rs_row = rs_n["rows"][0] if rs_n["rows"] else None
+        if py_row and rs_row:
+            checar("netproc: mesmas chaves de linha", sorted(py_row) == sorted(rs_row),
+                   f"py={sorted(py_row)} rs={sorted(rs_row)}")
+            if py_row.get("dests") and rs_row.get("dests"):
+                checar("netproc: mesmas chaves de destino",
+                       sorted(py_row["dests"][0]) == sorted(rs_row["dests"][0]))
+        else:
+            checar("netproc: linhas presentes nos dois", py_row is None and rs_row is None,
+                   f"py={py_row is not None} rs={rs_row is not None}")
 
         # 11. rate-limit POR ÚLTIMO: 5 erros → 429 trava 127.0.0.1 nos dois
         import re as _re

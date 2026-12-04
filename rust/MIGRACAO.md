@@ -35,7 +35,7 @@ Medido nesta máquina (mesma carga, amostrador a 1 s + processos):
       mesmas validações do Python
 - [x] `data_dir()` com fallback e variáveis de ambiente idênticas
 
-### Fase 2 — coletores pesados (parcial)
+### Fase 2 — coletores pesados (completa)
 
 - [x] **PAM real** via `dlopen("libpam.so.0")` em runtime (sem crate/headers —
       funciona em qualquer máquina; se a lib não existir, recusa como o Python
@@ -47,17 +47,24 @@ Medido nesta máquina (mesma carga, amostrador a 1 s + processos):
       ventoinha (perfis Dell/Supermicro/Intel/ASRock/hwmon PWM) com estado
       persistido e `PANEL_MOCK_IPMI`. Rotas `/api/ipmi` e `/api/ipmi/fan` com
       a mesma semântica de erro 422/400.
-- [ ] Discos: lsblk JSON + mdadm + ZFS (`zpool list -j`) + Btrfs + LVM + SMART (cache 10 min)
-- [ ] Rede por processo (`ss -tinp` + DNS reverso com cache)
+- [x] **Discos** (`disks.rs`): flatten da árvore do lsblk, classificação
+      (NVMe/SSD/HDD/USB/virtual), uso por montagem via `statvfs`, mdadm
+      (`/proc/mdstat`), ZFS (`zpool list/status -j` + `zfs list`), Btrfs
+      multidisco, LVM multi-disco, SMART em thread própria (600 s) e
+      temperatura hwmon. `PANEL_MOCK_DISKS` suportado. `build_inventory` pura.
+- [x] **Rede por processo** (`netproc.rs`): parser de `ss -tinp` (blocos
+      contínuos, owners, bytes), taxas por conexão entre leituras, agregação
+      por PID com destinos, DNS reverso em background (`getnameinfo`, cache,
+      máx. 40 pendentes, 4 workers), fallback `/proc/net/tcp` sem taxas.
+- [x] Rotas `/api/disks` e `/api/network/processes`
 
-### Validação da Fase 2 (parcial)
+### Validação da Fase 2
 
-- cargo test: **24/24** (novos: tabela de sensores, DCMI, mc info, agrupamento
-  de PSUs, detecção de fabricante, fixture mock, unavailable, set_fan)
-- harness de paridade: IPMI inteiro comparado campo a campo contra o Python
-  (mock igual nos dois) — paridade total, incluindo `fan_control` persistido
-- PAM validado por HTTP (usuário inexistente/senha errada → 401; libpam
-  carregada por dlopen sem crash)
+- cargo test: **36/36**
+- harness de paridade: **43/43 checagens** — IPMI campo a campo, `/api/disks`
+  idêntico com fixture igual nos dois backends, netproc estrutural (rates,
+  tool, chaves de linha/destino)
+- PAM validado por HTTP (recusas corretas; libpam por dlopen sem crash)
 
 ### Fase 3 — recursos de interação
 
