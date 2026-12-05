@@ -7,11 +7,9 @@
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CStr, CString};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use regex::Regex;
 use serde_json::{json, Value};
 
 const TEXT_EXTS: [&str; 32] = [
@@ -36,6 +34,19 @@ pub fn validate_entry_name(name: &str) -> Result<String, String> {
         return Err("Nome inválido.".into());
     }
     Ok(clean.to_string())
+}
+
+/// `str(OSError)` do Python: `[Errno 2] No such file or directory: '/caminho'`
+/// (com caminho) ou `[Errno 2] No such file or directory` (sem).
+pub fn py_os_error(exc: &std::io::Error, path: Option<&Path>) -> String {
+    let Some(code) = exc.raw_os_error() else { return exc.to_string(); };
+    let bruto = exc.to_string();
+    let sufixo = format!(" (os error {code})");
+    let msg = bruto.strip_suffix(&sufixo).unwrap_or(&bruto);
+    match path {
+        Some(p) => format!("[Errno {code}] {msg}: '{}'", p.display()),
+        None => format!("[Errno {code}] {msg}"),
+    }
 }
 
 pub fn chown_to_user(path: &Path, user: &str) {
@@ -198,10 +209,10 @@ pub fn list_dir(path: &str) -> Value {
         Ok(p) => p,
         Err(exc) => {
             let msg = match exc.kind() {
-                std::io::ErrorKind::NotFound => "Diretório não encontrado.",
-                std::io::ErrorKind::NotADirectory => "Não é um diretório.",
-                std::io::ErrorKind::PermissionDenied => "Sem permissão para listar este diretório.",
-                _ => "Não é um diretório.",
+                std::io::ErrorKind::NotFound => "Diretório não encontrado.".to_string(),
+                std::io::ErrorKind::NotADirectory => "Não é um diretório.".to_string(),
+                std::io::ErrorKind::PermissionDenied => "Sem permissão para listar este diretório.".to_string(),
+                _ => py_os_error(&exc, Some(Path::new(path))),
             };
             return json!({ "error": msg, "entries": [] });
         }
@@ -250,7 +261,7 @@ pub fn make_dir(path: &str, name: &str, user: &str) -> Value {
         let exc = std::io::Error::last_os_error();
         let msg = match exc.kind() {
             std::io::ErrorKind::AlreadyExists => "Já existe um item com esse nome.".to_string(),
-            _ => exc.to_string(),
+            _ => py_os_error(&exc, Some(&target)),
         };
         json!({ "error": msg })
     }
@@ -273,11 +284,11 @@ pub fn rename_entry(path: &str, new_name: &str) -> Value {
     }
     match fs::rename(&p, &dest) {
         Ok(()) => json!({ "ok": true, "path": dest.display().to_string() }),
-        Err(exc) => json!({ "error": exc.to_string() }),
+        Err(exc) => json!({ "error": py_os_error(&exc, Some(&p)) }),
     }
 }
 
-fn rmtree(path: &Path) -> std::io::Result<()> {
+pub fn rmtree(path: &Path) -> std::io::Result<()> {
     if path.is_dir() && !path.is_symlink() {
         for entry in fs::read_dir(path)? {
             let child = entry?.path();
@@ -302,7 +313,7 @@ pub fn delete_entry(path: &str) -> Value {
     }
     match rmtree(&p) {
         Ok(()) => json!({ "ok": true }),
-        Err(exc) => json!({ "error": exc.to_string() }),
+        Err(exc) => json!({ "error": py_os_error(&exc, Some(&p)) }),
     }
 }
 

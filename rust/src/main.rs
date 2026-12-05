@@ -16,6 +16,7 @@ mod netproc;
 mod procs;
 mod routes;
 mod settings;
+mod transfers;
 mod ws;
 
 use std::net::SocketAddr;
@@ -122,6 +123,7 @@ async fn main() {
     let ipmi = ipmi::IpmiService::new(&data);
     let disks_svc = disks::InventoryService::new();
     let netproc = Arc::new(netproc::NetworkProcessMonitor::new());
+    let transfers = Arc::new(transfers::TransferManager::new(&data));
 
     let state: routes::SharedState = Arc::new(routes::AppState {
         auth: auth::Auth::new(),
@@ -133,6 +135,7 @@ async fn main() {
         ipmi: ipmi.clone(),
         disks: disks_svc.clone(),
         netproc,
+        transfers,
         procs: sampler.procs.clone(),
     });
 

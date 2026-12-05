@@ -75,11 +75,44 @@ Medido nesta máquina (mesma carga, amostrador a 1 s + processos):
       em streaming com Content-Disposition, `/api/files/places` (home, pools
       e pontos de montagem fora de pools, excluindo / e /boot*). Mime por
       extensão + probe com `file`. FTP/SMB entram na 3b com o MountManager.
-- [ ] **3b — Montagens SMB/FTP e transferências em background**:
-      `mount.cifs`, FTP/FTPS nativo, caminhos `ftp://<id>/...` integrados ao
-      gerenciador e às transferências
+- [x] **3b(1) — Transferências em segundo plano locais** (`transfers.rs`):
+      copy/move local↔local (inclui caminhos SMB montados) com fila de 2
+      workers, mudança instantânea por `rename` no mesmo dispositivo,
+      planejamento recursivo com contagem de bytes (walk igual ao `os.walk`:
+      symlinks de diretório viram pasta vazia, erros de leitura engolidos),
+      `copystat` (mode + mtimes), progresso com taxa a cada 0,4 s,
+      cancelamento cooperativo por chunk e persistência em
+      `transfers.json` (jobs interrompidos viram erro ao reiniciar). Rotas
+      `/api/transfers` (GET/POST/DELETE), `/api/transfers/{id}/cancel` e
+      `/api/files/move` + `/api/files/copy` com os mesmos códigos 422/400/404
+      e mensagens do Python (inclusive `str(OSError)` no formato
+      `[Errno N] msg: 'caminho'`, agora também em files.rs).
+- [ ] **3b(2) — Montagens SMB/FTP**: `mount.cifs`, FTP/FTPS nativo, caminhos
+      `ftp://<id>/...` integrados ao gerenciador e às transferências
 - [ ] Terminal PTY por WebSocket (crate `portable-pty` ou `libc::openpty`)
 - [ ] Mídias LTO/CD-DVD (beta) e TLS nativo (rustls)
+
+### Validação da Fase 3b(1) (05/12/2026)
+
+- **cargo test**: 48/48 — novos testes de transferências: validações do
+  enqueue com as mesmas mensagens, cópia recursiva com contagens
+  (bytes/arquivos), copystat preservando mtime e modo, move instantâneo com
+  o `current_file` retido (quirk do Python), erros do worker ("Já existe 'x'
+  no destino.", "…para dentro dela mesma.", "Origem não encontrada: …"),
+  cancelamento com fila, reload marcando "Interrompida pelo reinício do
+  servidor." e `str(OSError)` no formato do Python.
+- **Paridade Python ↔ Rust**: 76/76 checagens — nova seção de transferências
+  executa a mesma sequência nos dois backends: copy de pasta recursiva
+  (snapshot do enqueue, job final com contagens/taxa zeradas e árvore
+  destino com md5/mode/mtime), move no mesmo dispositivo (instantâneo,
+  origem removida, `bytes_total=0`), erros síncronos (422×3), 400 do
+  `/api/files/move` ("A origem e o destino são os mesmos."), erro de worker
+  (pasta para dentro dela mesma), cancelamento de cópia de 128 MiB (status
+  final "cancelled" nos dois), 404 de cancelamento inexistente, limpeza
+  (DELETE) e lista vazia após a limpeza.
+- **Frontend**: os fluxos copiar/colar, "mover para…" e a fila de
+  transferências da aba Arquivos passam a funcionar sobre o backend Rust
+  (progresso, velocidade e cancelamento inclusive).
 
 ### Fase 4 — paridade e entrega
 

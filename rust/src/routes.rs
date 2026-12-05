@@ -21,6 +21,7 @@ use crate::files;
 use crate::ipmi::IpmiService;
 use crate::netproc::NetworkProcessMonitor;
 use crate::settings::{Settings, UserPrefs};
+use crate::transfers::TransferManager;
 use crate::{energy, metrics, procs, ws};
 
 pub struct AppState {
@@ -33,6 +34,7 @@ pub struct AppState {
     pub ipmi: Arc<IpmiService>,
     pub disks: Arc<InventoryService>,
     pub netproc: Arc<NetworkProcessMonitor>,
+    pub transfers: Arc<TransferManager>,
     pub procs: Arc<Mutex<sysinfo::System>>,
 }
 
@@ -84,6 +86,10 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/files/download", get(files_download))
         .route("/api/files/view", get(files_view))
         .route("/api/files/mounts", get(files_mounts))
+        .route("/api/files/move", post(files_move))
+        .route("/api/files/copy", post(files_copy))
+        .route("/api/transfers", get(get_transfers).post(post_transfers).delete(delete_transfers))
+        .route("/api/transfers/{job_id}/cancel", post(post_transfer_cancel))
         .route("/ws/metrics", get(ws_metrics))
         .route(
             "/api/{*rest}",
@@ -532,6 +538,103 @@ async fn files_mounts(State(state): State<SharedState>, headers: HeaderMap) -> R
         return unauthorized();
     }
     ok_json(json!({ "mounts": [] }))
+}
+
+// --------------------------------------------------------------------------
+// Transferências em segundo plano (local↔local; FTP entra na fase 3b)
+// --------------------------------------------------------------------------
+async fn get_transfers(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    if require_user(&state, &headers).is_err() {
+        return unauthorized();
+    }
+    ok_json(json!({ "jobs": state.transfers.list_jobs() }))
+}
+
+/// Corpo comum de `/api/transfers` (op, sources, dst_dir) e `/api/files/move`
+/// + `/api/files/copy` (src, dst_dir).
+fn parse_corpo_xfer(v: &Value) -> (Option<String>, Vec<String>, Option<String>) {
+    let op = v["op"].as_str().map(str::to_string);
+    let sources = v["sources"].as_array().map(|a| {
+        a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect::<Vec<_>>()
+    });
+    let dst_dir = v["dst_dir"].as_str().map(str::to_string);
+    (op, sources.unwrap_or_default(), dst_dir)
+}
+
+async fn post_transfers(State(state): State<SharedState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let user = match require_user(&state, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido.");
+    };
+    let (op, sources, dst_dir) = parse_corpo_xfer(&v);
+    let (Some(op), Some(dst_dir)) = (op, dst_dir) else {
+        // Python: pydantic exige op/sources/dst_dir → 422
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido.");
+    };
+    match state.transfers.enqueue(&op, sources, &dst_dir, &user) {
+        Ok(job) => ok_json(json!({ "job": job })),
+        Err(msg) => api_error(StatusCode::UNPROCESSABLE_ENTITY, &msg),
+    }
+}
+
+async fn post_transfer_cancel(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    axum::extract::Path(job_id): axum::extract::Path<String>,
+) -> Response {
+    if require_user(&state, &headers).is_err() {
+        return unauthorized();
+    }
+    match state.transfers.cancel(&job_id) {
+        Some(job) => ok_json(json!({ "job": job })),
+        None => api_error(StatusCode::NOT_FOUND, "Transferência não encontrada."),
+    }
+}
+
+async fn delete_transfers(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    if require_user(&state, &headers).is_err() {
+        return unauthorized();
+    }
+    ok_json(state.transfers.clear_finished())
+}
+
+/// `/api/files/move` e `/api/files/copy`: um único item, erro 400 (como o
+/// Python, que captura ValueError → 400 nestas rotas).
+async fn arquivos_xfer(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+    op: &str,
+) -> Response {
+    let user = match require_user(&state, &headers) {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido.");
+    };
+    let Some(src) = v["src"].as_str().map(str::to_string) else {
+        // Python: pydantic exige src/dst_dir → 422
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido.");
+    };
+    let Some(dst_dir) = v["dst_dir"].as_str().map(str::to_string) else {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido.");
+    };
+    match state.transfers.enqueue(op, vec![src], &dst_dir, &user) {
+        Ok(job) => ok_json(job),
+        Err(msg) => api_error(StatusCode::BAD_REQUEST, &msg),
+    }
+}
+
+async fn files_move(State(state): State<SharedState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    arquivos_xfer(State(state), headers, body, "move").await
+}
+
+async fn files_copy(State(state): State<SharedState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    arquivos_xfer(State(state), headers, body, "copy").await
 }
 
 /// Sobe o campo `file` do multipart para `dest` (chunks de 1 MiB, como o Python).

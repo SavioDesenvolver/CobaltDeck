@@ -11,6 +11,7 @@ preferências), chama os mesmos endpoints em ambos e compara os JSON:
 - /api/energy/summary: estrutura e chaves iguais + totais coerentes
 - erros: 401 (sem sessão), mensagens de validação de settings, grouping inválido
 - /api/processes: mesmo formato de linha (chaves e tipos)
+- /api/transfers: copy/move em segundo plano, erros e cancelamento
 
 Uso: python3 rust/tests/paridade.py
 """
@@ -155,6 +156,142 @@ def secao_files(porta: int, cookie: str, base: str) -> dict:
     r["delete_dir"] = req(porta, "/api/files/delete", cookie, "POST", {"path": f"{base}/renomeada"})[1]
     r["delete_raiz"] = req(porta, "/api/files/delete", cookie, "POST", {"path": "/"})[1]
     r["list_final"] = sem_volatile(req(porta, f"/api/files/list?path={base}", cookie)[1])
+    return r
+
+
+XFER_SRC = "/tmp/opencode/paridade-xfer-src"
+XFER_DST = "/tmp/opencode/paridade-xfer-dst"
+XFER_MOV = "/tmp/opencode/paridade-xfer-mov"
+XFER_MOV_DST = "/tmp/opencode/paridade-xfer-mov-dst"
+XFER_GRANDE = "/tmp/opencode/paridade-xfer-grande"
+XFER_GRANDE_DST = "/tmp/opencode/paridade-xfer-grande-dst"
+
+
+def _arvore(raiz: str) -> dict:
+    """Instantâneo comparável: pastas (mode) e arquivos (mode, mtime, md5)."""
+    import hashlib
+    out: dict = {}
+    for r, dirs, files in os.walk(raiz):
+        for nome in dirs:
+            p = os.path.join(r, nome)
+            st = os.lstat(p)
+            out[os.path.relpath(p, raiz)] = ["dir", st.st_mode & 0o7777]
+        for nome in files:
+            p = os.path.join(r, nome)
+            st = os.lstat(p)
+            with open(p, "rb") as f:
+                dig = hashlib.md5(f.read()).hexdigest()
+            out[os.path.relpath(p, raiz)] = ["file", st.st_mode & 0o7777, st.st_mtime, dig]
+    return out
+
+
+def _nub_job(j: dict, *extras: str) -> dict:
+    """Remove campos voláteis do job (ids e carimbos de tempo por padrão)."""
+    j = dict(j)
+    for k in ("id", "created_at", "started_at", "finished_at", *extras):
+        j.pop(k, None)
+    return j
+
+
+def secao_transfers(porta: int, cookie: str) -> dict:
+    """Mesma sequência de transferências; devolve respostas normalizadas."""
+    def seed_xfer():
+        shutil.rmtree(XFER_SRC, ignore_errors=True)
+        shutil.rmtree(XFER_DST, ignore_errors=True)
+        os.makedirs(f"{XFER_SRC}/sub")
+        os.makedirs(XFER_DST)
+        open(f"{XFER_SRC}/a.txt", "wb").write(b"alpha\n")
+        open(f"{XFER_SRC}/sub/b.bin", "wb").write((b"cobaltdeck-paridade-" * 15790)[:300007])
+        for p in (f"{XFER_SRC}/a.txt", f"{XFER_SRC}/sub/b.bin"):
+            os.utime(p, (1600000000, 1600000000))
+
+    def seed_mov():
+        shutil.rmtree(XFER_MOV, ignore_errors=True)
+        shutil.rmtree(XFER_MOV_DST, ignore_errors=True)
+        os.makedirs(XFER_MOV)
+        os.makedirs(XFER_MOV_DST)
+        open(f"{XFER_MOV}/x.txt", "w").write("x\n")
+        os.utime(f"{XFER_MOV}/x.txt", (1600000001, 1600000001))
+
+    def seed_grande():
+        shutil.rmtree(XFER_GRANDE, ignore_errors=True)
+        shutil.rmtree(XFER_GRANDE_DST, ignore_errors=True)
+        os.makedirs(XFER_GRANDE)
+        os.makedirs(XFER_GRANDE_DST)
+        # esparso: a cópia lê 128 MiB de zeros — tempo de sobra para cancelar
+        with open(f"{XFER_GRANDE}/dados.bin", "wb") as f:
+            f.truncate(128 * 1024 * 1024)
+
+    def acha_job(jid: str):
+        _, data = req(porta, "/api/transfers", cookie)
+        for j in data.get("jobs", []):
+            if j.get("id") == jid:
+                return j
+        return None
+
+    def espera_terminal(jid: str, timeout: float = 30.0):
+        fim = time.time() + timeout
+        while time.time() < fim:
+            j = acha_job(jid)
+            if j and j.get("status") in ("done", "error", "cancelled"):
+                return j
+            time.sleep(0.08)
+        return None
+
+    r: dict = {}
+    # 1. copy de pasta recursiva (progresso, contagens e copystat)
+    seed_xfer()
+    st1, r1 = req(porta, "/api/transfers", cookie, "POST",
+                  {"op": "copy", "sources": [XFER_SRC], "dst_dir": XFER_DST})
+    # o snapshot do enqueue é uma foto de um dict vivo: no Python o worker pode
+    # marcar "running" antes do return — compara só o contrato estável
+    r["copy_enqueue"] = [st1, _nub_job(r1.get("job", {}), "status", "started_at",
+                                       "bytes_done", "bytes_total", "files_done",
+                                       "files_total", "current_file", "speed_bps")]
+    job1 = espera_terminal(r1["job"]["id"])
+    r["copy_final"] = _nub_job(job1) if job1 else None
+    r["copy_arvore"] = _arvore(XFER_DST)
+
+    # 2. move no mesmo dispositivo: instantâneo via rename
+    seed_mov()
+    st2, r2 = req(porta, "/api/transfers", cookie, "POST",
+                  {"op": "move", "sources": [XFER_MOV], "dst_dir": XFER_MOV_DST})
+    job2 = espera_terminal(r2["job"]["id"])
+    r["move_final"] = _nub_job(job2) if job2 else None
+    r["move_arvore"] = _arvore(XFER_MOV_DST)
+    r["move_origem_sumiu"] = not os.path.exists(XFER_MOV)
+
+    # 3. erros síncronos (422) e /api/files/move (400)
+    r["erro_op"] = req(porta, "/api/transfers", cookie, "POST",
+                       {"op": "apagar", "sources": ["/tmp"], "dst_dir": "/tmp"})
+    r["erro_vazia"] = req(porta, "/api/transfers", cookie, "POST",
+                          {"op": "copy", "sources": [], "dst_dir": "/tmp"})
+    r["erro_dst"] = req(porta, "/api/transfers", cookie, "POST",
+                        {"op": "copy", "sources": ["/tmp"], "dst_dir": "/tmp/inexistente-xyz"})
+    r["erro_400_mesmos"] = req(porta, "/api/files/move", cookie, "POST",
+                               {"src": f"{XFER_DST}/paridade-xfer-src", "dst_dir": XFER_DST})
+
+    # 4. erro no worker: pasta para dentro dela mesma
+    alvo = f"{XFER_DST}/paridade-xfer-src"
+    st3, r3 = req(porta, "/api/transfers", cookie, "POST",
+                  {"op": "copy", "sources": [alvo], "dst_dir": alvo})
+    job3 = espera_terminal(r3["job"]["id"])
+    r["erro_dentro_si"] = [st3, _nub_job(job3, "bytes_done", "speed_bps", "current_file",
+                                         "bytes_total", "files_total", "files_done") if job3 else None]
+
+    # 5. cancelamento de cópia grande (o status final é determinístico; o
+    #    campo `error` não: None se pegou a fila, msg se pegou em execução)
+    seed_grande()
+    st4, r4 = req(porta, "/api/transfers", cookie, "POST",
+                  {"op": "copy", "sources": [XFER_GRANDE], "dst_dir": XFER_GRANDE_DST})
+    st5, r5 = req(porta, f"/api/transfers/{r4['job']['id']}/cancel", cookie, "POST")
+    r["cancel_snapshot"] = [st5, r5.get("job", {}).get("id") == r4["job"]["id"]]
+    job4 = espera_terminal(r4["job"]["id"])
+    r["cancel_final_status"] = job4.get("status") if job4 else None
+    r["cancel_404"] = req(porta, "/api/transfers/nao-existe/cancel", cookie, "POST")
+    r["clear"] = req(porta, "/api/transfers", cookie, "DELETE")
+    _, lista = req(porta, "/api/transfers", cookie)
+    r["jobs_apos_clear"] = sorted(j.get("status", "?") for j in lista.get("jobs", []))
     return r
 
 
@@ -385,6 +522,14 @@ def main() -> int:
         rs_pl = req(RS_PORT, "/api/files/places", rs_ck)[1]
         checar("files/places idêntico", py_pl == rs_pl,
                f"py={json.dumps(py_pl)[:300]} rs={json.dumps(rs_pl)[:300]}")
+
+        # 10e. Transferências: copy/move em segundo plano, erros e cancelamento
+        py_xf = secao_transfers(PY_PORT, py_ck)
+        rs_xf = secao_transfers(RS_PORT, rs_ck)
+        for campo in py_xf:
+            checar(f"transfers/{campo} idêntico", py_xf[campo] == rs_xf[campo],
+                   f"\n  py={json.dumps(py_xf[campo], ensure_ascii=False, default=str)[:300]}"
+                   f"\n  rs={json.dumps(rs_xf[campo], ensure_ascii=False, default=str)[:300]}")
 
         # 11. rate-limit POR ÚLTIMO: 5 erros → 429 trava 127.0.0.1 nos dois
         import re as _re
