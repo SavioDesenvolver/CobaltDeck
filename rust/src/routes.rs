@@ -5,6 +5,7 @@
 //! transferências, terminal PTY, mídias.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Query, State, WebSocketUpgrade};
@@ -16,6 +17,7 @@ use serde_json::{json, Value};
 
 use crate::auth::{Auth, COOKIE, SESSION_TTL};
 use crate::disks::InventoryService;
+use crate::files;
 use crate::ipmi::IpmiService;
 use crate::netproc::NetworkProcessMonitor;
 use crate::settings::{Settings, UserPrefs};
@@ -73,6 +75,15 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/ipmi/fan", post(post_ipmi_fan))
         .route("/api/disks", get(get_disks))
         .route("/api/network/processes", get(get_network_processes))
+        .route("/api/files/places", get(files_places))
+        .route("/api/files/list", get(files_list))
+        .route("/api/files/mkdir", post(files_mkdir))
+        .route("/api/files/rename", post(files_rename))
+        .route("/api/files/delete", post(files_delete))
+        .route("/api/files/upload", post(files_upload))
+        .route("/api/files/download", get(files_download))
+        .route("/api/files/view", get(files_view))
+        .route("/api/files/mounts", get(files_mounts))
         .route("/ws/metrics", get(ws_metrics))
         .route(
             "/api/{*rest}",
@@ -429,6 +440,225 @@ async fn get_network_processes(
     let mut snap = snap;
     snap["tool"] = json!(state.netproc.available);
     ok_json(snap)
+}
+
+// --------------------------------------------------------------------------
+// Gerenciador de arquivos (local; FTP/SMB entram com o MountManager — 3b)
+// --------------------------------------------------------------------------
+fn home_of(state: &SharedState, user: &str) -> String {
+    procs::home_dir(user)
+}
+
+async fn files_places(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    let Ok(user) = require_user(&state, &headers) else {
+        return unauthorized();
+    };
+    let home = home_of(&state, &user);
+    let inv = state.disks.get();
+    ok_json(files::places(&home, &inv))
+}
+
+async fn files_list(State(state): State<SharedState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    if require_user(&state, &headers).is_err() {
+        return unauthorized();
+    }
+    let path = q.get("path").cloned().unwrap_or_else(|| "/".into());
+    let path = if path.is_empty() { "/".to_string() } else { path };
+    let state2 = state.clone();
+    let out = tokio::task::spawn_blocking(move || files::list_dir(&path))
+        .await
+        .unwrap_or_else(|_| json!({ "error": "falha interna", "entries": [] }));
+    if let Some(err) = out["error"].as_str() {
+        return api_error(StatusCode::BAD_REQUEST, err);
+    }
+    ok_json(out)
+}
+
+async fn files_mkdir(State(state): State<SharedState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let Ok(user) = require_user(&state, &headers) else {
+        return unauthorized();
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido.");
+    };
+    let (path, name) = (v["path"].as_str().unwrap_or("").to_string(), v["name"].as_str().unwrap_or("").to_string());
+    let state2 = state.clone();
+    let user2 = user.clone();
+    let out = tokio::task::spawn_blocking(move || files::make_dir(&path, &name, &user2))
+        .await
+        .unwrap_or_else(|_| json!({ "error": "falha interna" }));
+    if let Some(err) = out["error"].as_str() {
+        return api_error(StatusCode::BAD_REQUEST, err);
+    }
+    ok_json(out)
+}
+
+async fn files_rename(State(state): State<SharedState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    if require_user(&state, &headers).is_err() {
+        return unauthorized();
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido.");
+    };
+    let (path, new_name) = (v["path"].as_str().unwrap_or("").to_string(), v["new_name"].as_str().unwrap_or("").to_string());
+    let out = tokio::task::spawn_blocking(move || files::rename_entry(&path, &new_name))
+        .await
+        .unwrap_or_else(|_| json!({ "error": "falha interna" }));
+    if let Some(err) = out["error"].as_str() {
+        return api_error(StatusCode::BAD_REQUEST, err);
+    }
+    ok_json(out)
+}
+
+async fn files_delete(State(state): State<SharedState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    if require_user(&state, &headers).is_err() {
+        return unauthorized();
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido.");
+    };
+    let path = v["path"].as_str().unwrap_or("").to_string();
+    let out = tokio::task::spawn_blocking(move || files::delete_entry(&path))
+        .await
+        .unwrap_or_else(|_| json!({ "error": "falha interna" }));
+    if let Some(err) = out["error"].as_str() {
+        return api_error(StatusCode::BAD_REQUEST, err);
+    }
+    ok_json(out)
+}
+
+async fn files_mounts(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    if require_user(&state, &headers).is_err() {
+        return unauthorized();
+    }
+    ok_json(json!({ "mounts": [] }))
+}
+
+/// Sobe o campo `file` do multipart para `dest` (chunks de 1 MiB, como o Python).
+async fn stream_upload_to_file(field: &mut axum::extract::multipart::Field<'_>, dest: &Path) -> Result<u64, String> {
+    use tokio::io::AsyncWriteExt;
+    let mut file = tokio::fs::File::create(dest).await.map_err(|e| e.to_string())?;
+    let mut size: u64 = 0;
+    loop {
+        match field.chunk().await {
+            Ok(Some(chunk)) => {
+                file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+                size += chunk.len() as u64;
+            }
+            Ok(None) => break,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    file.flush().await.map_err(|e| e.to_string())?;
+    Ok(size)
+}
+
+async fn files_upload(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    mut multipart: axum::extract::Multipart,
+) -> Response {
+    let Ok(user) = require_user(&state, &headers) else {
+        return unauthorized();
+    };
+    let Some(path) = q.get("path").cloned() else {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "path obrigatório.");
+    };
+    if path.starts_with("ftp://") {
+        return api_error(StatusCode::BAD_REQUEST, "Upload para FTP chega na fase 3b da migração.");
+    }
+    let mut file_name: Option<String> = None;
+    loop {
+        match multipart.next_field().await {
+            Ok(Some(field)) => {
+                if field.name() == Some("file") {
+                    file_name = field.file_name().map(|s| s.to_string());
+                    // O corpo precisa ser lido dentro deste loop (streaming).
+                    let safe = file_name
+                        .as_deref()
+                        .map(|n| Path::new(n).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default())
+                        .unwrap_or_default();
+                    if safe.is_empty() || safe == "." || safe == ".." {
+                        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "Nome de arquivo inválido.");
+                    }
+                    let dest = std::path::Path::new(&path).join(&safe);
+                    match stream_upload_to_file(&mut { field }, &dest).await {
+                        Ok(size) => {
+                            files::chown_to_user(&dest, &user);
+                            return ok_json(json!({
+                                "ok": true, "path": dest.display().to_string(), "size": size,
+                            }));
+                        }
+                        Err(msg) => return api_error(StatusCode::FORBIDDEN, &msg),
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(e) => return api_error(StatusCode::UNPROCESSABLE_ENTITY, &e.to_string()),
+        }
+    }
+    api_error(StatusCode::UNPROCESSABLE_ENTITY, "Campo 'file' ausente.")
+}
+
+async fn files_download(State(state): State<SharedState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    if require_user(&state, &headers).is_err() {
+        return unauthorized();
+    }
+    let Some(path) = q.get("path").cloned() else {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "path obrigatório.");
+    };
+    let p = std::path::PathBuf::from(&path);
+    let Ok(meta) = tokio::fs::metadata(&p).await else {
+        return api_error(StatusCode::NOT_FOUND, "Arquivo não encontrado.");
+    };
+    if !meta.is_file() {
+        return api_error(StatusCode::NOT_FOUND, "Arquivo não encontrado.");
+    }
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "arquivo".into());
+    let mime = files::get_mime(&path, true);
+    match tokio::fs::File::open(&p).await {
+        Ok(file) => {
+            let stream = tokio_util::io::ReaderStream::new(file);
+            let mut resp = Response::new(axum::body::Body::from_stream(stream));
+            resp.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_str(&mime).unwrap_or(header::HeaderValue::from_static("application/octet-stream")));
+            if let Ok(v) = header::HeaderValue::from_str(&format!("attachment; filename=\"{}\"", name.replace('"', ""))) {
+                resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+            }
+            resp
+        }
+        Err(e) => api_error(StatusCode::FORBIDDEN, &e.to_string()),
+    }
+}
+
+async fn files_view(State(state): State<SharedState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    if require_user(&state, &headers).is_err() {
+        return unauthorized();
+    }
+    let Some(path) = q.get("path").cloned() else {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "path obrigatório.");
+    };
+    let p = std::path::PathBuf::from(&path);
+    let Ok(meta) = tokio::fs::metadata(&p).await else {
+        return api_error(StatusCode::NOT_FOUND, "Arquivo não encontrado.");
+    };
+    if !meta.is_file() {
+        return api_error(StatusCode::NOT_FOUND, "Arquivo não encontrado.");
+    }
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "arquivo".into());
+    let mime = files::get_mime(&path, true);
+    match tokio::fs::File::open(&p).await {
+        Ok(file) => {
+            let stream = tokio_util::io::ReaderStream::new(file);
+            let mut resp = Response::new(axum::body::Body::from_stream(stream));
+            resp.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_str(&mime).unwrap_or(header::HeaderValue::from_static("application/octet-stream")));
+            if let Ok(v) = header::HeaderValue::from_str(&format!("inline; filename=\"{}\"", name.replace('"', ""))) {
+                resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+            }
+            resp
+        }
+        Err(e) => api_error(StatusCode::FORBIDDEN, &e.to_string()),
+    }
 }
 
 async fn get_disks(State(state): State<SharedState>, headers: HeaderMap) -> Response {

@@ -9,6 +9,7 @@
 mod auth;
 mod disks;
 mod energy;
+mod files;
 mod ipmi;
 mod metrics;
 mod netproc;

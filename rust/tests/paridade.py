@@ -89,6 +89,75 @@ def seed_energy(dirpath: Path, dias: int = 9) -> None:
     (dirpath / "energy_history.jsonl").write_text("\n".join(linhas) + "\n")
 
 
+def req_raw(porta: int, path: str, cookie: str | None = None, method: str = "GET", data: bytes | None = None,
+            content_type: str | None = None):
+    r = urllib.request.Request(f"http://127.0.0.1:{porta}{path}", method=method)
+    if cookie:
+        r.add_header("Cookie", cookie)
+    if data is not None:
+        r.data = data
+    if content_type:
+        r.add_header("Content-Type", content_type)
+    try:
+        with urllib.request.urlopen(r, timeout=15) as resp:
+            return resp.status, resp.read(), dict(resp.headers)
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, exc.read(), dict(exc.headers)
+        except Exception:
+            return exc.code, b"", {}
+
+
+def req_multipart(porta: int, path: str, cookie: str, filename: str, content: bytes):
+    fronteira = "cobalt-paridade-7f3a"
+    corpo = (
+        f"--{fronteira}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+        f"Content-Type: application/octet-stream\r\n\r\n"
+    ).encode() + content + f"\r\n--{fronteira}--\r\n".encode()
+    return req_raw(porta, f"{path}", cookie, "POST", corpo, f"multipart/form-data; boundary={fronteira}")
+
+
+def sem_volatile(obj):
+    """Remove campos que divergem por natureza (mtime, ts)."""
+    if isinstance(obj, dict):
+        return {k: (None if k in ("mtime", "ts") else sem_volatile(v)) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [sem_volatile(x) for x in obj]
+    return obj
+
+
+def secao_files(porta: int, cookie: str, base: str) -> dict:
+    """Mesma sequência de operações; devolve as respostas normalizadas."""
+    r: dict = {}
+    r["list_vazia"] = sem_volatile(req(porta, f"/api/files/list?path={base}", cookie)[1])
+    r["mkdir"] = req(porta, "/api/files/mkdir", cookie, "POST", {"path": base, "name": "nova"})
+    r["mkdir_dup"] = req(porta, "/api/files/mkdir", cookie, "POST", {"path": base, "name": "nova"})[1]
+    r["rename"] = req(porta, "/api/files/rename", cookie, "POST",
+                      {"path": f"{base}/nova", "new_name": "renomeada"})
+    r["mkdir_raiz_invalida"] = req(porta, "/api/files/mkdir", cookie, "POST",
+                                   {"path": base, "name": "a/b"})[1]
+    st_up, body_up, _ = req_multipart(porta, f"/api/files/upload?path={base}", cookie,
+                                      "nota.txt", "conteúdo de teste CobaltDeck\n".encode())
+    try:
+        body_up = json.loads(body_up.decode())
+    except Exception:
+        pass
+    r["upload"] = [st_up, body_up]  # headers de transporte (date/server) não fazem parte da API
+    r["list_apos"] = sem_volatile(req(porta, f"/api/files/list?path={base}", cookie)[1])
+    st, dl, hdrs = req_raw(porta, f"/api/files/download?path={base}/nota.txt", cookie)
+    r["download_bytes"] = dl.decode()
+    r["download_cd"] = hdrs.get("Content-Disposition", "")
+    r["download_ct"] = hdrs.get("Content-Type", "")
+    r["view_status"] = req_raw(porta, f"/api/files/view?path={base}/nota.txt", cookie)[0]
+    r["download_inexistente"] = req(porta, f"/api/files/download?path={base}/fantasma.bin", cookie)
+    r["delete"] = req(porta, "/api/files/delete", cookie, "POST", {"path": f"{base}/nota.txt"})[1]
+    r["delete_dir"] = req(porta, "/api/files/delete", cookie, "POST", {"path": f"{base}/renomeada"})[1]
+    r["delete_raiz"] = req(porta, "/api/files/delete", cookie, "POST", {"path": "/"})[1]
+    r["list_final"] = sem_volatile(req(porta, f"/api/files/list?path={base}", cookie)[1])
+    return r
+
+
 def req(porta: int, path: str, cookie: str | None = None, method: str = "GET", body: dict | None = None):
     r = urllib.request.Request(f"http://127.0.0.1:{porta}{path}", method=method)
     if cookie:
@@ -297,6 +366,25 @@ def main() -> int:
         else:
             checar("netproc: linhas presentes nos dois", py_row is None and rs_row is None,
                    f"py={py_row is not None} rs={rs_row is not None}")
+
+        # 10d. Arquivos: mesma sequência sobre o MESMO diretório (reset entre os dois)
+        base = "/tmp/opencode/paridade-files"
+        def reset_base():
+            shutil.rmtree(base, ignore_errors=True)
+            os.makedirs(base, exist_ok=True)
+        reset_base()
+        py_files = secao_files(PY_PORT, py_ck, base)
+        reset_base()
+        rs_files = secao_files(RS_PORT, rs_ck, base)
+        for campo in py_files:
+            checar(f"files/{campo} idêntico", py_files[campo] == rs_files[campo],
+                   f"\n  py={json.dumps(py_files[campo], ensure_ascii=False, default=str)[:300]}"
+                   f"\n  rs={json.dumps(rs_files[campo], ensure_ascii=False, default=str)[:300]}")
+        # places: estrutura igual (pools do mock)
+        py_pl = req(PY_PORT, "/api/files/places", py_ck)[1]
+        rs_pl = req(RS_PORT, "/api/files/places", rs_ck)[1]
+        checar("files/places idêntico", py_pl == rs_pl,
+               f"py={json.dumps(py_pl)[:300]} rs={json.dumps(rs_pl)[:300]}")
 
         # 11. rate-limit POR ÚLTIMO: 5 erros → 429 trava 127.0.0.1 nos dois
         import re as _re

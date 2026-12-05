@@ -68,8 +68,16 @@ Medido nesta máquina (mesma carga, amostrador a 1 s + processos):
 
 ### Fase 3 — recursos de interação
 
-- [ ] Gerenciador de arquivos (browse/upload/download/mkdir/rename/delete + chown)
-- [ ] Montagens SMB/FTP e transferências em background
+- [x] **3a — Gerenciador de arquivos local** (`files.rs`): browse com stat
+      completo (dono/grupo/mode/mime), ordenação pastas-primeiro +
+      nome.minúsculas, mkdir/rename/delete (recursivo, raiz protegida),
+      upload multipart em streaming com chown para o usuário, download/view
+      em streaming com Content-Disposition, `/api/files/places` (home, pools
+      e pontos de montagem fora de pools, excluindo / e /boot*). Mime por
+      extensão + probe com `file`. FTP/SMB entram na 3b com o MountManager.
+- [ ] **3b — Montagens SMB/FTP e transferências em background**:
+      `mount.cifs`, FTP/FTPS nativo, caminhos `ftp://<id>/...` integrados ao
+      gerenciador e às transferências
 - [ ] Terminal PTY por WebSocket (crate `portable-pty` ou `libc::openpty`)
 - [ ] Mídias LTO/CD-DVD (beta) e TLS nativo (rustls)
 
@@ -78,6 +86,20 @@ Medido nesta máquina (mesma carga, amostrador a 1 s + processos):
 - [ ] Paridade de testes com `tests/` do Python
 - [ ] Benchmark comparativo (memória sob 10 clientes WS, latência das rotas)
 - [ ] `deploy/install-rust.sh`, unit systemd e migração de dados existentes
+
+### Validação da Fase 3a (05/12/2026)
+
+- **cargo test**: 42/42 — inclui nomes de entrada, mime por extensão/probe,
+  ordenação da listagem, erros de listagem, mkdir/rename/delete com proteção
+  da raiz e `/api/files/places` a partir do inventário.
+- **Paridade Python ↔ Rust**: 60/60 checagens — nova seção de arquivos roda a
+  MESMA sequência de operações nos dois backends sobre o mesmo diretório
+  (list vazia, mkdir, mkdir duplicada, rename, nome inválido, upload multipart,
+  list após upload, download com bytes/Content-Disposition/Content-Type, view,
+  download inexistente, delete de arquivo/pasta/raiz, list final) + `places`
+  com pools do mock.
+- **E2E no navegador** (frontend intacto sobre o backend Rust): aba Arquivos
+  navegando, criação de pasta, upload com progresso, visualização e exclusão.
 
 ## Rodar (Fase 1)
 
