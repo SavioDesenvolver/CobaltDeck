@@ -298,6 +298,20 @@ main:has(.term-layout) { padding: 0; overflow: hidden; }
 .toolbar label { display: inline-flex; gap: 8px; align-items: center; color: var(--muted); }
 .note { color: var(--muted); background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-sm); padding: 10px 14px; }
 .note.warn { border-color: var(--warn); }
+.note.ok { border-color: var(--ok); }
+.update-log {
+  margin: 0; padding: 12px 14px; max-height: 220px; overflow: auto;
+  background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-sm);
+  color: var(--text); font-family: ui-monospace, 'Cascadia Code', monospace;
+  font-size: 12.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word;
+}
+.update-log .err { color: var(--bad); }
+.update-log .ok { color: var(--ok); }
+.update-version { display: flex; flex-wrap: wrap; gap: 6px 18px; align-items: baseline; }
+.update-version b { font-size: 15px; }
+.update-tag { display: inline-block; padding: 1px 9px; border-radius: 999px; font-size: 12px; border: 1px solid var(--line); color: var(--muted); }
+.update-tag.ok { border-color: var(--ok); color: var(--ok); }
+.update-tag.avail { border-color: var(--warn); color: var(--warn); }
 
 .table-wrap { overflow: auto; max-height: 46vh; border: 1px solid var(--line); border-radius: var(--r-md); }
 .tbl { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }

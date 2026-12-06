@@ -1043,6 +1043,16 @@
         <p class="muted">Adiciona a aba <b>Mídias</b> abaixo de Arquivos para detectar unidades de fita LTO (<code>/dev/nst*</code>) e gravadores/leitores de CD/DVD (<code>/dev/sr*</code>), ler/extrair e gravar mídias em segundo plano.</p>
         <label class="toggle-row"><input type="checkbox" id="s-beta-media"> <span>Ativar suporte beta a leitor de fita LTO e CD/DVD</span></label>
       </section>
+      <section class="panel" id="s-update" hidden>
+        <h2>Atualizações</h2>
+        <p class="muted">A plataforma consulta o repositório do GitHub, baixa a versão nova e reinicia sozinha. Durante a atualização o painel fica fora do ar por alguns segundos.</p>
+        <div class="update-version" id="s-update-info"><span class="muted">Consultando…</span></div>
+        <div class="fields">
+          <button type="button" class="btn ghost" id="s-update-check">Verificar atualizações</button>
+          <button type="button" class="btn primary" id="s-update-apply" hidden>Atualizar agora</button>
+        </div>
+        <pre class="update-log" id="s-update-log" hidden></pre>
+      </section>
       <button type="button" class="btn primary" id="s-save">Salvar configurações</button>`;
     $('#s-idle', root).value = settings.power_idle_w;
     $('#s-max', root).value = settings.power_max_w;
@@ -1103,6 +1113,115 @@
         toast('Configurações salvas');
       } catch (e) { toast(e.message, true); }
     });
+
+    // --------------------------------------------------------------------
+    // Atualizações (backend Rust; some graciosamente no backend Python)
+    // --------------------------------------------------------------------
+    const upd = {
+      section: $('#s-update', root),
+      info: $('#s-update-info', root),
+      check: $('#s-update-check', root),
+      apply: $('#s-update-apply', root),
+      log: $('#s-update-log', root),
+      poll: null,
+    };
+    const fmtQuando = (secs) => {
+      try { return new Date(secs * 1000).toLocaleString('pt-BR'); } catch { return '—'; }
+    };
+    const renderUpdate = (st) => {
+      const cur = st.current || {};
+      const last = st.last_check || null;
+      const job = st.job || null;
+      const src = st.source || {};
+      const sha = cur.sha && cur.sha !== 'desconhecido' ? `commit ${esc(cur.sha.slice(0, 7))}` : 'build sem git';
+      const tags = [`<span class="update-tag">${esc(cur.branch || '—')} · ${sha}</span>`];
+      if (last) {
+        if (last.error) {
+          tags.push('<span class="update-tag">Falha ao verificar</span>');
+        } else if (last.update_available && last.latest) {
+          tags.push(`<span class="update-tag avail">Nova versão: ${esc(last.latest.version || '')}</span>`);
+        } else {
+          tags.push('<span class="update-tag ok">Em dia</span>');
+        }
+      }
+      let html = `<b>Versão atual</b> <span>${esc(cur.version || '—')}</span> ${tags.join(' ')}`;
+      if (last && last.latest && !last.error) {
+        const l = last.latest;
+        const quando = last.at ? ` · verificado em ${fmtQuando(last.at)}` : '';
+        if (l.kind === 'release') {
+          html += `<div class="muted">Release ${esc(l.version || '')} publicada no GitHub${quando}</div>`;
+          if (l.notes) html += `<div class="muted">${esc(String(l.notes).slice(0, 400))}</div>`;
+        } else {
+          html += `<div class="muted">Último commit da branch ${esc(src.branch || '')}: ${esc(l.notes || '')} (${esc(l.version || '')})${quando}</div>`;
+        }
+      }
+      if (last && last.error) html += `<div class="muted">${esc(last.error)}</div>`;
+      upd.info.innerHTML = html;
+      upd.apply.hidden = !(last && last.update_available && (!job || job.status !== 'running'));
+      if (job && job.status === 'running') {
+        upd.log.hidden = false;
+        let txt = job.steps.map((s) => `▸ ${s}`).join('\n');
+        if (job.total) txt += `\n\nBaixando: ${fmtBytes(job.downloaded)} de ${fmtBytes(job.total)}`;
+        else if (job.downloaded) txt += `\n\nBaixado: ${fmtBytes(job.downloaded)}`;
+        upd.log.textContent = txt;
+      } else if (job && job.status === 'failed') {
+        upd.log.hidden = false;
+        upd.log.innerHTML = job.steps.map((s) => `▸ ${esc(s)}`).join('\n') + `\n<span class="err">✖ ${esc(job.error || 'Falha desconhecida')}</span>`;
+      } else if (job && job.status === 'done') {
+        upd.log.hidden = false;
+        upd.log.innerHTML = job.steps.map((s) => `▸ ${esc(s)}`).join('\n') + '\n<span class="ok">✔ Atualização aplicada — reiniciando o painel…</span>';
+      }
+      upd.check.disabled = Boolean(job && job.status === 'running');
+      upd.apply.disabled = upd.check.disabled;
+    };
+    const esperarReiniciar = async () => {
+      // O servidor reinicia: espera voltar e recarrega a página inteira.
+      for (let i = 0; i < 60; i += 1) {
+        await new Promise((r) => setTimeout(r, 2500));
+        try { await fetch('/api/system', { credentials: 'same-origin' }); location.reload(); return; } catch { /* ainda fora do ar */ }
+      }
+      toast('O painel não voltou após a atualização. Verifique o servidor.', true);
+    };
+    const pollJob = () => {
+      clearInterval(upd.poll);
+      upd.poll = setInterval(async () => {
+        let st = null;
+        try { st = await api('/api/update/status'); } catch { clearInterval(upd.poll); return; }
+        renderUpdate(st);
+        if (st.job && st.job.status === 'done') { clearInterval(upd.poll); esperarReiniciar(); }
+        if (st.job && st.job.status === 'failed') clearInterval(upd.poll);
+      }, 1500);
+    };
+    viewCleanup.push(() => clearInterval(upd.poll));
+    upd.check.addEventListener('click', async () => {
+      upd.check.disabled = true;
+      upd.info.innerHTML = '<span class="muted">Verificando no GitHub…</span>';
+      try { renderUpdate(await api('/api/update/check', { method: 'POST', body: '{}' })); }
+      catch (e) {
+        upd.info.innerHTML = `<span class="muted">${esc(e.message)}</span>`;
+        upd.check.disabled = false;
+      }
+    });
+    upd.apply.addEventListener('click', async () => {
+      upd.apply.disabled = true;
+      upd.check.disabled = true;
+      upd.log.hidden = false;
+      upd.log.textContent = '▸ Iniciando atualização…';
+      try {
+        renderUpdate(await api('/api/update/apply', { method: 'POST', body: '{}' }));
+        pollJob();
+      } catch (e) {
+        upd.log.innerHTML = `<span class="err">✖ ${esc(e.message)}</span>`;
+        upd.check.disabled = false;
+        upd.apply.disabled = false;
+      }
+    });
+    try {
+      const st = await api('/api/update/status');
+      upd.section.hidden = false;
+      renderUpdate(st);
+      if (st.job && st.job.status === 'running') pollJob();
+    } catch { /* backend Python: sem /api/update — seção permanece oculta */ }
   }
 
   // ------------------------------------------------------------------------

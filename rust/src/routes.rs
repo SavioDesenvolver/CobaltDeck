@@ -22,6 +22,7 @@ use crate::ipmi::IpmiService;
 use crate::netproc::NetworkProcessMonitor;
 use crate::settings::{Settings, UserPrefs};
 use crate::transfers::TransferManager;
+use crate::update::UpdateManager;
 use crate::{energy, metrics, procs, ws};
 
 pub struct AppState {
@@ -35,6 +36,7 @@ pub struct AppState {
     pub disks: Arc<InventoryService>,
     pub netproc: Arc<NetworkProcessMonitor>,
     pub transfers: Arc<TransferManager>,
+    pub updater: Arc<UpdateManager>,
     pub procs: Arc<Mutex<sysinfo::System>>,
 }
 
@@ -57,7 +59,7 @@ pub fn require_user(state: &AppState, headers: &HeaderMap) -> Result<String, Res
         .ok_or_else(unauthorized)
 }
 
-fn ok_json(value: Value) -> Response {
+pub fn ok_json(value: Value) -> Response {
     (StatusCode::OK, Json(value)).into_response()
 }
 
@@ -90,6 +92,9 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/files/copy", post(files_copy))
         .route("/api/transfers", get(get_transfers).post(post_transfers).delete(delete_transfers))
         .route("/api/transfers/{job_id}/cancel", post(post_transfer_cancel))
+        .route("/api/update/status", get(crate::update::update_status))
+        .route("/api/update/check", post(crate::update::update_check))
+        .route("/api/update/apply", post(crate::update::update_apply))
         .route("/ws/metrics", get(ws_metrics))
         .route(
             "/api/{*rest}",

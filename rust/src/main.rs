@@ -17,6 +17,7 @@ mod procs;
 mod routes;
 mod settings;
 mod transfers;
+mod update;
 mod ws;
 
 use std::net::SocketAddr;
@@ -92,6 +93,10 @@ async fn shutdown_signal(state: routes::SharedState) {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+        // Reinício automático pedido pelo atualizador (Fase update).
+        _ = state.updater.restart_notified() => {
+            eprintln!("atualização aplicada — encerrando para reiniciar");
+        },
     }
     // Como o lifespan do Python: grava o balde da hora em curso ao desligar.
     state.energy.flush(true);
@@ -124,6 +129,7 @@ async fn main() {
     let disks_svc = disks::InventoryService::new();
     let netproc = Arc::new(netproc::NetworkProcessMonitor::new());
     let transfers = Arc::new(transfers::TransferManager::new(&data));
+    let updater = Arc::new(update::UpdateManager::new(&data));
 
     let state: routes::SharedState = Arc::new(routes::AppState {
         auth: auth::Auth::new(),
@@ -136,6 +142,7 @@ async fn main() {
         disks: disks_svc.clone(),
         netproc,
         transfers,
+        updater,
         procs: sampler.procs.clone(),
     });
 
@@ -159,11 +166,36 @@ async fn main() {
         eprintln!("aviso: TLS ainda não implementado na Fase 1 da migração — respondendo em HTTP puro");
     }
 
-    let listener = tokio::net::TcpListener::bind(addr).await.expect("falha ao vincular a porta");
+    let listener = bind_with_retry(addr).await;
     if let Err(exc) = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal(state.clone()))
         .await
     {
         eprintln!("erro no servidor: {exc}");
     }
+    // Atualização automática: trocou o binário e pediu reinício? Reexecuta.
+    if state.updater.restart_requested() {
+        state.updater.perform_restart();
+    }
+}
+
+/// Bind com retry (usado pelo reinício automático: o processo novo espera o
+/// antigo liberar a porta). PANEL_BIND_RETRY = tentativas (padrão 1).
+async fn bind_with_retry(addr: SocketAddr) -> tokio::net::TcpListener {
+    let attempts: u32 = std::env::var("PANEL_BIND_RETRY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+        .max(1);
+    for tentativa in 1..=attempts {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(l) => return l,
+            Err(exc) if tentativa < attempts => {
+                eprintln!("porta {addr} ocupada ({exc}); tentando de novo ({tentativa}/{attempts})…");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            Err(exc) => panic!("falha ao vincular a porta: {exc}"),
+        }
+    }
+    unreachable!()
 }

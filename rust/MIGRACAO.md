@@ -180,3 +180,76 @@ Testes: `cargo test` (19 testes) e paridade contra o backend Python:
   `/api/processes` só lê, sem custo de refresh na request.
 - O contador de energia guarda o preço do kWh em cada balde: mudar a tarifa
   não reescreve o histórico (mesma semântica do Python).
+
+## Atualização automática (novo recurso — sem contraparte no Python)
+
+`rust/src/update.rs` faz a plataforma se atualizar sozinha a partir do GitHub
+(`SavioDesenvolver/CobaltDeck` por padrão). Não participa da paridade: os
+endpoints não existem no backend Python, e o frontend os esconde graciosamente
+quando respondem 404.
+
+### Fluxo
+
+1. `POST /api/update/check` — consulta o GitHub:
+   - **Release pronta** (preferido): usa a última release com o asset
+     `cobaltdeck-<tag>-linux-<arch>.tar.gz` (contendo o binário `cobaltdeck`
+     e, opcionalmente, `static/`). Verifica o sidecar `<asset>.sha256` quando
+     existir. Compara a tag com a versão do binário (semver: `2.0.0-rc1` <
+     `2.0.0`; prefixo `v` aceito).
+   - **Código-fonte** (sem releases): compara o SHA embutido no build
+     (`build.rs`) com o último commit da branch configurada; baixa o tarball
+     de `codeload.github.com` e compila com `cargo build --release`.
+2. `POST /api/update/apply` — job em segundo plano (um por vez): baixa,
+   verifica, extrai, troca o binário **atomicamente** (backup `cobaltdeck.bak`
+   no mesmo diretório), atualiza o `static/` ao lado do executável em layout
+   de produção (preservado em desenvolvimento, dentro de `target/`) e reinicia:
+   - sob systemd: `systemctl restart painel` (unidade por `PANEL_SYSTEMD_UNIT`
+     ou detectada);
+   - direto: processo novo em background com `PANEL_BIND_RETRY` e saída
+     graceful do antigo (o novo espera a porta liberar).
+3. `GET /api/update/status` — versão atual (versão/SHA/branch embutidos no
+   build), resultado da última checagem e progresso do job (passos, bytes).
+
+### Estado e segurança
+
+- Estado persistido em `DATA_DIR/update.json`; job que estava "running" quando
+  o servidor reiniciou é marcado como interrompido (o de "done" recarrega
+  concluído).
+- O reinício usa o caminho do binário NOVO capturado antes da troca — depois
+  do rename, `current_exe()` do processo antigo resolve para o `.bak`.
+- Todos os endpoints exigem sessão (`require_user`).
+
+### Variáveis
+
+| Variável | Padrão | Função |
+|---|---|---|
+| `PANEL_UPDATE_REPO` | `SavioDesenvolver/CobaltDeck` | repositório de origem |
+| `PANEL_UPDATE_BRANCH` | branch do build (ou `main`) | branch para o modo fonte |
+| `PANEL_GITHUB_TOKEN` | — | token Bearer (limites da API) |
+| `PANEL_UPDATE_API_BASE` | `https://api.github.com` | base da API (GEnterprise/testes) |
+| `PANEL_UPDATE_CODELOAD_BASE` | `https://codeload.github.com` | base dos tarballs |
+| `PANEL_CARGO` | — | caminho do cargo para o modo fonte |
+| `PANEL_SYSTEMD_UNIT` | detectado | unidade a reiniciar |
+| `PANEL_NO_RESTART` | — | definido: troca o binário mas não reinicia |
+| `PANEL_BIND_RETRY` | 1 | tentativas de bind (o filho usa 30) |
+
+### Validação (06/12/2026)
+
+- **cargo test**: 59/59 (8 testes novos do atualizador: semver, asset,
+  sha256, tarball, persistência, conflito de job, swap com backup/static e
+  preservação do static em dev).
+- **E2E real contra o GitHub** (modo fonte): check com o commit real de
+  `main` (`ee2ec6a`), download do tarball (355 KB) e erro correto — a branch
+  sem `rust/Cargo.toml` recusa com a mensagem de orientação.
+- **E2E do ciclo completo de release** (API do GitHub simulada localmente):
+  check (v9.9.9 > 2.0.0-migration.1) → apply → download de 33 MB → sha256
+  conferido → extração → troca do binário (backup `.bak`) → `static/`
+  atualizado → shutdown graceful (flush de energia) → reinício automático →
+  o processo novo executa EXATAMENTE o binário da release e `status` recarrega
+  o job como `done` com os passos em ordem.
+- Bugs pegos no caminho e corrigidos: (1) let-else invertido no `start_apply`
+  (409 errado com atualização disponível); (2) `copy_dir_recursive` deixava
+  arquivos antigos no `static/` — substituído por troca limpa com rename;
+  (3) reinício executava o `.bak` (current_exe pós-rename) — caminho novo
+  capturado antes da troca; (4) job "done" recarregava como "failed" e os
+  passos saíam fora de ordem.

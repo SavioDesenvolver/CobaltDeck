@@ -27,6 +27,8 @@ CobaltDeck é um **painel de administração de servidor** que roda no navegador
 
 Backend em **Python (FastAPI)**, frontend em **HTML/CSS/JS puro** (sem frameworks externos), responsivo para desktop e celular.
 
+> **Migração para Rust em andamento**: o backend está sendo replicado em Rust (axum + tokio) na branch `rust`, com paridade de contratos validada por harness (76 checagens) e ~20 MB de RAM vs ~55 MB do Python. Estado e plano em `rust/MIGRACAO.md`. A atualização automática abaixo já é exclusiva do backend Rust.
+
 ---
 
 ## 🚀 Funcionalidades
@@ -108,6 +110,19 @@ Ativável em **Configurações → Leitor de fita LTO e CD/DVD (Beta)**:
 - **CD / DVD (`/dev/sr*`)**: montar somente leitura para abrir em **Arquivos**, extrair `.iso`, gravar arquivos/pastas ou gravar `.iso` via `xorriso` / `growisofs` / `wodim`
 
 O instalador inclui `ipmitool`, `mt-st`, `xorriso` e `eject`. Para atualizar uma instalação existente sem executar o instalador completo, use `sudo apt install ipmitool mt-st xorriso eject`. Fitas e discos ópticos são mídias físicas: confira dispositivo, posição da fita e conteúdo antes de qualquer gravação ou exclusão.
+
+---
+
+### 🔄 Atualizações (automáticas, pelo GitHub)
+
+Em **Configurações → Atualizações** o painel se atualiza sozinho a partir deste repositório:
+
+- **Verificar atualizações**: consulta o GitHub e compara com a versão instalada
+- **Atualizar agora**: baixa, confere o sha256, troca o binário (com backup) e **reinicia sozinha** — sob systemd via `systemctl restart painel`, ou relançando o processo com espera de porta
+- Duas fontes, na ordem: **release publicada** com o binário pronto (`cobaltdeck-*-linux-<arch>.tar.gz`) ou, na falta dela, o **código-fonte da branch** compilado no servidor (exige `cargo`)
+- O progresso aparece ao vivo (download, verificação, extração, troca) e o `static/` do frontend é atualizado junto em layout de produção
+
+Variáveis úteis: `PANEL_UPDATE_REPO` (padrão `SavioDesenvolver/CobaltDeck`), `PANEL_UPDATE_BRANCH`, `PANEL_GITHUB_TOKEN` (limites da API), `PANEL_SYSTEMD_UNIT` e `PANEL_NO_RESTART`. Detalhes em `rust/MIGRACAO.md`.
 
 ---
 

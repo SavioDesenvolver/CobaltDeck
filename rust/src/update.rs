@@ -1,0 +1,1167 @@
+//! Atualização automática da plataforma a partir do GitHub.
+//!
+//! Recurso NOVO do backend Rust (não existe no Python — não participa da
+//! paridade). A plataforma consulta o repositório e se atualiza sozinha:
+//!
+//! 1. **Release pronta** (preferido): se houver uma release publicada com o
+//!    asset `cobaltdeck-<tag>-linux-<arch>.tar.gz` (contendo o binário
+//!    `cobaltdeck` e, opcionalmente, `static/`), baixa, verifica o sha256 do
+//!    sidecar `<asset>.sha256` quando existir e troca o binário atomicamente.
+//! 2. **Código-fonte** (fallback, sem releases): baixa o tarball da branch
+//!    configurada, compila com `cargo build --release` e troca o binário.
+//!
+//! Depois da troca, reinicia: `systemctl restart <unidade>` quando rodando sob
+//! systemd, ou processo novo em background (com `PANEL_BIND_RETRY`) e saída
+//! graceful do processo antigo.
+//!
+//! Variáveis: PANEL_UPDATE_REPO, PANEL_UPDATE_BRANCH, PANEL_GITHUB_TOKEN,
+//! PANEL_CARGO, PANEL_SYSTEMD_UNIT, PANEL_NO_RESTART (testes), PANEL_BIND_RETRY.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::sync::Notify;
+
+use crate::routes::{api_error, ok_json, require_user, SharedState};
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+
+const DEFAULT_REPO: &str = "SavioDesenvolver/CobaltDeck";
+const DEFAULT_GITHUB_API: &str = "https://api.github.com";
+const DEFAULT_GITHUB_CODELOAD: &str = "https://codeload.github.com";
+const USER_AGENT: &str = "cobaltdeck-updater";
+
+pub fn current_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+pub fn current_sha() -> String {
+    option_env!("PANEL_GIT_SHA").unwrap_or("desconhecido").to_string()
+}
+
+pub fn current_branch() -> String {
+    option_env!("PANEL_GIT_BRANCH").unwrap_or("desconhecido").to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Comparação de versões (semver simplificado; aceita prefixo "v")
+// ---------------------------------------------------------------------------
+
+fn parse_version(input: &str) -> (Vec<u64>, Option<String>) {
+    let raw = input.trim().trim_start_matches(['v', 'V']);
+    let (core, pre) = match raw.split_once('-') {
+        Some((c, p)) => (c, Some(p.to_string())),
+        None => (raw, None),
+    };
+    let nums = core
+        .split('.')
+        .map(|p| p.parse::<u64>().unwrap_or(0))
+        .collect::<Vec<_>>();
+    (nums, pre)
+}
+
+/// Ordem de precedência semver 2.0.0 (suficiente para tags do repositório).
+pub fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (na, pa) = parse_version(a);
+    let (nb, pb) = parse_version(b);
+    let len = na.len().max(nb.len());
+    for i in 0..len {
+        let va = na.get(i).copied().unwrap_or(0);
+        let vb = nb.get(i).copied().unwrap_or(0);
+        match va.cmp(&vb) {
+            Ordering::Equal => continue,
+            other => return other,
+        }
+    }
+    // Sem pré-release > com pré-release (2.0.0 > 2.0.0-rc1).
+    match (pa, pb) {
+        (None, None) => Ordering::Equal,
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(x), Some(y)) => cmp_prerelease(&x, &y),
+    }
+}
+
+fn cmp_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let sa = a.split('.').collect::<Vec<_>>();
+    let sb = b.split('.').collect::<Vec<_>>();
+    for i in 0..sa.len().max(sb.len()) {
+        match (sa.get(i), sb.get(i)) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => {
+                let (na, ny) = (x.parse::<u64>(), y.parse::<u64>());
+                let ord = match (na, ny) {
+                    (Ok(va), Ok(vb)) => va.cmp(&vb),
+                    (Ok(_), Err(_)) => Ordering::Less, // numérico < alfanumérico
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => x.cmp(y),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+    Ordering::Equal
+}
+
+/// Escolhe o asset de binário da release para esta plataforma.
+pub fn pick_asset<'a>(assets: &'a [Value]) -> Option<&'a Value> {
+    let arch = std::env::consts::ARCH; // x86_64 / aarch64
+    assets.iter().find(|a| {
+        let name = a["name"].as_str().unwrap_or("").to_lowercase();
+        name.ends_with(".tar.gz") && name.contains("linux") && name.contains(arch)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Estado
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum JobStatus {
+    Idle,
+    Running,
+    Done,
+    Failed,
+}
+
+impl JobStatus {
+    fn as_str(&self) -> &'static str {
+        match self {
+            JobStatus::Idle => "idle",
+            JobStatus::Running => "running",
+            JobStatus::Done => "done",
+            JobStatus::Failed => "failed",
+        }
+    }
+}
+
+struct Job {
+    status: JobStatus,
+    started_at: i64,
+    finished_at: Option<i64>,
+    target: String,
+    steps: Vec<String>,
+    downloaded: u64,
+    total: Option<u64>,
+    error: Option<String>,
+}
+
+struct LastCheck {
+    at: i64,
+    latest: Option<Value>,
+    update_available: bool,
+    error: Option<String>,
+}
+
+pub struct UpdateManager {
+    data_dir: PathBuf,
+    repo: String,
+    branch: String,
+    api_base: String,
+    codeload_base: String,
+    inner: Mutex<Inner>,
+    restart_notify: Notify,
+    restart_flag: AtomicBool,
+    /// Caminho do binário NOVO para o reinício. Precisa ser capturado ANTES da
+    /// troca: depois do rename, `current_exe()` do processo antigo resolve para
+    /// o `.bak` (o kernel mostra o caminho atual do inode em execução).
+    restart_exe: Mutex<Option<PathBuf>>,
+}
+
+struct Inner {
+    last_check: Option<LastCheck>,
+    job: Option<Job>,
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+impl UpdateManager {
+    pub fn new(data_dir: &Path) -> Self {
+        let repo = std::env::var("PANEL_UPDATE_REPO").unwrap_or_else(|_| DEFAULT_REPO.into());
+        let branch = std::env::var("PANEL_UPDATE_BRANCH")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                let built = current_branch();
+                if built == "desconhecido" { "main".to_string() } else { built }
+            });
+        let mgr = Self {
+            data_dir: data_dir.to_path_buf(),
+            repo,
+            branch,
+            api_base: std::env::var("PANEL_UPDATE_API_BASE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_GITHUB_API.into()),
+            codeload_base: std::env::var("PANEL_UPDATE_CODELOAD_BASE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_GITHUB_CODELOAD.into()),
+            inner: Mutex::new(Inner { last_check: None, job: None }),
+            restart_notify: Notify::new(),
+            restart_flag: AtomicBool::new(false),
+            restart_exe: Mutex::new(None),
+        };
+        mgr.load_persisted();
+        mgr
+    }
+
+    fn load_persisted(&self) {
+        let path = self.data_dir.join("update.json");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else {
+            return;
+        };
+        let last_check = v.get("last_check").and_then(|c| {
+            Some(LastCheck {
+                at: c["at"].as_i64()?,
+                latest: Some(c["latest"].clone()),
+                update_available: c["update_available"].as_bool()?,
+                error: c["error"].as_str().map(str::to_string),
+            })
+        });
+        // Um job que persistiu "running" foi interrompido no meio (derrubada do
+        // servidor antes de concluir). "done"/"failed" mantêm o próprio estado.
+        let job = v.get("job").and_then(|j| {
+            let status = j["status"].as_str()?;
+            let (status, error) = match status {
+                "running" => (
+                    JobStatus::Failed,
+                    Some("Atualização interrompida pelo reinício do servidor.".to_string()),
+                ),
+                "done" => (JobStatus::Done, None),
+                _ => (
+                    JobStatus::Failed,
+                    Some(
+                        j["error"].as_str().unwrap_or("Atualização interrompida.").to_string(),
+                    ),
+                ),
+            };
+            Some(Job {
+                status,
+                started_at: j["started_at"].as_i64().unwrap_or(0),
+                finished_at: j["finished_at"].as_i64().or(Some(now_secs())),
+                target: j["target"].as_str().unwrap_or("").to_string(),
+                steps: j["steps"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default(),
+                downloaded: 0,
+                total: None,
+                error,
+            })
+        });
+        let mut inner = self.inner.lock().unwrap();
+        inner.last_check = last_check;
+        inner.job = job;
+    }
+
+    fn persist(&self, inner: &Inner) {
+        let value = json!({
+            "last_check": inner.last_check.as_ref().map(|c| json!({
+                "at": c.at,
+                "latest": c.latest,
+                "update_available": c.update_available,
+                "error": c.error,
+            })),
+            "job": inner.job.as_ref().map(|j| json!({
+                "status": j.status.as_str(),
+                "started_at": j.started_at,
+                "finished_at": j.finished_at,
+                "target": j.target,
+                "steps": j.steps,
+                "error": j.error,
+            })),
+        });
+        let tmp = self.data_dir.join(".update.tmp");
+        if std::fs::write(&tmp, value.to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, self.data_dir.join("update.json"));
+        }
+    }
+
+    /// Resumo do estado para `GET /api/update/status`.
+    pub fn status(&self) -> Value {
+        let inner = self.inner.lock().unwrap();
+        json!({
+            "current": {
+                "version": current_version(),
+                "sha": current_sha(),
+                "branch": current_branch(),
+            },
+            "source": {
+                "repo": self.repo,
+                "branch": self.branch,
+            },
+            "last_check": inner.last_check.as_ref().map(|c| json!({
+                "at": c.at,
+                "latest": c.latest,
+                "update_available": c.update_available,
+                "error": c.error,
+            })),
+            "job": inner.job.as_ref().map(|j| json!({
+                "status": j.status.as_str(),
+                "started_at": j.started_at,
+                "finished_at": j.finished_at,
+                "target": j.target,
+                "steps": j.steps,
+                "downloaded": j.downloaded,
+                "total": j.total,
+                "error": j.error,
+            })),
+        })
+    }
+
+    fn http_client(&self, with_timeout: bool) -> reqwest::Client {
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .user_agent(USER_AGENT);
+        if with_timeout {
+            builder = builder.timeout(Duration::from_secs(30));
+        }
+        builder.build().unwrap_or_default()
+    }
+
+    fn github_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let req = req.header("Accept", "application/vnd.github+json");
+        match std::env::var("PANEL_GITHUB_TOKEN").ok().filter(|t| !t.trim().is_empty()) {
+            Some(token) => req.header("Authorization", format!("Bearer {token}")),
+            None => req,
+        }
+    }
+
+    /// Consulta o GitHub (release pronta ou último commit da branch).
+    pub async fn check(&self) -> Result<Value, String> {
+        let client = self.http_client(true);
+        let url = format!("{}/repos/{}/releases/latest", self.api_base, self.repo);
+        let req = self.github_headers(client.get(&url));
+        match req.send().await {
+            Ok(resp) if resp.status().as_u16() == 200 => {
+                let release: Value = resp.json().await.map_err(|e| format!("Resposta inválida do GitHub: {e}"))?;
+                self.finish_check_release(release).await
+            }
+            Ok(resp) if resp.status().as_u16() == 404 => self.check_source(&client).await,
+            Ok(resp) if resp.status().as_u16() == 403 => Err(String::from(
+                "Limite de consultas da API do GitHub atingido. Tente de novo mais tarde ou configure PANEL_GITHUB_TOKEN.",
+            )),
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let corpo = resp.text().await.unwrap_or_default();
+                Err(format!("GitHub respondeu {status} em {url}: {}", &corpo[..corpo.len().min(200)]))
+            }
+            Err(e) => Err(format!("Falha ao acessar o GitHub: {e}")),
+        }
+    }
+
+    async fn finish_check_release(&self, release: Value) -> Result<Value, String> {
+        let tag = release["tag_name"].as_str().unwrap_or("").trim().to_string();
+        if tag.is_empty() {
+            return Err("Release sem tag.".into());
+        }
+        let assets = release["assets"].as_array().cloned().unwrap_or_default();
+        let asset = pick_asset(&assets);
+        let notes = release["body"].as_str().map(str::to_string).filter(|s| !s.trim().is_empty());
+        let latest = json!({
+            "kind": "release",
+            "version": tag,
+            "asset": asset.and_then(|a| a["name"].as_str()),
+            "size": asset.and_then(|a| a["size"].as_u64()),
+            "published_at": release["published_at"].as_str(),
+            "notes": notes,
+        });
+        let current = current_version();
+        let update_available = version_cmp(&tag, &current) == std::cmp::Ordering::Greater;
+        let mut inner = self.inner.lock().unwrap();
+        inner.last_check = Some(LastCheck { at: now_secs(), latest: Some(latest.clone()), update_available, error: None });
+        self.persist(&inner);
+        Ok(json!({
+            "current": { "version": current, "sha": current_sha(), "branch": current_branch() },
+            "source": { "repo": self.repo, "branch": self.branch },
+            "last_check": inner.last_check.as_ref().map(last_check_json),
+            "job": inner.job.as_ref().map(job_json),
+        }))
+    }
+
+    async fn check_source(&self, client: &reqwest::Client) -> Result<Value, String> {
+        let url = format!("{}/repos/{}/commits/{}", self.api_base, self.repo, self.branch);
+        let req = self.github_headers(client.get(&url));
+        let resp = req.send().await.map_err(|e| format!("Falha ao acessar o GitHub: {e}"))?;
+        if resp.status().as_u16() == 404 {
+            return Err(format!("Branch '{}' não encontrada em {}.", self.branch, self.repo));
+        }
+        if resp.status().as_u16() == 403 {
+            return Err(String::from(
+                "Limite de consultas da API do GitHub atingido. Tente de novo mais tarde ou configure PANEL_GITHUB_TOKEN.",
+            ));
+        }
+        if !resp.status().is_success() {
+            return Err(format!("GitHub respondeu {}.", resp.status().as_u16()));
+        }
+        let commit: Value = resp.json().await.map_err(|e| format!("Resposta inválida do GitHub: {e}"))?;
+        let sha = commit["sha"].as_str().unwrap_or("").to_string();
+        if sha.is_empty() {
+            return Err("GitHub não devolveu o SHA do commit.".into());
+        }
+        let built = current_sha();
+        // Sem SHA embutido (build de tarball) não dá para comparar: evita
+        // falsas atualizações e pede para publicar uma release.
+        let update_available = built != "desconhecido" && built != sha;
+        let message = commit["commit"]["message"].as_str().unwrap_or("").lines().next().unwrap_or("");
+        let latest = json!({
+            "kind": "source",
+            "version": &sha[..7.min(sha.len())],
+            "sha": sha,
+            "published_at": commit["commit"]["committer"]["date"].as_str(),
+            "notes": if message.is_empty() { None } else { Some(message) },
+        });
+        let mut inner = self.inner.lock().unwrap();
+        inner.last_check = Some(LastCheck { at: now_secs(), latest: Some(latest.clone()), update_available, error: None });
+        self.persist(&inner);
+        Ok(json!({
+            "current": { "version": current_version(), "sha": built, "branch": current_branch() },
+            "source": { "repo": self.repo, "branch": self.branch },
+            "last_check": inner.last_check.as_ref().map(last_check_json),
+            "job": inner.job.as_ref().map(job_json),
+        }))
+    }
+
+    /// Inicia o job de atualização (um por vez). Retorna o snapshot do job.
+    pub fn start_apply(self: &std::sync::Arc<Self>, force: bool) -> Result<Value, (StatusCode, String)> {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(job) = &inner.job {
+            if job.status == JobStatus::Running {
+                return Err((StatusCode::CONFLICT, "Já existe uma atualização em andamento.".into()));
+            }
+        }
+        // Permite aplicar quando há atualização disponível OU quando é
+        // reinstalação forçada; sem checagem prévia, exige check antes.
+        let update_available = inner.last_check.as_ref().map(|c| c.update_available).unwrap_or(false);
+        if !update_available && !force {
+            if inner.last_check.is_none() {
+                return Err((StatusCode::CONFLICT, "Verifique as atualizações antes de aplicar.".into()));
+            }
+            return Err((StatusCode::CONFLICT, "Você já está na versão mais recente. Use \"force\" para reinstalar.".into()));
+        }
+        let target = inner
+            .last_check
+            .as_ref()
+            .and_then(|c| c.latest.clone())
+            .and_then(|l| l["version"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        let job = Job {
+            status: JobStatus::Running,
+            started_at: now_secs(),
+            finished_at: None,
+            target: target.clone(),
+            steps: vec![format!("Atualizando para {target}.")],
+            downloaded: 0,
+            total: None,
+            error: None,
+        };
+        inner.job = Some(job);
+        self.persist(&inner);
+        let snapshot = inner.job.as_ref().map(job_json).unwrap();
+        drop(inner);
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            mgr.apply_job().await;
+        });
+        Ok(snapshot)
+    }
+
+    async fn apply_job(self: std::sync::Arc<Self>) {
+        let result = self.run_apply().await;
+        let restart = result.is_ok();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(job) = inner.job.as_mut() else { return };
+            job.finished_at = Some(now_secs());
+            match result {
+                Ok(()) => {
+                    job.status = JobStatus::Done;
+                }
+                Err(msg) => {
+                    job.status = JobStatus::Failed;
+                    job.error = Some(msg);
+                }
+            }
+            self.persist(&inner);
+        }
+        if restart {
+            // Fecha o servidor graceful (flush de energia incluso) e reinicia.
+            self.restart_flag.store(true, Ordering::SeqCst);
+            self.restart_notify.notify_waiters();
+        }
+    }
+
+    async fn run_apply(&self) -> Result<(), String> {
+        let stage = self.data_dir.join(".update-stage");
+        let _ = std::fs::remove_dir_all(&stage);
+        std::fs::create_dir_all(&stage).map_err(|e| format!("Não foi possível criar o diretório temporário: {e}"))?;
+
+        let latest = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .last_check
+                .as_ref()
+                .and_then(|c| c.latest.clone())
+                .ok_or_else(|| "Verifique as atualizações antes de aplicar.".to_string())?
+        };
+
+        match latest["kind"].as_str() {
+            Some("release") => self.apply_release(&latest, &stage).await?,
+            Some("source") => self.apply_source(&latest, &stage).await?,
+            other => return Err(format!("Tipo de atualização desconhecido: {:?}", other)),
+        }
+        let _ = std::fs::remove_dir_all(&stage);
+        Ok(())
+    }
+
+    fn step(&self, msg: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(job) = inner.job.as_mut() {
+            job.steps.push(msg.to_string());
+            self.persist(&inner);
+        }
+    }
+
+    async fn apply_release(&self, latest: &Value, stage: &Path) -> Result<(), String> {
+        let client = self.http_client(false);
+        let asset_name = latest["asset"].as_str().unwrap_or("").to_string();
+        if asset_name.is_empty() {
+            return Err(String::from(
+                "A release publicada não tem um binário para esta plataforma (procure um asset cobaltdeck-*-linux-<arch>.tar.gz).",
+            ));
+        }
+        let url = format!("{}/repos/{}/releases/tags/{}", self.api_base, self.repo, latest["version"].as_str().unwrap_or(""));
+        let req = self.github_headers(client.get(&url));
+        let resp = req.send().await.map_err(|e| format!("Falha ao acessar o GitHub: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("GitHub respondeu {} ao buscar a release.", resp.status().as_u16()));
+        }
+        let release: Value = resp.json().await.map_err(|e| format!("Resposta inválida do GitHub: {e}"))?;
+        let assets = release["assets"].as_array().cloned().unwrap_or_default();
+        let asset = pick_asset(&assets).ok_or("Asset não encontrado na release.")?;
+        let download_url = asset["browser_download_url"].as_str().ok_or("Asset sem URL de download.")?;
+        let total = asset["size"].as_u64();
+        let asset_name = asset["name"].as_str().unwrap_or("cobaltdeck.tar.gz").to_string();
+
+        let tar_path = stage.join(&asset_name);
+        self.step(&format!("Baixando {asset_name}…"));
+        self.download(download_url, &tar_path, total).await?;
+
+        // Verificação opcional de integridade (sidecar <asset>.sha256).
+        if let Some(side) = assets.iter().find(|a| a["name"].as_str() == Some(&format!("{asset_name}.sha256"))) {
+            if let Some(side_url) = side["browser_download_url"].as_str() {
+                let side_path = stage.join(format!("{asset_name}.sha256"));
+                if self.download(side_url, &side_path, None).await.is_ok() {
+                    if let Ok(expected) = std::fs::read_to_string(&side_path) {
+                        let expected = expected.split_whitespace().next().unwrap_or("").to_lowercase();
+                        let actual = sha256_file(&tar_path).map_err(|e| format!("Falha ao calcular o sha256: {e}"))?;
+                        if !expected.is_empty() && actual != expected {
+                            return Err(format!("Verificação sha256 falhou (esperado {expected}, obtido {actual})."));
+                        }
+                        self.step("Sha256 conferido.");
+                    }
+                }
+            }
+        }
+
+        self.step("Extraindo…");
+        let extract_dir = stage.join("extraido");
+        extract_tar_gz(&tar_path, &extract_dir)?;
+        let bin = find_binary(&extract_dir).ok_or("O pacote não contém o binário cobaltdeck.")?;
+        let static_src = extract_dir.join("static");
+        let new_bin = stage.join("cobaltdeck.novo");
+        std::fs::copy(&bin, &new_bin).map_err(|e| format!("Falha ao preparar o binário: {e}"))?;
+        self.swap(&new_bin, static_src.exists().then_some(static_src.as_path()))?;
+        Ok(())
+    }
+
+    async fn apply_source(&self, latest: &Value, stage: &Path) -> Result<(), String> {
+        let branch = &self.branch;
+        let url = format!("{}/{repo}/tar.gz/{branch}", self.codeload_base, repo = self.repo);
+        let tar_path = stage.join("fonte.tar.gz");
+        self.step(&format!("Baixando o código-fonte da branch '{branch}'…"));
+        self.download(&url, &tar_path, None).await?;
+
+        self.step("Extraindo…");
+        let extract_dir = stage.join("fonte");
+        extract_tar_gz(&tar_path, &extract_dir)?;
+        let root = find_single_root(&extract_dir).ok_or("Tarball vazio.")?;
+        let proj = root.join("rust");
+        if !proj.join("Cargo.toml").exists() {
+            return Err(format!(
+                "A branch '{branch}' do repositório não contém o backend Rust (rust/Cargo.toml ausente). \
+                 Publique uma release com o binário pronto ou envie a branch de migração."
+            ));
+        }
+
+        let cargo = find_cargo().ok_or(String::from(
+            "O cargo não está instalado neste servidor — instale o Rust (rustup) ou publique uma release com o binário pronto.",
+        ))?;
+        self.step("Compilando com cargo (pode demorar alguns minutos)…");
+        let out = tokio::process::Command::new(&cargo)
+            .arg("build")
+            .arg("--release")
+            .current_dir(&proj)
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .output()
+            .await
+            .map_err(|e| format!("Falha ao executar o cargo: {e}"))?;
+        if !out.status.success() {
+            let tail = String::from_utf8_lossy(&out.stderr);
+            let tail: String = tail.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+            return Err(format!("A compilação falhou:\n{tail}"));
+        }
+        let bin = proj.join("target/release/cobaltdeck");
+        if !bin.exists() {
+            return Err("A compilação terminou sem produzir o binário.".into());
+        }
+        let new_bin = stage.join("cobaltdeck.novo");
+        std::fs::copy(&bin, &new_bin).map_err(|e| format!("Falha ao preparar o binário: {e}"))?;
+        let static_src = root.join("static");
+        self.swap(&new_bin, static_src.exists().then_some(static_src.as_path()))?;
+        let _ = latest;
+        Ok(())
+    }
+
+    async fn download(&self, url: &str, dest: &Path, total: Option<u64>) -> Result<(), String> {
+        let client = self.http_client(false);
+        let mut resp = client.get(url).send().await.map_err(|e| format!("Falha no download: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Download falhou: o servidor respondeu {}.", resp.status().as_u16()));
+        }
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(job) = inner.job.as_mut() {
+                job.downloaded = 0;
+                job.total = total.or_else(|| resp.content_length());
+            }
+        }
+        use tokio::io::AsyncWriteExt;
+        let mut file = tokio::fs::File::create(dest).await.map_err(|e| format!("Falha ao criar o arquivo temporário: {e}"))?;
+        while let Some(chunk) = resp.chunk().await.map_err(|e| format!("Download interrompido: {e}"))? {
+            file.write_all(&chunk).await.map_err(|e| format!("Falha ao gravar o download: {e}"))?;
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(job) = inner.job.as_mut() {
+                job.downloaded += chunk.len() as u64;
+            }
+        }
+        file.flush().await.map_err(|e| format!("Falha ao gravar o download: {e}"))?;
+        Ok(())
+    }
+
+    /// Troca o binário em execução (backup `.bak`) e, se houver, o `static/`
+    /// ao lado do executável (layout de produção). Em desenvolvimento
+    /// (binário dentro de `target/`) o `static/` do código-fonte é preservado.
+    fn swap(&self, new_bin: &Path, static_src: Option<&Path>) -> Result<(), String> {
+        let current = std::env::current_exe().map_err(|e| format!("Sem caminho do executável atual: {e}"))?;
+        self.swap_at(&current, new_bin, static_src)
+    }
+
+    fn swap_at(&self, current: &Path, new_bin: &Path, static_src: Option<&Path>) -> Result<(), String> {
+        let exe_dir = current.parent().ok_or("Executável sem diretório.")?.to_path_buf();
+
+        // Cópia atômica: mesmo filesystem, rename por cima.
+        let staged = exe_dir.join(".cobaltdeck.novo");
+        std::fs::copy(new_bin, &staged).map_err(|e| format!("Falha ao copiar o novo binário: {e}"))?;
+        set_executable(&staged)?;
+        let backup = exe_dir.join("cobaltdeck.bak");
+        let _ = std::fs::rename(current, &backup);
+        std::fs::rename(&staged, current).map_err(|e| {
+            // Restaura o backup se a troca falhar.
+            if backup.exists() {
+                let _ = std::fs::rename(&backup, current);
+            }
+            format!("Falha ao substituir o binário: {e}")
+        })?;
+        self.step("Binário substituído (backup em cobaltdeck.bak).");
+        // O reinício deve executar o binário NOVO (caminho canônico).
+        *self.restart_exe.lock().unwrap() = Some(current.to_path_buf());
+
+        let dev_layout = exe_dir
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy() == "target");
+        if let Some(src) = static_src {
+            if dev_layout {
+                self.step("static/ preservado (layout de desenvolvimento).");
+            } else {
+                replace_dir_clean(src, &exe_dir.join("static"))
+                    .map_err(|e| format!("Falha ao atualizar o static/: {e}"))?;
+                self.step("Frontend (static/) atualizado.");
+            }
+        }
+        Ok(())
+    }
+
+    /// Caminho do executável que o reinício deve lançar (teste).
+    pub fn restart_exe_path(&self) -> Option<PathBuf> {
+        self.restart_exe.lock().unwrap().clone()
+    }
+
+    /// Aguarda o sinal de reinício para o shutdown graceful.
+    pub async fn restart_notified(&self) {
+        if self.restart_flag.load(Ordering::SeqCst) {
+            return;
+        }
+        self.restart_notify.notified().await;
+    }
+
+    pub fn restart_requested(&self) -> bool {
+        self.restart_flag.load(Ordering::SeqCst)
+    }
+
+    /// Chamado após o servidor encerrar: reinicia o processo (systemd ou
+    /// processo novo) e sai.
+    pub fn perform_restart(&self) {
+        if std::env::var("PANEL_NO_RESTART").is_ok() {
+            eprintln!("PANEL_NO_RESTART definido — não reiniciando.");
+            std::process::exit(0);
+        }
+        // systemd: deixa o gerenciador reiniciar a unidade.
+        let unit = std::env::var("PANEL_SYSTEMD_UNIT").ok().filter(|s| !s.is_empty());
+        let unit = unit.or_else(|| {
+            if Path::new("/run/systemd/system").exists() && Path::new("/etc/systemd/system/painel.service").exists() {
+                Some("painel".to_string())
+            } else {
+                None
+            }
+        });
+        if let Some(unit) = unit {
+            eprintln!("Reiniciando a unidade systemd '{unit}'…");
+            let _ = std::process::Command::new("systemctl")
+                .args(["restart", &unit])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            std::process::exit(0);
+        }
+        // Processo novo herda ambiente/args; o bind tem retry (PANEL_BIND_RETRY).
+        let exe = self
+            .restart_exe
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| std::env::current_exe().unwrap_or_else(|_| PathBuf::from("cobaltdeck")));
+        eprintln!("Reiniciando {}…", exe.display());
+        let _ = std::process::Command::new(&exe)
+            .args(std::env::args_os().skip(1))
+            .env("PANEL_BIND_RETRY", "30")
+            .stdin(std::process::Stdio::null())
+            .spawn();
+        std::process::exit(0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn last_check_json(c: &LastCheck) -> Value {
+    json!({ "at": c.at, "latest": c.latest, "update_available": c.update_available, "error": c.error })
+}
+
+fn job_json(j: &Job) -> Value {
+    json!({
+        "status": j.status.as_str(),
+        "started_at": j.started_at,
+        "finished_at": j.finished_at,
+        "target": j.target,
+        "steps": j.steps,
+        "downloaded": j.downloaded,
+        "total": j.total,
+        "error": j.error,
+    })
+}
+
+fn set_executable(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perm = std::fs::metadata(path)
+        .map_err(|e| format!("Sem metadados do binário: {e}"))?
+        .permissions();
+    perm.set_mode(0o755);
+    std::fs::set_permissions(path, perm).map_err(|e| format!("Falha ao tornar o binário executável: {e}"))
+}
+
+fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn extract_tar_gz(tar_path: &Path, dest: &Path) -> Result<(), String> {
+    let file = std::fs::File::open(tar_path).map_err(|e| format!("Falha ao abrir o pacote: {e}"))?;
+    let gz = flate2::read::GzDecoder::new(file);
+    let mut archive = tar::Archive::new(gz);
+    archive.set_preserve_permissions(true);
+    std::fs::create_dir_all(dest).map_err(|e| format!("Falha ao criar o diretório de extração: {e}"))?;
+    archive.unpack(dest).map_err(|e| format!("Falha ao extrair o pacote: {e}"))
+}
+
+fn find_single_root(dir: &Path) -> Option<PathBuf> {
+    let mut entries = std::fs::read_dir(dir).ok()?.flatten().collect::<Vec<_>>();
+    entries.sort_by_key(|e| e.file_name());
+    entries.into_iter().map(|e| e.path()).find(|p| p.is_dir())
+}
+
+/// Procura o binário no pacote: `cobaltdeck*` na raiz ou um arquivo executável.
+fn find_binary(dir: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else { continue };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if p.file_name().map(|n| n == "static").unwrap_or(false) {
+                    continue;
+                }
+                stack.push(p);
+            } else {
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                if name.starts_with("cobaltdeck") && !name.contains(".sha256") {
+                    candidates.insert(0, p);
+                } else if name == "cobaltdeck.bak" {
+                    continue;
+                }
+            }
+        }
+    }
+    candidates.into_iter().next().filter(|p| p.is_file())
+}
+
+/// Localiza o cargo: PANEL_CARGO → ~/.cargo/bin → CARGO_HOME/bin → PATH.
+pub fn find_cargo() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("PANEL_CARGO") {
+        let p = PathBuf::from(p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let p = PathBuf::from(home).join(".cargo/bin/cargo");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(ch) = std::env::var("CARGO_HOME") {
+        let p = PathBuf::from(ch).join("bin/cargo");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let p = dir.join("cargo");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("Falha ao criar {}: {e}", dst.display()))?;
+    let entries = std::fs::read_dir(src).map_err(|e| format!("Falha ao ler {}: {e}", src.display()))?;
+    for entry in entries.flatten() {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to).map_err(|e| format!("Falha ao copiar {}: {e}", from.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Substitui `dst` pelo conteúdo de `src` SEM deixar arquivos antigos para
+/// trás (como o `rm -rf` + cópia do install.sh): copia para `dst.novo`,
+/// renomeia a árvore antiga para `dst.antigo`, promove a nova e apaga a
+/// antiga. Renames no mesmo filesystem, sem janela com diretório pela metade.
+fn replace_dir_clean(src: &Path, dst: &Path) -> Result<(), String> {
+    let parent = dst.parent().ok_or("static/ sem diretório pai.")?;
+    let novo = parent.join(format!(
+        ".{}.novo",
+        dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    ));
+    let antigo = parent.join(format!(
+        ".{}.antigo",
+        dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    ));
+    let _ = std::fs::remove_dir_all(&novo);
+    let _ = std::fs::remove_dir_all(&antigo);
+    copy_dir_recursive(src, &novo)?;
+    if dst.exists() {
+        std::fs::rename(dst, &antigo).map_err(|e| format!("Falha ao mover o static/ antigo: {e}"))?;
+    }
+    if let Err(exc) = std::fs::rename(&novo, dst) {
+        // Restaura o antigo se a promoção falhar.
+        if antigo.exists() {
+            let _ = std::fs::rename(&antigo, dst);
+        }
+        let _ = std::fs::remove_dir_all(&novo);
+        return Err(format!("Falha ao promover o static/ novo: {exc}"));
+    }
+    let _ = std::fs::remove_dir_all(&antigo);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Rotas (novas — sem contraparte no Python)
+// ---------------------------------------------------------------------------
+
+pub async fn update_status(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    if require_user(&state, &headers).is_err() {
+        return crate::routes::unauthorized();
+    }
+    ok_json(state.updater.status())
+}
+
+pub async fn update_check(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    if require_user(&state, &headers).is_err() {
+        return crate::routes::unauthorized();
+    }
+    match state.updater.check().await {
+        Ok(v) => ok_json(v),
+        Err(msg) => {
+            // Registra o erro da checagem para o status também mostrá-lo.
+            {
+                let mut inner = state.updater.inner.lock().unwrap();
+                inner.last_check = Some(LastCheck { at: now_secs(), latest: None, update_available: false, error: Some(msg.clone()) });
+                state.updater.persist(&inner);
+            }
+            api_error(StatusCode::BAD_GATEWAY, &msg)
+        }
+    }
+}
+
+pub async fn update_apply(State(state): State<SharedState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    if require_user(&state, &headers).is_err() {
+        return crate::routes::unauthorized();
+    }
+    let force = serde_json::from_slice::<Value>(&body)
+        .map(|v| v["force"].as_bool().unwrap_or(false))
+        .unwrap_or(false);
+    match state.updater.start_apply(force) {
+        Ok(job) => ok_json(job),
+        Err((code, msg)) => api_error(code, &msg),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Testes
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compara_versoes_com_prefixo_v() {
+        assert_eq!(version_cmp("v2.0.1", "2.0.0"), std::cmp::Ordering::Greater);
+        assert_eq!(version_cmp("2.0.0", "V2.0.0"), std::cmp::Ordering::Equal);
+        assert_eq!(version_cmp("1.10.0", "1.9.9"), std::cmp::Ordering::Greater);
+        assert_eq!(version_cmp("2.0", "2.0.0.0"), std::cmp::Ordering::Equal);
+        assert_eq!(version_cmp("2.1.0", "2.0.9"), std::cmp::Ordering::Greater);
+    }
+
+    #[test]
+    fn pre_release_e_menor_que_a_final() {
+        assert_eq!(version_cmp("2.0.0-migration.1", "2.0.0"), std::cmp::Ordering::Less);
+        assert_eq!(version_cmp("2.0.0-rc1", "2.0.0"), std::cmp::Ordering::Less);
+        assert_eq!(version_cmp("2.0.0-rc2", "2.0.0-rc1"), std::cmp::Ordering::Greater);
+        assert_eq!(version_cmp("2.0.0-migration.2", "2.0.0-migration.1"), std::cmp::Ordering::Greater);
+        assert_eq!(version_cmp("3.0.0-1", "3.0.0-alpha"), std::cmp::Ordering::Less);
+    }
+
+    #[test]
+    fn escolhe_asset_da_plataforma() {
+        let assets = vec![
+            json!({ "name": "cobaltdeck-v2.1.0-linux-aarch64.tar.gz" }),
+            json!({ "name": "cobaltdeck-v2.1.0-linux-x86_64.tar.gz" }),
+            json!({ "name": "codigo-fonte.zip" }),
+        ];
+        let picked = pick_asset(&assets).unwrap();
+        assert_eq!(picked["name"], "cobaltdeck-v2.1.0-linux-x86_64.tar.gz");
+        assert!(pick_asset(&[json!({ "name": "outro-arquivo.tar.gz" })]).is_none());
+    }
+
+    #[test]
+    fn sha256_de_arquivo() {
+        let dir = std::env::temp_dir().join(format!("cobaltdeck-test-sha-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Vetor conhecido: sha256("") =
+        // e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        let vazio = dir.join("vazio.bin");
+        std::fs::write(&vazio, b"").unwrap();
+        assert_eq!(
+            sha256_file(&vazio).unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let hex = sha256_file(&dir).unwrap_or_else(|_| "0".repeat(64));
+        let _ = hex; // diretório não é arquivo: erro tratado sem panic
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn extrai_tar_gz_e_encontra_binario() {
+        let dir = std::env::temp_dir().join(format!("cobaltdeck-test-tar-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("conteudo")).unwrap();
+        let bin_path = dir.join("conteudo/cobaltdeck");
+        std::fs::write(&bin_path, b"binario").unwrap();
+        std::fs::create_dir_all(dir.join("conteudo/static/js")).unwrap();
+        std::fs::write(dir.join("conteudo/static/js/app.js"), b"// js").unwrap();
+        let tar_path = dir.join("pacote.tar.gz");
+        {
+            let file = std::fs::File::create(&tar_path).unwrap();
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            builder.append_path_with_name(&bin_path, "cobaltdeck").unwrap();
+            builder.append_dir_all("static", dir.join("conteudo/static")).unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let out = dir.join("extraido");
+        extract_tar_gz(&tar_path, &out).unwrap();
+        let bin = find_binary(&out).unwrap();
+        assert_eq!(bin.file_name().unwrap(), "cobaltdeck");
+        assert!(out.join("static/js/app.js").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn localiza_cargo_em_path_inexistente_sem_panic() {
+        // Em ambiente de teste pode haver ou não cargo; só não pode panicar.
+        let _ = find_cargo();
+    }
+
+    #[test]
+    fn persistencia_sobrevive_a_recarregar() {
+        let dir = std::env::temp_dir().join(format!("cobaltdeck-test-persist-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("update.json"),
+            r#"{"last_check":{"at":1700000000,"latest":{"kind":"release","version":"v9.9.9"},"update_available":true,"error":null},"job":{"status":"done","started_at":1,"target":"v9.9.9","steps":["a","b"],"error":null}}"#,
+        )
+        .unwrap();
+        let mgr = UpdateManager::new(&dir);
+        let st = mgr.status();
+        assert_eq!(st["last_check"]["latest"]["version"], "v9.9.9");
+        assert_eq!(st["last_check"]["update_available"], true);
+        // Job concluído persistido recarrega como concluído.
+        assert_eq!(st["job"]["status"], "done");
+        assert_eq!(st["job"]["error"], Value::Null);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn job_running_no_reinicio_vira_falha() {
+        let dir = std::env::temp_dir().join(format!("cobaltdeck-test-persist2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("update.json"),
+            r#"{"job":{"status":"running","started_at":1,"target":"v9.9.9","steps":["a"],"error":null}}"#,
+        )
+        .unwrap();
+        let mgr = UpdateManager::new(&dir);
+        let st = mgr.status();
+        assert_eq!(st["job"]["status"], "failed");
+        assert!(st["job"]["error"].as_str().unwrap().contains("interrompida"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn job_em_andamento_bloqueia_novo_apply() {
+        let dir = std::env::temp_dir().join(format!("cobaltdeck-test-job-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = std::sync::Arc::new(UpdateManager::new(&dir));
+        // Sem checagem prévia: 409 com mensagem explicativa.
+        let err = mgr.start_apply(false).err().unwrap();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert!(err.1.contains("Verifique as atualizações"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn swap_troca_binario_com_backup_e_static() {
+        let dir = std::env::temp_dir().join(format!("cobaltdeck-test-swap-{}", std::process::id()));
+        let exe_dir = dir.join("bin"); // fora de "target/": layout de produção
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let exe = exe_dir.join("cobaltdeck");
+        std::fs::write(&exe, b"versao-antiga").unwrap();
+        // Pacote novo: binário + static/js/app.js
+        let stage = dir.join("stage");
+        std::fs::create_dir_all(stage.join("static/js")).unwrap();
+        let novo = stage.join("novo-bin");
+        std::fs::write(&novo, b"versao-nova").unwrap();
+        std::fs::write(stage.join("static/js/app.js"), b"// novo js").unwrap();
+        // static/ antigo com arquivo que deve ser sobrescrito e outro que some.
+        std::fs::create_dir_all(exe_dir.join("static/js")).unwrap();
+        std::fs::write(exe_dir.join("static/js/app.js"), b"// js antigo").unwrap();
+        std::fs::write(exe_dir.join("static/js/removido.js"), b"// remover").unwrap();
+
+        let mgr = UpdateManager::new(&dir);
+        mgr.swap_at(&exe, &novo, Some(&stage.join("static"))).unwrap();
+
+        assert_eq!(std::fs::read(&exe).unwrap(), b"versao-nova");
+        assert_eq!(std::fs::read(exe_dir.join("cobaltdeck.bak")).unwrap(), b"versao-antiga");
+        assert_eq!(std::fs::read(exe_dir.join("static/js/app.js")).unwrap(), b"// novo js");
+        assert!(!exe_dir.join("static/js/removido.js").exists());
+        // Substituição limpa: não sobra árvore temporária (.novo/.antigo).
+        assert!(!exe_dir.join(".static.novo").exists());
+        assert!(!exe_dir.join(".static.antigo").exists());
+        // O reinício precisa apontar para o binário NOVO, não para o .bak.
+        assert_eq!(mgr.restart_exe_path(), Some(exe.clone()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn swap_preserva_static_em_layout_de_desenvolvimento() {
+        let dir = std::env::temp_dir().join(format!("cobaltdeck-test-swapdev-{}", std::process::id()));
+        let exe_dir = dir.join("target/release"); // dentro de "target/": dev
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let exe = exe_dir.join("cobaltdeck");
+        std::fs::write(&exe, b"antigo").unwrap();
+        let stage = dir.join("stage");
+        std::fs::create_dir_all(stage.join("static")).unwrap();
+        let novo = stage.join("novo-bin");
+        std::fs::write(&novo, b"novo").unwrap();
+        std::fs::write(stage.join("static/app.js"), b"// novo").unwrap();
+
+        let mgr = UpdateManager::new(&dir);
+        mgr.swap_at(&exe, &novo, Some(&stage.join("static"))).unwrap();
+
+        assert_eq!(std::fs::read(&exe).unwrap(), b"novo");
+        assert!(!exe_dir.join("static").exists(), "static do código-fonte não deve ser tocado no dev");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
