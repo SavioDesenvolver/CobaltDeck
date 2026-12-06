@@ -214,9 +214,9 @@ fn in_allowed_group(username: &str) -> bool {
             groups.truncate(n.max(0) as usize);
         }
         groups.iter().any(|gid| {
-            let g = unsafe { libc::getgrgid(*gid) };
+            let g = libc::getgrgid(*gid);
             !g.is_null()
-                && allowed.contains(&unsafe { std::ffi::CStr::from_ptr((*g).gr_name) }.to_string_lossy().to_string())
+                && allowed.contains(&std::ffi::CStr::from_ptr((*g).gr_name).to_string_lossy().to_string())
         })
     }
 }

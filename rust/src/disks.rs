@@ -13,14 +13,36 @@ use serde_json::{json, Map, Value};
 
 pub const LSBLK_COLUMNS: &str = "NAME,KNAME,PATH,TYPE,SIZE,ROTA,TRAN,MODEL,VENDOR,SERIAL,FSTYPE,MOUNTPOINTS,PKNAME,LABEL,UUID,RO,HOTPLUG";
 
+/// Equivale a subprocess.run(timeout=N) do Python: drena os pipes durante a
+/// espera, aborta no timeout (comando pendurado vira None) e, opcionalmente,
+/// aceita código de saída diferente de zero (ex.: zpool em pool degradada).
 fn run(cmd: &[&str], timeout: Duration, allow_nonzero: bool) -> Option<String> {
     use std::process::{Command, Stdio};
-    let out = Command::new(cmd[0]).args(&cmd[1..])
-        .stdout(Stdio::piped()).stderr(Stdio::piped()).output().ok()?;
-    if !out.status.success() && !allow_nonzero {
+    let mut child = Command::new(cmd[0]).args(&cmd[1..])
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+    let t_out = crate::ipmi::drena_pipe(child.stdout.take());
+    let t_err = crate::ipmi::drena_pipe(child.stderr.take());
+    let ini = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if ini.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => return None,
+        }
+    };
+    let saida = t_out.join().ok()?;
+    let _ = t_err.join();
+    if !status.success() && !allow_nonzero {
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    Some(saida)
 }
 
 // --------------------------------------------------------------------------

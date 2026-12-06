@@ -24,7 +24,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::Notify;
 
 use crate::routes::{api_error, ok_json, require_user, SharedState};
 use axum::extract::State;
@@ -129,7 +128,6 @@ pub fn pick_asset<'a>(assets: &'a [Value]) -> Option<&'a Value> {
 
 #[derive(Clone, Copy, PartialEq)]
 enum JobStatus {
-    Idle,
     Running,
     Done,
     Failed,
@@ -138,7 +136,6 @@ enum JobStatus {
 impl JobStatus {
     fn as_str(&self) -> &'static str {
         match self {
-            JobStatus::Idle => "idle",
             JobStatus::Running => "running",
             JobStatus::Done => "done",
             JobStatus::Failed => "failed",
@@ -171,7 +168,6 @@ pub struct UpdateManager {
     api_base: String,
     codeload_base: String,
     inner: Mutex<Inner>,
-    restart_notify: Notify,
     restart_flag: AtomicBool,
     /// Caminho do binário NOVO para o reinício. Precisa ser capturado ANTES da
     /// troca: depois do rename, `current_exe()` do processo antigo resolve para
@@ -214,7 +210,6 @@ impl UpdateManager {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| DEFAULT_GITHUB_CODELOAD.into()),
             inner: Mutex::new(Inner { last_check: None, job: None }),
-            restart_notify: Notify::new(),
             restart_flag: AtomicBool::new(false),
             restart_exe: Mutex::new(None),
         };
@@ -231,12 +226,32 @@ impl UpdateManager {
             return;
         };
         let last_check = v.get("last_check").and_then(|c| {
-            Some(LastCheck {
+            let mut lc = LastCheck {
                 at: c["at"].as_i64()?,
                 latest: Some(c["latest"].clone()),
                 update_available: c["update_available"].as_bool()?,
                 error: c["error"].as_str().map(str::to_string),
-            })
+            };
+            // Persistido antes do reinício que instalou a versão nova: corrige
+            // para não oferecer "Atualizar agora" da mesma versão de novo.
+            if lc.update_available {
+                let latest = lc.latest.as_ref();
+                let em_dia = match latest.and_then(|l| l["kind"].as_str()) {
+                    Some("release") => {
+                        let tag = latest.and_then(|l| l["version"].as_str()).unwrap_or("");
+                        version_cmp(&current_version(), tag) == std::cmp::Ordering::Equal
+                    }
+                    Some("source") => {
+                        current_sha() != "desconhecido"
+                            && latest.and_then(|l| l["sha"].as_str()) == Some(current_sha().as_str())
+                    }
+                    _ => false,
+                };
+                if em_dia {
+                    lc.update_available = false;
+                }
+            }
+            Some(lc)
         });
         // Um job que persistiu "running" foi interrompido no meio (derrubada do
         // servidor antes de concluir). "done"/"failed" mantêm o próprio estado.
@@ -507,8 +522,9 @@ impl UpdateManager {
         if restart {
             // Fecha o servidor graceful (flush de energia incluso) e reinicia.
             self.restart_flag.store(true, Ordering::SeqCst);
-            self.restart_notify.notify_waiters();
         }
+        // Etapa removida com sucesso ou não: não deixa temporários para trás.
+        let _ = std::fs::remove_dir_all(self.data_dir.join(".update-stage"));
     }
 
     async fn run_apply(&self) -> Result<(), String> {
@@ -644,6 +660,20 @@ impl UpdateManager {
     }
 
     async fn download(&self, url: &str, dest: &Path, total: Option<u64>) -> Result<(), String> {
+        // Teto total de 1 h: sem isso, um servidor que parasse de responder
+        // deixaria o job pendurado para sempre (sem timeout de leitura).
+        match tokio::time::timeout(
+            Duration::from_secs(3600),
+            self.download_inner(url, dest, total),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => Err("Download abortado: passou de 1 hora.".into()),
+        }
+    }
+
+    async fn download_inner(&self, url: &str, dest: &Path, total: Option<u64>) -> Result<(), String> {
         let client = self.http_client(false);
         let mut resp = client.get(url).send().await.map_err(|e| format!("Falha no download: {e}"))?;
         if !resp.status().is_success() {
@@ -718,11 +748,18 @@ impl UpdateManager {
     }
 
     /// Aguarda o sinal de reinício para o shutdown graceful.
+    ///
+    /// Polling (200 ms) em vez de `Notify::notify_waiters`: com Notify há uma
+    /// janela clássica de wakeup perdido (notify dispara entre a checagem da
+    /// flag e o registro do waker), o que deixaria o shutdown pendurado
+    /// para sempre. Para um evento raro como este, polling é à prova de corrida.
     pub async fn restart_notified(&self) {
-        if self.restart_flag.load(Ordering::SeqCst) {
-            return;
+        loop {
+            if self.restart_flag.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        self.restart_notify.notified().await;
     }
 
     pub fn restart_requested(&self) -> bool {
@@ -737,15 +774,7 @@ impl UpdateManager {
             std::process::exit(0);
         }
         // systemd: deixa o gerenciador reiniciar a unidade.
-        let unit = std::env::var("PANEL_SYSTEMD_UNIT").ok().filter(|s| !s.is_empty());
-        let unit = unit.or_else(|| {
-            if Path::new("/run/systemd/system").exists() && Path::new("/etc/systemd/system/painel.service").exists() {
-                Some("painel".to_string())
-            } else {
-                None
-            }
-        });
-        if let Some(unit) = unit {
+        if let Some(unit) = detectar_unidade_systemd() {
             eprintln!("Reiniciando a unidade systemd '{unit}'…");
             let _ = std::process::Command::new("systemctl")
                 .args(["restart", &unit])
@@ -756,12 +785,9 @@ impl UpdateManager {
             std::process::exit(0);
         }
         // Processo novo herda ambiente/args; o bind tem retry (PANEL_BIND_RETRY).
-        let exe = self
-            .restart_exe
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| std::env::current_exe().unwrap_or_else(|_| PathBuf::from("cobaltdeck")));
+        let exe = self.restart_exe_path().unwrap_or_else(|| {
+            std::env::current_exe().unwrap_or_else(|_| PathBuf::from("cobaltdeck"))
+        });
         eprintln!("Reiniciando {}…", exe.display());
         let _ = std::process::Command::new(&exe)
             .args(std::env::args_os().skip(1))
@@ -832,9 +858,10 @@ fn find_single_root(dir: &Path) -> Option<PathBuf> {
     entries.into_iter().map(|e| e.path()).find(|p| p.is_dir())
 }
 
-/// Procura o binário no pacote: `cobaltdeck*` na raiz ou um arquivo executável.
+/// Procura o binário no pacote: prefere o nome exato `cobaltdeck`; aceita
+/// `cobaltdeck-*`; ignora sidecars (`.sha256`), backup (`.bak`) e auxiliares.
 fn find_binary(dir: &Path) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut fallback: Option<PathBuf> = None;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&d) else { continue };
@@ -845,17 +872,57 @@ fn find_binary(dir: &Path) -> Option<PathBuf> {
                     continue;
                 }
                 stack.push(p);
-            } else {
-                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                if name.starts_with("cobaltdeck") && !name.contains(".sha256") {
-                    candidates.insert(0, p);
-                } else if name == "cobaltdeck.bak" {
-                    continue;
-                }
+                continue;
+            }
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if name == "cobaltdeck" {
+                return Some(p);
+            }
+            let auxiliar = name.ends_with(".sha256")
+                || name.ends_with(".bak")
+                || name.ends_with(".service")
+                || name.ends_with(".timer")
+                || name.ends_with(".md")
+                || name.ends_with(".txt");
+            if name.starts_with("cobaltdeck-") && !auxiliar && fallback.is_none() {
+                fallback = Some(p);
             }
         }
     }
-    candidates.into_iter().next().filter(|p| p.is_file())
+    fallback.filter(|p| p.is_file())
+}
+
+/// Detecta a unidade systemd deste processo: PANEL_SYSTEMD_UNIT → cgroup
+/// próprio (`0::/system.slice/painel.service`) → heurística do unit legado.
+fn detectar_unidade_systemd() -> Option<String> {
+    if let Ok(u) = std::env::var("PANEL_SYSTEMD_UNIT") {
+        if !u.trim().is_empty() {
+            return Some(u.trim().to_string());
+        }
+    }
+    if let Ok(txt) = std::fs::read_to_string("/proc/self/cgroup") {
+        if let Some(u) = unidade_de_cgroup(&txt) {
+            return Some(u);
+        }
+    }
+    if Path::new("/run/systemd/system").exists() && Path::new("/etc/systemd/system/painel.service").exists() {
+        return Some("painel".into());
+    }
+    None
+}
+
+/// Extrai `<algo>.service` do texto do cgroup (v1 e v2), ignorando init.scope.
+/// A unidade é o ÚLTIMO componente do caminho (`system.slice/painel.service`
+/// → `painel.service`) — `systemctl restart` recusa o caminho completo.
+fn unidade_de_cgroup(txt: &str) -> Option<String> {
+    for segmento in txt.split([':', '\n']) {
+        let s = segmento.trim().trim_start_matches('/');
+        let nome = s.rsplit('/').next().unwrap_or("");
+        if nome.ends_with(".service") && nome != "init.scope" {
+            return Some(nome.to_string());
+        }
+    }
+    None
 }
 
 /// Localiza o cargo: PANEL_CARGO → ~/.cargo/bin → CARGO_HOME/bin → PATH.
@@ -1062,6 +1129,62 @@ mod tests {
     fn localiza_cargo_em_path_inexistente_sem_panic() {
         // Em ambiente de teste pode haver ou não cargo; só não pode panicar.
         let _ = find_cargo();
+    }
+
+    #[test]
+    fn unidade_systemd_do_cgroup() {
+        // cgroup v2
+        assert_eq!(
+            unidade_de_cgroup("0::/system.slice/painel.service\n"),
+            Some("painel.service".to_string())
+        );
+        // cgroup v1 (vários controladores)
+        assert_eq!(
+            unidade_de_cgroup("12:pids:/system.slice/painel.service\n1:name=systemd:/painel.service\n"),
+            Some("painel.service".to_string())
+        );
+        // fora do systemd (container/shell) e init.scope não conta
+        assert_eq!(unidade_de_cgroup("0::/\n"), None);
+        assert_eq!(unidade_de_cgroup("0::/init.scope\n"), None);
+    }
+
+    #[test]
+    fn binario_do_pacote_prefere_o_nome_exato() {
+        let dir = std::env::temp_dir().join(format!("cobaltdeck-test-bin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Auxiliares não devem vencer o binário exato
+        std::fs::write(dir.join("cobaltdeck.service"), "unit").unwrap();
+        std::fs::write(dir.join("cobaltdeck-v2.0-linux-x86_64.sha256"), "hash").unwrap();
+        std::fs::write(dir.join("cobaltdeck.bak"), "velho").unwrap();
+        assert_eq!(find_binary(&dir), None, "sem binário de verdade: nada");
+        std::fs::write(dir.join("cobaltdeck-v2.0-linux-x86_64"), "bin-renomeado").unwrap();
+        assert_eq!(find_binary(&dir).unwrap().file_name().unwrap(), "cobaltdeck-v2.0-linux-x86_64");
+        std::fs::write(dir.join("cobaltdeck"), "bin-exato").unwrap();
+        assert_eq!(find_binary(&dir).unwrap().file_name().unwrap(), "cobaltdeck");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn last_check_obsoleto_e_corrigido_ao_recarregar() {
+        let dir = std::env::temp_dir().join(format!("cobaltdeck-test-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let atual = current_version();
+        // Release com a MESMA versão atual: não é mais atualização.
+        let json_mesma = format!(
+            r#"{{"last_check":{{"at":1700000000,"latest":{{"kind":"release","version":"v{atual}"}},"update_available":true}}}}"#
+        );
+        std::fs::write(dir.join("update.json"), json_mesma).unwrap();
+        let st = UpdateManager::new(&dir).status();
+        assert_eq!(st["last_check"]["update_available"], false, "mesma versão não deve oferecer atualização");
+
+        // Versão diferente: continua disponível.
+        let json_outra = format!(
+            r#"{{"last_check":{{"at":1700000000,"latest":{{"kind":"release","version":"v99.0.0"}},"update_available":true}}}}"#
+        );
+        std::fs::write(dir.join("update.json"), json_outra).unwrap();
+        let st = UpdateManager::new(&dir).status();
+        assert_eq!(st["last_check"]["update_available"], true);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

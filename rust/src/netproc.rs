@@ -4,7 +4,7 @@
 //! dono; a taxa vem da diferença entre duas leituras. Fallback: `/proc/net/tcp`
 //! (sem taxas). DNS reverso em segundo plano com cache.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -161,10 +161,6 @@ impl Resolver {
         }
         None
     }
-}
-
-fn out_none(r: &std::io::Result<std::thread::JoinHandle<()>>) -> bool {
-    r.is_err()
 }
 
 /// DNS reverso bloqueante via `getnameinfo` (equivale a `socket.gethostbyaddr`).

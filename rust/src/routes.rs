@@ -456,15 +456,11 @@ async fn get_network_processes(
 // --------------------------------------------------------------------------
 // Gerenciador de arquivos (local; FTP/SMB entram com o MountManager — 3b)
 // --------------------------------------------------------------------------
-fn home_of(state: &SharedState, user: &str) -> String {
-    procs::home_dir(user)
-}
-
 async fn files_places(State(state): State<SharedState>, headers: HeaderMap) -> Response {
     let Ok(user) = require_user(&state, &headers) else {
         return unauthorized();
     };
-    let home = home_of(&state, &user);
+    let home = procs::home_dir(&user);
     let inv = state.disks.get();
     ok_json(files::places(&home, &inv))
 }
@@ -475,7 +471,6 @@ async fn files_list(State(state): State<SharedState>, headers: HeaderMap, Query(
     }
     let path = q.get("path").cloned().unwrap_or_else(|| "/".into());
     let path = if path.is_empty() { "/".to_string() } else { path };
-    let state2 = state.clone();
     let out = tokio::task::spawn_blocking(move || files::list_dir(&path))
         .await
         .unwrap_or_else(|_| json!({ "error": "falha interna", "entries": [] }));
@@ -493,7 +488,6 @@ async fn files_mkdir(State(state): State<SharedState>, headers: HeaderMap, body:
         return api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido.");
     };
     let (path, name) = (v["path"].as_str().unwrap_or("").to_string(), v["name"].as_str().unwrap_or("").to_string());
-    let state2 = state.clone();
     let user2 = user.clone();
     let out = tokio::task::spawn_blocking(move || files::make_dir(&path, &name, &user2))
         .await
@@ -676,15 +670,13 @@ async fn files_upload(
     if path.starts_with("ftp://") {
         return api_error(StatusCode::BAD_REQUEST, "Upload para FTP chega na fase 3b da migração.");
     }
-    let mut file_name: Option<String> = None;
     loop {
         match multipart.next_field().await {
             Ok(Some(field)) => {
                 if field.name() == Some("file") {
-                    file_name = field.file_name().map(|s| s.to_string());
                     // O corpo precisa ser lido dentro deste loop (streaming).
-                    let safe = file_name
-                        .as_deref()
+                    let safe = field
+                        .file_name()
                         .map(|n| Path::new(n).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default())
                         .unwrap_or_default();
                     if safe.is_empty() || safe == "." || safe == ".." {

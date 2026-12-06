@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use axum::extract::Request;
-use axum::http::{header, HeaderValue};
+use axum::http::HeaderValue;
 use axum::middleware::Next;
 use axum::response::Response;
 use tower_http::services::ServeDir;
@@ -119,7 +119,7 @@ async fn main() {
     let settings = Arc::new(settings::Settings::load(&data));
     let prefs = Arc::new(settings::UserPrefs::load(&data));
 
-    let mut sys = sysinfo::System::new_all();
+    let sys = sysinfo::System::new_all();
     let system_info = metrics::system_info(&sys);
 
     let latest: Arc<RwLock<Option<Sample>>> = Arc::new(RwLock::new(None));

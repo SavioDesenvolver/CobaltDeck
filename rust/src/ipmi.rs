@@ -18,23 +18,53 @@ fn now_secs() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()
 }
 
+/// Drena um pipe do processo filho em uma thread (evita deadlock de buffer).
+pub(crate) fn drena_pipe<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut p) = pipe {
+            let _ = std::io::Read::read_to_string(&mut p, &mut s);
+        }
+        s
+    })
+}
+
 fn run(cmd: &[&str], timeout: Duration) -> (i32, String, String) {
     use std::process::{Command, Stdio};
-    let out = Command::new(cmd[0])
+    // Equivale a subprocess.run(timeout=N) do Python: drena os pipes durante a
+    // espera (um filho que encha o buffer não trava sozinho), aborta no
+    // timeout (ex.: ipmitool pendurado na BMC) e devolve falha (rc != 0).
+    let mut child = match Command::new(cmd[0])
         .args(&cmd[1..])
         .env("LC_ALL", "C")
         .env("LANG", "C")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output();
-    match out {
-        Ok(o) => (
-            o.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&o.stdout).into_owned(),
-            String::from_utf8_lossy(&o.stderr).into_owned(),
-        ),
-        Err(exc) => (1, String::new(), exc.to_string()),
-    }
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(exc) => return (1, String::new(), exc.to_string()),
+    };
+    let t_out = drena_pipe(child.stdout.take());
+    let t_err = drena_pipe(child.stderr.take());
+    let ini = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if ini.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return (-1, String::new(), format!("Tempo esgotado ({} s): {}", timeout.as_secs(), cmd.join(" ")));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(exc) => return (1, String::new(), exc.to_string()),
+        }
+    };
+    let out_s = t_out.join().unwrap_or_default();
+    let err_s = t_err.join().unwrap_or_default();
+    (status.code().unwrap_or(-1), out_s, err_s)
 }
 
 fn to_float(val: &str) -> Option<f64> {

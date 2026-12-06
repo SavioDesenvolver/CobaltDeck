@@ -4,12 +4,10 @@
 //! leitura nova; o token do cookie é capturado no handshake e revalidado a
 //! cada iteração, fechando com 4401 quando a sessão expira (como no Python).
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::http::{header, HeaderMap};
-use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 
 use crate::auth;

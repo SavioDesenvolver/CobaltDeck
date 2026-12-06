@@ -204,7 +204,6 @@ fn sum_since(buckets: &[Bucket], lo: i64, current_price: f64) -> Value {
 // Gravação
 // --------------------------------------------------------------------------
 pub struct EnergyRecorder {
-    dir: PathBuf,
     hist_path: PathBuf,
     cur_path: PathBuf,
     inner: Mutex<EnergyInner>,
@@ -228,7 +227,6 @@ impl EnergyRecorder {
         let hist_path = data_dir.join("energy_history.jsonl");
         let cur_path = data_dir.join("energy_current.json");
         let recorder = Self {
-            dir: data_dir.to_path_buf(),
             hist_path,
             cur_path,
             inner: Mutex::new(EnergyInner {
