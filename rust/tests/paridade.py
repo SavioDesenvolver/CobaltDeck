@@ -20,9 +20,11 @@ import math
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import time
+import base64
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -74,22 +76,38 @@ MOCK_DISKS = {
 
 
 def seed_energy(dirpath: Path, dias: int = 9) -> None:
-    """Baldes sintéticos idênticos para os dois backends (âncora: meia-noite local)."""
+    """Baldes sintéticos idênticos para os dois backends (âncora: meia-noite local).
+
+    Semeia `dias` dias passados completos no histórico e o balde da hora
+    corrente em `energy_current.json` — o MESMO formato que o coletor grava.
+    Sem esse arquivo, o coletor considera que o balde da hora atual "recomeça":
+    a primeira integração ao vivo substitui o balde semeado (quirk do Python),
+    então um backend podia contar 9/10 dias e totais diferentes conforme o
+    instante da consulta. Com o arquivo, os dois já abrem o dia corrente e
+    apenas somam a integração ao vivo.
+    """
     now = time.time()
     lt = time.localtime(now)
+
+    def bucket(ts: float, hora: int) -> dict:
+        w = 110 + 60 * math.exp(-((hora - 14) ** 2) / 18) + 25 * math.sin(hora / 3.8)
+        return {
+            "h": ts, "wh": round(w, 2), "wmax": round(w * 1.15, 1), "n": 720,
+            "src": "IPMI (máquina inteira)", "price": 0.85,
+        }
+
     linhas = []
     for d in range(dias, 0, -1):
         dia = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday - d, 0, 0, 0, 0, 0, -1))
         for hora in range(24):
-            ts = dia + hora * 3600
-            if ts >= now:
-                continue
-            w = 110 + 60 * math.exp(-((hora - 14) ** 2) / 18) + 25 * math.sin(hora / 3.8)
-            linhas.append(json.dumps({
-                "h": ts, "wh": round(w, 2), "wmax": round(w * 1.15, 1), "n": 720,
-                "src": "IPMI (máquina inteira)", "price": 0.85,
-            }, separators=(",", ":")))
+            linhas.append(json.dumps(bucket(dia + hora * 3600, hora), separators=(",", ":")))
     (dirpath / "energy_history.jsonl").write_text("\n".join(linhas) + "\n")
+
+    dia_atual = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+    atual = bucket(dia_atual + lt.tm_hour * 3600, lt.tm_hour)
+    (dirpath / "energy_current.json").write_text(
+        json.dumps(atual, separators=(",", ":"))
+    )
 
 
 def req_raw(porta: int, path: str, cookie: str | None = None, method: str = "GET", data: bytes | None = None,
@@ -519,6 +537,18 @@ def login(porta: int) -> str:
     return cookie
 
 
+def _espera_porta(porta: int, timeout: float = 60.0) -> bool:
+    """Espera o backend aceitar TCP (subida fria do uvicorn pode passar de 3 s)."""
+    fim = time.time() + timeout
+    while time.time() < fim:
+        try:
+            with socket.create_connection(("127.0.0.1", porta), timeout=0.5):
+                return True
+        except OSError:
+            time.sleep(0.15)
+    return False
+
+
 def checar(nome: str, cond: bool, detalhe: str = "") -> None:
     marca = "✅" if cond else "❌"
     print(f"{marca} {nome}" + (f" — {detalhe}" if detalhe and not cond else ""))
@@ -538,6 +568,127 @@ def normaliza_history(data: dict) -> list:
 def normaliza_profile(data: dict) -> list:
     hora_atual = time.localtime().tm_hour
     return [r for r in data["rows"] if r["hour"] != hora_atual]
+
+
+def _ws_frame(sock, opcode: int, payload: bytes) -> None:
+    """Envia um frame mascarado (cliente → servidor)."""
+    mask = os.urandom(4)
+    mascarado = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    n = len(payload)
+    if n < 126:
+        cab = struct.pack("!BB", 0x80 | opcode, 0x80 | n)
+    elif n < 65536:
+        cab = struct.pack("!BBH", 0x80 | opcode, 0x80 | 126, n)
+    else:
+        cab = struct.pack("!BBQ", 0x80 | opcode, 0x80 | 127, n)
+    sock.sendall(cab + mask + mascarado)
+
+
+def _ws_abrir(porta: int, cookie: str | None = None, timeout: float = 8.0):
+    """Handshake do /ws/terminal; devolve (socket, status HTTP)."""
+    sock = socket.create_connection(("127.0.0.1", porta), timeout=timeout)
+    chave = base64.b64encode(os.urandom(16)).decode()
+    linhas = [
+        "GET /ws/terminal HTTP/1.1",
+        f"Host: 127.0.0.1:{porta}",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        f"Sec-WebSocket-Key: {chave}",
+        "Sec-WebSocket-Version: 13",
+    ]
+    if cookie:
+        linhas.append(f"Cookie: {cookie}")
+    sock.sendall(("\r\n".join(linhas) + "\r\n\r\n").encode())
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        dados = sock.recv(4096)
+        if not dados:
+            break
+        buf += dados
+    try:
+        status = int(buf.split(b" ", 2)[1])
+    except (IndexError, ValueError):
+        status = 0
+    return sock, status
+
+
+def _ws_receber_frame(sock):
+    def ler(n: int) -> bytes:
+        buf = b""
+        while len(buf) < n:
+            dados = sock.recv(n - len(buf))
+            if not dados:
+                raise EOFError
+            buf += dados
+        return buf
+
+    h = ler(2)
+    opcode = h[0] & 0x0F
+    fin = bool(h[0] & 0x80)
+    mascarado = bool(h[1] & 0x80)
+    n = h[1] & 0x7F
+    if n == 126:
+        n = struct.unpack("!H", ler(2))[0]
+    elif n == 127:
+        n = struct.unpack("!Q", ler(8))[0]
+    mask = ler(4) if mascarado else None
+    payload = ler(n) if n else b""
+    if mask:
+        payload = bytes(c ^ mask[i % 4] for i, c in enumerate(payload))
+    return fin, opcode, payload
+
+
+def _ws_ler_json(sock):
+    """Lê até um frame de texto completo; responde ping; None no close."""
+    partes = b""
+    while True:
+        fin, opcode, payload = _ws_receber_frame(sock)
+        if opcode == 0x8:  # close
+            return None
+        if opcode == 0x9:  # ping → pong
+            _ws_frame(sock, 0xA, payload)
+            continue
+        if opcode in (0x1, 0x0):  # texto / continuação
+            partes += payload
+            if fin:
+                return json.loads(partes.decode("utf-8", "replace"))
+        # pong/binário ignorados
+
+
+def secao_terminal(porta: int, cookie: str) -> dict:
+    """Contrato do /ws/terminal sem depender do shell real:
+    - usuário inexistente (dev) → mesma mensagem `err` do Python;
+    - sem sessão → handshake rejeitado com 403 (close antes do accept)."""
+    import pwd
+
+    try:
+        pwd.getpwnam("dev")
+        dev_existe = True
+    except KeyError:
+        dev_existe = False
+
+    r: dict = {"dev_existe": dev_existe}
+    sock, status = _ws_abrir(porta, cookie)
+    r["handshake_usuario"] = status
+    msg = None
+    if status == 101:
+        try:
+            sock.settimeout(8.0)
+            msg = _ws_ler_json(sock)
+        except Exception as exc:  # noqa: BLE001
+            msg = {"excecao": type(exc).__name__}
+    sock.close()
+    # Normaliza: se o usuário existir, o primeiro frame é saída do shell
+    # (varia por prompt/PS1) — comparamos só a "forma".
+    if isinstance(msg, dict) and msg.get("t") == "d":
+        r["erro_usuario"] = {"t": "shell"}
+    else:
+        r["erro_usuario"] = msg
+
+    sock2, status2 = _ws_abrir(porta, None)
+    sock2.close()
+    r["sem_sessao"] = status2
+    return r
 
 
 def main() -> int:
@@ -574,7 +725,9 @@ def main() -> int:
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     try:
-        time.sleep(3.5)
+        # Espera os dois backends aceitarem conexões (subida fria varia).
+        assert _espera_porta(PY_PORT), "backend Python não subiu"
+        assert _espera_porta(RS_PORT), "backend Rust não subiu"
         py_ck, rs_ck = login(PY_PORT), login(RS_PORT)
 
         # 1. /api/system — igualdade exata
@@ -761,6 +914,21 @@ def main() -> int:
                and (rs_ftp.get("xfer_ftp_para_local_job") or {}).get("status") == "done",
                f"py={(py_ftp.get('xfer_ftp_para_local_job') or {}).get('status')} "
                f"rs={(rs_ftp.get('xfer_ftp_para_local_job') or {}).get('status')}")
+
+        # 10g. Terminal PTY: contrato do WebSocket (usuário inexistente e sem sessão)
+        py_term = secao_terminal(PY_PORT, py_ck)
+        rs_term = secao_terminal(RS_PORT, rs_ck)
+        for campo in ("handshake_usuario", "erro_usuario", "sem_sessao"):
+            checar(f"terminal/{campo} idêntico", py_term[campo] == rs_term[campo],
+                   f"py={py_term[campo]!r} rs={rs_term[campo]!r}")
+        if not py_term["dev_existe"]:
+            checar("terminal: usuário inexistente devolve err nos dois",
+                   (py_term.get("erro_usuario") or {}).get("t") == "err"
+                   and (rs_term.get("erro_usuario") or {}).get("t") == "err",
+                   f"py={py_term.get('erro_usuario')} rs={rs_term.get('erro_usuario')}")
+        checar("terminal: sem sessão rejeitado com 403 nos dois",
+               py_term["sem_sessao"] == rs_term["sem_sessao"] == 403,
+               f"py={py_term['sem_sessao']} rs={rs_term['sem_sessao']}")
 
         # 11. rate-limit POR ÚLTIMO: 5 erros → 429 trava 127.0.0.1 nos dois
         import re as _re

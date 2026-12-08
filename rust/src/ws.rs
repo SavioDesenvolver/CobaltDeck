@@ -8,10 +8,18 @@ use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::http::{header, HeaderMap};
+use axum::response::IntoResponse;
 use serde_json::json;
 
 use crate::auth;
-use crate::routes::{api_error, SharedState};
+use crate::routes::SharedState;
+use crate::terminal;
+
+/// Rejeição de handshake WebSocket como no Python: `websocket.close(4401)`
+/// antes do `accept()` vira **HTTP 403** no Starlette (corpo vazio).
+fn ws_rejeitado() -> axum::response::Response {
+    axum::http::StatusCode::FORBIDDEN.into_response()
+}
 
 pub async fn metrics_socket(state: SharedState, headers: HeaderMap, upgrade: WebSocketUpgrade) -> axum::response::Response {
     // Mesma checagem de origem do Python: ausente é permitido; presente, precisa bater com o Host.
@@ -27,9 +35,31 @@ pub async fn metrics_socket(state: SharedState, headers: HeaderMap, upgrade: Web
     let session_valid = state.auth.get_session(token.as_deref()).is_some();
 
     if !origin_ok || !session_valid {
-        return api_error(axum::http::StatusCode::UNAUTHORIZED, "Sessão expirada. Entre de novo.");
+        return ws_rejeitado();
     }
     upgrade.on_upgrade(move |socket| handle_socket(socket, state, token))
+}
+
+/// `/ws/terminal`: mesma checagem de origem e sessão do Python (4401 em caso
+/// de falha); o usuário vem da sessão e o PTY é aberto em `terminal`.
+pub async fn terminal_socket(state: SharedState, headers: HeaderMap, upgrade: WebSocketUpgrade) -> axum::response::Response {
+    let origin_ok = match headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        None => true,
+        Some(origin) => {
+            let origin_host = url_host(origin);
+            let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+            origin_host == host
+        }
+    };
+    let token = auth::cookie_from(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()), auth::COOKIE);
+    let user = match state.auth.get_session(token.as_deref()) {
+        Some(u) => u,
+        None => return ws_rejeitado(),
+    };
+    if !origin_ok {
+        return ws_rejeitado();
+    }
+    upgrade.on_upgrade(move |socket| terminal::handle(socket, user))
 }
 
 fn url_host(origin: &str) -> String {

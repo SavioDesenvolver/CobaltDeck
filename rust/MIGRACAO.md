@@ -99,8 +99,19 @@ Medido nesta máquina (mesma carga, amostrador a 1 s + processos):
       n//2 / n - n//2). Rotas `/api/files/mounts` (GET/POST), remount e
       DELETE com os mesmos códigos do Python (422/400/404). `places` passa a
       incluir os mounts.
-- [ ] Terminal PTY por WebSocket (crate `portable-pty` ou `libc::openpty`)
-- [ ] Mídias LTO/CD-DVD (beta) e TLS nativo (rustls)
+- [x] **3c — Terminal PTY por WebSocket** (`terminal.rs` + `/ws/terminal`):
+      `posix_openpt` + `fork`/`execve` com shell de login (`-bash`), `setsid`
+      + `TIOCSCTTY` + `dup2`, `setgroups`/`setgid`/`setuid` para o usuário da
+      sessão e ambiente idêntico ao Python (HOME/USER/LOGNAME/SHELL/TERM/
+      COLORTERM/LANG/PATH). Leitura do mestre numa thread bloqueante com poll
+      de 250 ms (como o `select(timeout=0.25)`) e escrita/`TIOCSWINSZ` (clamp
+      10..500 × 4..200). Protocolo JSON `{t:"d"}`, `{t:"resize"}`,
+      `{t:"exit",code}`, `{t:"err"}` (o `ping` é ignorado, como no Python).
+      Handshake sem sessão/origem errada → 403, igual ao
+      `websocket.close(4401)` antes do `accept()` do Starlette (aplicado
+      também ao `/ws/metrics`, que antes devolvia 401).
+- [ ] Mídias LTO/CD-DVD (beta)
+- [ ] TLS nativo (rustls)
 
 ### Validação da Fase 3b(1) (05/12/2026)
 
@@ -151,6 +162,32 @@ Medido nesta máquina (mesma carga, amostrador a 1 s + processos):
   varredor de 60 s (o Python apaga no fim da resposta — invisível ao
   usuário).
 
+### Validação da Fase 3c (08/12/2026)
+
+- **cargo test**: 75/75 — novos testes do terminal: escolha de shell
+  (passwd → /bin/bash → /bin/sh), overrides de ambiente idênticos ao Python,
+  clamp de resize, lookup de usuário, cadeado de escrita × fechamento e
+  **E2E real de PTY** (sobe `/bin/sh`, escreve `echo MARCADOR…`/`exit 7`,
+  confere a saída e o código de saída; pula em ambientes sem root).
+- **E2E no WebSocket** (root, shell de login): `resize` + `echo` + `exit 3`
+  produzem a saída do shell e `{t:"exit","code":3}`; usuário inexistente
+  devolve exatamente `Usuário 'dev' não encontrado.` nos dois backends;
+  handshake sem sessão → 403 nos dois (o Rust devolvia 401).
+- **Paridade Python ↔ Rust**: **100/100 checagens**. Nova seção `terminal` com
+  um cliente WebSocket em stdlib (sem dependência extra) valida o contrato:
+  handshake 101 com sessão, mesma mensagem `err` para usuário inexistente e
+  403 sem sessão. O seed de energia agora grava também `energy_current.json`
+  (balde da hora corrente), para os dois backends abrirem o dia atual de forma
+  idêntica; sem ele, a primeira integração ao vivo substitui o balde semeado
+  em um backend antes do outro (quirk do Python) e dias/totais divergem
+  conforme o instante da consulta.
+- **Segurança**: o PTY roda como o usuário da sessão (o painel é root e faz
+  `setgroups`/`setgid`/`setuid` no filho); entre `fork` e `execve` só usamos
+  chamadas async-signal-safe com ponteiros pré-calculados (nenhuma alocação
+  no filho), o padrão seguro em processo multithread. Um cadeado ordena
+  escrita/redimensionamento × fechamento do mestre, para não escrever num fd
+  já fechado e reutilizado por outra thread depois do EOF.
+
 ### Fase 4 — paridade e entrega
 
 - [ ] Paridade de testes com `tests/` do Python
@@ -180,9 +217,10 @@ PANEL_DEV_AUTH=usuario:senha PANEL_PORT=9443 PANEL_HOST=127.0.0.1 \
 # abre http://127.0.0.1:9443 — o mesmo frontend, agora servido pelo Rust
 ```
 
-Testes: `cargo test` (19 testes) e paridade contra o backend Python:
-`python3 rust/tests/paridade.py` (19 checagens; exige o venv do Python em
-`PANEL_PYTHON`, padrão `/tmp/opencode/cobaltdeck-venv/bin/python`).
+Testes: `cargo test` da suíte atual e paridade contra o backend Python com
+`python3 rust/tests/paridade.py` (exige o venv do Python em `PANEL_PYTHON`,
+padrão `/tmp/opencode/cobaltdeck-venv/bin/python`). A contagem de checagens
+cresce a cada fase — hoje são 100 (95 anteriores + 5 de terminal).
 
 ## Resultado da validação da Fase 1 (03/12/2026)
 

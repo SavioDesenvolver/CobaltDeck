@@ -17,6 +17,7 @@ mod netproc;
 mod procs;
 mod routes;
 mod settings;
+mod terminal;
 mod transfers;
 mod update;
 mod ws;

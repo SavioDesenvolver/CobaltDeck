@@ -2,7 +2,7 @@
 //!
 //! Fase 1 cobre: login/me, system, processes, settings/preferences, energia e
 //! /ws/metrics. Fase 2: discos, IPMI. Fase 3: arquivos, montagens,
-//! transferências, terminal PTY, mídias.
+//! transferências e terminal PTY (mídias e TLS pendentes).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -100,6 +100,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/update/check", post(crate::update::update_check))
         .route("/api/update/apply", post(crate::update::update_apply))
         .route("/ws/metrics", get(ws_metrics))
+        .route("/ws/terminal", get(ws_terminal))
         .route(
             "/api/{*rest}",
             get(api_not_found).post(api_not_found).put(api_not_found).delete(api_not_found),
@@ -931,6 +932,14 @@ async fn ws_metrics(
     upgrade: WebSocketUpgrade,
 ) -> Response {
     ws::metrics_socket(state, headers, upgrade).await
+}
+
+async fn ws_terminal(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    ws::terminal_socket(state, headers, upgrade).await
 }
 
 /// Endpoints ainda não migrados: JSON 404 (o fallback estático devolveria HTML).
