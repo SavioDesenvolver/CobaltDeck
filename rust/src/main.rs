@@ -12,6 +12,7 @@ mod energy;
 mod files;
 mod ipmi;
 mod metrics;
+mod mounts;
 mod netproc;
 mod procs;
 mod routes;
@@ -51,6 +52,13 @@ fn static_dir() -> PathBuf {
     std::env::var("PANEL_STATIC_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../static"))
+}
+
+/// Raiz das montagens SMB (`PANEL_MOUNT_ROOT`, padrão /mnt/painel).
+fn mount_root() -> PathBuf {
+    std::env::var("PANEL_MOUNT_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/mnt/painel"))
 }
 
 const CSP: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; \
@@ -128,7 +136,8 @@ async fn main() {
     let ipmi = ipmi::IpmiService::new(&data);
     let disks_svc = disks::InventoryService::new();
     let netproc = Arc::new(netproc::NetworkProcessMonitor::new());
-    let transfers = Arc::new(transfers::TransferManager::new(&data));
+    let mounts = Arc::new(mounts::MountManager::new(&data, &mount_root()));
+    let transfers = Arc::new(transfers::TransferManager::new(&data, mounts.clone()));
     let updater = Arc::new(update::UpdateManager::new(&data));
 
     let state: routes::SharedState = Arc::new(routes::AppState {
@@ -143,6 +152,7 @@ async fn main() {
         netproc,
         transfers,
         updater,
+        mounts,
         procs: sampler.procs.clone(),
     });
 

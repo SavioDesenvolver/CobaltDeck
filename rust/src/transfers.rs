@@ -1,6 +1,7 @@
 //! Transferências em segundo plano no servidor — port de `app/transfers.py`
-//! (parte local: local↔local — cobre também caminhos SMB montados; as
-//! ramificações FTP entram com o MountManager na fase 3b).
+//! (local↔local — cobre também caminhos SMB montados — e as ramificações FTP
+//! via MountManager: FTP→local, local→FTP e FTP↔FTP; cada operação FTP abre e
+//! fecha a própria conexão, como o `open_ftp` do Python).
 //!
 //! Mesmas mensagens de erro, mesmo formato de job (inclusive o `current_file`
 //! retido pelo "move instantâneo", como no Python) e a mesma persistência em
@@ -19,6 +20,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::files;
+use crate::mounts::{
+    is_ftp_path, join_ftp_uri, parse_ftp_uri, parse_list_line, parse_mlsd_line, FtpSessao,
+    MountManager,
+};
 
 const CHUNK: usize = 256 * 1024; // 256 KiB, como o Python
 const MAX_PERSISTIDOS: usize = 100; // página salva/lida do transfers.json
@@ -175,14 +180,16 @@ fn update_job(inner: &Arc<Mutex<Inner>>, id: &str, f: impl FnOnce(&mut Job), for
 }
 
 /// Gestor de transferências: fila com 2 workers, cancelamento cooperativo e
-/// persistência em `DATA_DIR/transfers.json`.
+/// persistência em `DATA_DIR/transfers.json`. O `mounts` é o mesmo
+/// `MountManager` do app (`TransferManager(mounts)` no Python).
 pub struct TransferManager {
     inner: Arc<Mutex<Inner>>,
     semaforo: Arc<tokio::sync::Semaphore>,
+    mounts: Arc<MountManager>,
 }
 
 impl TransferManager {
-    pub fn new(data_dir: &Path) -> Self {
+    pub fn new(data_dir: &Path, mounts: Arc<MountManager>) -> Self {
         let mut inner = Inner {
             jobs: HashMap::new(),
             cancels: HashMap::new(),
@@ -193,6 +200,7 @@ impl TransferManager {
         Self {
             inner: Arc::new(Mutex::new(inner)),
             semaforo: Arc::new(tokio::sync::Semaphore::new(WORKERS)),
+            mounts,
         }
     }
 
@@ -258,9 +266,10 @@ impl TransferManager {
         }
         let inner = self.inner.clone();
         let semaforo = self.semaforo.clone();
+        let mounts = self.mounts.clone();
         tokio::spawn(async move {
             let _perm = semaforo.acquire().await;
-            let _ = tokio::task::spawn_blocking(move || run_job(inner, job_id)).await;
+            let _ = tokio::task::spawn_blocking(move || run_job(inner, job_id, mounts)).await;
         });
         Ok(job.to_json())
     }
@@ -299,7 +308,7 @@ impl TransferManager {
 // --------------------------------------------------------------------------
 // Execução do job (thread bloqueante, como o worker do Python)
 // --------------------------------------------------------------------------
-fn run_job(inner: Arc<Mutex<Inner>>, id: String) {
+fn run_job(inner: Arc<Mutex<Inner>>, id: String, mounts: Arc<MountManager>) {
     let (sources, dst_dir, op, cancel) = {
         let g = trava(&inner);
         let Some(cancel) = g.cancels.get(&id).cloned() else { return };
@@ -315,7 +324,7 @@ fn run_job(inner: Arc<Mutex<Inner>>, id: String) {
         j.started_at = Some(agora());
     }, false);
 
-    match executar(&inner, &id, &op, &sources, &dst_dir, &cancel) {
+    match executar(&inner, &id, &op, &sources, &dst_dir, &cancel, &mounts) {
         Ok(()) => {}
         Err(XferError::Cancelled) => finalizar(&inner, &id, "cancelled", Some("Cancelada pelo usuário.".into()), |_| {}),
         Err(XferError::Msg(m)) => finalizar(&inner, &id, "error", Some(m), |_| {}),
@@ -341,6 +350,7 @@ fn executar(
     sources: &[String],
     dst_dir: &str,
     cancel: &Arc<AtomicBool>,
+    mounts: &MountManager,
 ) -> Result<(), XferError> {
     // 1. Atalho instantâneo: mover no mesmo sistema de arquivos local
     if op == "move"
@@ -352,8 +362,8 @@ fn executar(
         return Ok(());
     }
 
-    // 2. Planeja todos os arquivos (pastas recursivas)
-    let (plano, total_bytes) = montar_plano(sources, dst_dir, cancel)?;
+    // 2. Planeja todos os arquivos (pastas recursivas, local e FTP)
+    let (plano, total_bytes) = montar_plano(mounts, sources, dst_dir, cancel)?;
     update_job(inner, id, |j| {
         j.files_total = plano.len() as u64;
         j.bytes_total = total_bytes;
@@ -376,9 +386,10 @@ fn executar(
         let nome = item.nome.clone();
         update_job(inner, id, |j| j.current_file = nome, false);
         if item.tipo == "dir" {
-            garantir_dir(&item.dst)?;
+            garantir_dir(mounts, &item.dst)?;
         } else {
-            transferir_arquivo(&item.src, &item.dst, &mut prog)?;
+            let mut relata = |n: u64| prog.chunk(n);
+            transferir_arquivo(mounts, &item.src, &item.dst, cancel, &mut relata)?;
         }
         files_done += 1;
         let bytes_done = prog.bytes_done;
@@ -395,7 +406,7 @@ fn executar(
             if prog.cancel.load(Ordering::Relaxed) {
                 return Err(XferError::Cancelled);
             }
-            remover_origem(src)?;
+            remover_origem(mounts, src)?;
         }
     }
 
@@ -507,7 +518,15 @@ struct ItemPlano {
 }
 
 /// `_build_plan`: percorre as origens e lista todos os arquivos com tamanho.
-fn montar_plano(sources: &[String], dst_dir: &str, cancel: &Arc<AtomicBool>) -> Result<(Vec<ItemPlano>, u64), XferError> {
+/// Origens `ftp://` abrem UMA conexão por origem (`open_ftp`) e caminham a
+/// árvore remota com `_walk_ftp`; o check "pasta para dentro dela mesma" só
+/// vale local↔local, como no Python.
+fn montar_plano(
+    mounts: &MountManager,
+    sources: &[String],
+    dst_dir: &str,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(Vec<ItemPlano>, u64), XferError> {
     let mut plano: Vec<ItemPlano> = Vec::new();
     let mut total: u64 = 0;
     for src in sources {
@@ -516,8 +535,15 @@ fn montar_plano(sources: &[String], dst_dir: &str, cancel: &Arc<AtomicBool>) -> 
         }
         let nome = files::validate_entry_name(&basename(src)).map_err(XferError::Msg)?;
         let destino = junta(dst_dir, &nome);
-        // (ramo FTP do Python chega com o MountManager — caminhos ftp:// não
-        // existem até lá: POST /api/files/mounts ainda não está migrado)
+        if is_ftp_path(src) {
+            // Ramo FTP: uma conexão por origem; quit roda mesmo em erro (finally)
+            let (mount_id, remote) = parse_ftp_uri(src).map_err(XferError::Msg)?;
+            let mut ftp = mounts.open_ftp(&mount_id).map_err(XferError::Msg)?;
+            let t_bytes = walk_ftp(&mut ftp, &mount_id, &remote, &destino, &mut plano, cancel);
+            ftp.quit();
+            total += t_bytes?;
+            continue;
+        }
         let sp = resolve_lax(src);
         let sp_p = Path::new(&sp);
         if !sp_p.exists() {
@@ -542,6 +568,96 @@ fn montar_plano(sources: &[String], dst_dir: &str, cancel: &Arc<AtomicBool>) -> 
         }
     }
     Ok((plano, total))
+}
+
+/// `posixpath.basename(remote.rstrip("/")) or "raiz"` sobre o caminho remoto.
+fn basename_remota(remote: &str) -> String {
+    let ultimo = remote.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    if ultimo.is_empty() { "raiz".into() } else { ultimo.into() }
+}
+
+/// `posixpath.join(remote, nome)` para os casos usados aqui (nome sem barra).
+fn junta_remota(remote: &str, nome: &str) -> String {
+    if remote.ends_with('/') {
+        format!("{remote}{nome}")
+    } else {
+        format!("{remote}/{nome}")
+    }
+}
+
+/// `_walk_ftp`: caminha a árvore remota planejando dirs/files; devolve a soma
+/// dos tamanhos. Detecção de diretório via `cwd(remote)` com volta ao `pwd`
+/// original (o Python captura `error_perm` no cwd; o suppaftp unifica os
+/// erros em `Err(String)` — qualquer falha trata como "não é diretório" e a
+/// origem falha depois, no size/retr, com a mensagem do servidor).
+fn walk_ftp(
+    ftp: &mut FtpSessao,
+    mount_id: &str,
+    remote: &str,
+    dst: &str,
+    plano: &mut Vec<ItemPlano>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<u64, XferError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(XferError::Cancelled);
+    }
+    // Tenta saber se é diretório via cwd
+    let cur = ftp.pwd().map_err(XferError::Msg)?;
+    let eh_dir = ftp.cwd(remote).is_ok();
+    let _ = ftp.cwd(&cur); // finally: volta ao pwd original
+
+    let nome = basename_remota(remote);
+    if !eh_dir {
+        // try: ftp.size(remote) except Exception: 0
+        let sz = ftp.size(remote).unwrap_or(0);
+        plano.push(ItemPlano {
+            tipo: "file",
+            src: join_ftp_uri(mount_id, remote),
+            dst: dst.to_string(),
+            nome,
+        });
+        return Ok(sz);
+    }
+
+    plano.push(ItemPlano { tipo: "dir", src: String::new(), dst: dst.to_string(), nome });
+    let mut total = 0u64;
+    let mut filhos: Vec<(String, bool, u64)> = Vec::new(); // (nome, é-dir, tamanho)
+    match ftp.mlsd(Some(remote)) {
+        Ok(linhas) => {
+            for linha in &linhas {
+                // parse_mlsd_line já descarta nomes vazios, "." e ".."
+                if let Some(e) = parse_mlsd_line(linha) {
+                    filhos.push((e.name, e.is_dir, e.size));
+                }
+            }
+        }
+        Err(_) => {
+            // fallback LIST (o Python faz cwd(remote) + retrlines("LIST");
+            // no suppaftp `list(Some(remote))` lista o caminho direto)
+            let linhas = ftp.list(Some(remote)).map_err(XferError::Msg)?;
+            for linha in &linhas {
+                if let Some(e) = parse_list_line(linha) {
+                    filhos.push((e.name, e.is_dir, e.size));
+                }
+            }
+        }
+    }
+    for (cname, cdir, csz) in filhos {
+        let c_remote = junta_remota(remote, &cname);
+        let c_dst = junta(dst, &cname);
+        if cdir {
+            total += walk_ftp(ftp, mount_id, &c_remote, &c_dst, plano, cancel)?;
+        } else {
+            total += csz;
+            plano.push(ItemPlano {
+                tipo: "file",
+                src: join_ftp_uri(mount_id, &c_remote),
+                dst: c_dst,
+                nome: cname,
+            });
+        }
+    }
+    Ok(total)
 }
 
 /// `os.walk` (topdown): por diretório visitado planeja sorted(dirs) e depois
@@ -590,30 +706,147 @@ fn caminhar_local(raiz: &Path, destino_raiz: &str, plano: &mut Vec<ItemPlano>, c
     Ok(total)
 }
 
-fn garantir_dir(dst: &str) -> Result<(), XferError> {
-    fs::create_dir_all(dst).map_err(|e| XferError::Msg(files::py_os_error(&e, Some(Path::new(dst)))))
+fn garantir_dir(mounts: &MountManager, dst: &str) -> Result<(), XferError> {
+    if !is_ftp_path(dst) {
+        return fs::create_dir_all(dst).map_err(|e| XferError::Msg(files::py_os_error(&e, Some(Path::new(dst)))));
+    }
+    // `_ensure_dir` FTP: mkd por segmento, ignorando error_perm (já existe).
+    let (mount_id, remote) = parse_ftp_uri(dst).map_err(XferError::Msg)?;
+    let mut ftp = mounts.open_ftp(&mount_id).map_err(XferError::Msg)?;
+    let mut cur = String::new();
+    for seg in remote.split('/').filter(|p| !p.is_empty()) {
+        cur = format!("{cur}/{seg}");
+        let _ = ftp.mkdir(&cur); // error_perm ignorado, como no Python
+    }
+    ftp.quit();
+    Ok(())
 }
 
-/// Cópia local→local em chunks de 256 KiB com `copystat` no final.
-fn transferir_arquivo(src: &str, dst: &str, prog: &mut Progresso) -> Result<(), XferError> {
-    let sp = Path::new(src);
-    let dp = Path::new(dst);
-    if let Some(pai) = dp.parent() {
-        fs::create_dir_all(pai).map_err(|e| XferError::Msg(files::py_os_error(&e, Some(pai))))?;
-    }
-    let mut rfh = fs::File::open(sp).map_err(|e| XferError::Msg(files::py_os_error(&e, Some(sp))))?;
-    let mut wfh = fs::File::create(dp).map_err(|e| XferError::Msg(files::py_os_error(&e, Some(dp))))?;
-    let mut buf = vec![0u8; CHUNK];
-    loop {
-        let n = rfh.read(&mut buf).map_err(|e| XferError::Msg(files::py_os_error(&e, Some(sp))))?;
-        if n == 0 {
-            break;
+/// `_transfer_file`: os 4 modos — local→local (copystat no fim), local→FTP
+/// (STOR com progresso por bloco), FTP→local (RETR com progresso por bloco) e
+/// FTP↔FTP (temp local no meio, com o progresso dividido n//2 na ida e
+/// n - n//2 na volta, literalmente como no Python). `relata(n)` é o
+/// `on_chunk(n)` do Python — cada modo decide o quanto reporta.
+fn transferir_arquivo(
+    mounts: &MountManager,
+    src: &str,
+    dst: &str,
+    cancel: &Arc<AtomicBool>,
+    relata: &mut dyn FnMut(u64) -> Result<(), XferError>,
+) -> Result<(), XferError> {
+    let src_ftp = is_ftp_path(src);
+    let dst_ftp = is_ftp_path(dst);
+
+    if !src_ftp && !dst_ftp {
+        let sp = Path::new(src);
+        let dp = Path::new(dst);
+        if let Some(pai) = dp.parent() {
+            fs::create_dir_all(pai).map_err(|e| XferError::Msg(files::py_os_error(&e, Some(pai))))?;
         }
-        wfh.write_all(&buf[..n]).map_err(|e| XferError::Msg(files::py_os_error(&e, Some(dp))))?;
-        prog.chunk(n as u64)?;
+        let mut rfh = fs::File::open(sp).map_err(|e| XferError::Msg(files::py_os_error(&e, Some(sp))))?;
+        let mut wfh = fs::File::create(dp).map_err(|e| XferError::Msg(files::py_os_error(&e, Some(dp))))?;
+        let mut buf = vec![0u8; CHUNK];
+        loop {
+            let n = rfh.read(&mut buf).map_err(|e| XferError::Msg(files::py_os_error(&e, Some(sp))))?;
+            if n == 0 {
+                break;
+            }
+            wfh.write_all(&buf[..n]).map_err(|e| XferError::Msg(files::py_os_error(&e, Some(dp))))?;
+            relata(n as u64)?;
+        }
+        copystat(sp, dp);
+        return Ok(());
     }
-    copystat(sp, dp);
-    Ok(())
+
+    if !src_ftp && dst_ftp {
+        // STOR: _ProgressReader envolve o arquivo com on_chunk por bloco lido.
+        let (mount_id, remote) = parse_ftp_uri(dst).map_err(XferError::Msg)?;
+        let mut ftp = mounts.open_ftp(&mount_id).map_err(XferError::Msg)?;
+        let mut rfh = fs::File::open(src).map_err(|e| XferError::Msg(files::py_os_error(&e, Some(Path::new(src)))))?;
+        let resultado =
+            ftp.stor(&remote, &mut rfh, CHUNK, |chunk| cancelavel(relata(chunk.len() as u64)));
+        ftp.quit();
+        return ftp_resultado(resultado, cancel);
+    }
+
+    if src_ftp && !dst_ftp {
+        // RETR: callback escreve o bloco e reporta o progresso.
+        let (mount_id, remote) = parse_ftp_uri(src).map_err(XferError::Msg)?;
+        let dp = Path::new(dst);
+        if let Some(pai) = dp.parent() {
+            fs::create_dir_all(pai).map_err(|e| XferError::Msg(files::py_os_error(&e, Some(pai))))?;
+        }
+        let mut ftp = mounts.open_ftp(&mount_id).map_err(XferError::Msg)?;
+        let resultado = (|| -> Result<(), XferError> {
+            let mut wfh = fs::File::create(dp).map_err(|e| XferError::Msg(files::py_os_error(&e, Some(dp))))?;
+            ftp.retr(&remote, CHUNK, |chunk| {
+                if let Err(e) = wfh.write_all(chunk) {
+                    return Err(std::io::Error::other(files::py_os_error(&e, Some(dp))));
+                }
+                cancelavel(relata(chunk.len() as u64))
+            })
+            .map_err(XferError::Msg)?;
+            Ok(())
+        })();
+        ftp.quit();
+        return if resultado.is_err() && cancel.load(Ordering::Relaxed) {
+            Err(XferError::Cancelled)
+        } else {
+            resultado
+        };
+    }
+
+    // FTP ↔ FTP: baixa para temp local em chunks e re-envia. O Python divide
+    // o progresso: ida reporta n//2, volta reporta n - n//2.
+    let tmp_p = std::env::temp_dir().join(format!(
+        "painel-xfer-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0)
+    ));
+    let resultado = (|| -> Result<(), XferError> {
+        let (mount_id, remote) = parse_ftp_uri(src).map_err(XferError::Msg)?;
+        let mut ftp = mounts.open_ftp(&mount_id).map_err(XferError::Msg)?;
+        let ida = ftp.retr(&remote, CHUNK, |chunk| cancelavel(relata((chunk.len() as u64) / 2)));
+        ftp.quit();
+        if ida.is_err() && cancel.load(Ordering::Relaxed) {
+            return Err(XferError::Cancelled);
+        }
+        ida.map_err(XferError::Msg)?;
+        // volta: `lambda n: on_chunk(n - n // 2)` — o n da volta é o tamanho
+        // do bloco lido do temp (pode diferir do da ida)
+        transferir_arquivo(mounts, &tmp_p.display().to_string(), dst, cancel, &mut |n| {
+            relata(n - n / 2)
+        })
+    })();
+    let _ = fs::remove_file(&tmp_p);
+    resultado
+}
+
+/// Converte o `on_chunk` do job (XferError) no io::Error que as callbacks do
+/// suppaftp exigem — o cancelamento é detectado depois pela flag.
+fn cancelavel(r: Result<(), XferError>) -> Result<(), std::io::Error> {
+    r.map_err(|e| {
+        std::io::Error::other(match e {
+            XferError::Cancelled => "cobaltdeck-cancelled".to_string(),
+            XferError::Msg(m) => m,
+        })
+    })
+}
+
+/// Erro de operação FTP: se o cancelamento foi o motivo, preserva o status
+/// "cancelled" do job (paridade com o CancelledError que atravessa o
+/// storbinary/retrbinary do Python).
+fn ftp_resultado(r: Result<u64, String>, cancel: &Arc<AtomicBool>) -> Result<(), XferError> {
+    match r {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            if cancel.load(Ordering::Relaxed) {
+                Err(XferError::Cancelled)
+            } else {
+                Err(XferError::Msg(e))
+            }
+        }
+    }
 }
 
 /// `shutil.copystat`: mode + atime/mtime (falhas ignoradas).
@@ -630,8 +863,17 @@ fn copystat(src: &Path, dst: &Path) {
     }
 }
 
-/// `_remove_source`: pasta real → rmtree; arquivo/symlink → unlink; ausente → ok.
-fn remover_origem(src: &str) -> Result<(), XferError> {
+/// `_remove_source`: pasta real → rmtree; arquivo/symlink → unlink; ausente →
+/// ok. Origem FTP → `_ftp_rm_recursive` (tenta DELE; diretório: filhos via
+/// MLSD→LIST, recursão, RMD).
+fn remover_origem(mounts: &MountManager, src: &str) -> Result<(), XferError> {
+    if is_ftp_path(src) {
+        let (mount_id, remote) = parse_ftp_uri(src).map_err(XferError::Msg)?;
+        let mut ftp = mounts.open_ftp(&mount_id).map_err(XferError::Msg)?;
+        let resultado = ftp_rm_recursivo(&mut ftp, &remote);
+        ftp.quit();
+        return resultado.map_err(XferError::Msg);
+    }
     let sp = Path::new(src);
     let meta = match sp.symlink_metadata() {
         Ok(m) => m,
@@ -642,6 +884,45 @@ fn remover_origem(src: &str) -> Result<(), XferError> {
     } else {
         fs::remove_file(sp).map_err(|e| XferError::Msg(files::py_os_error(&e, Some(sp))))
     }
+}
+
+/// `_ftp_rm_recursive` (de app/files.py): tenta DELE; em erro (é diretório)
+/// lista os filhos (MLSD → fallback LIST), remove cada filho recursivamente
+/// e por fim RMD.
+fn ftp_rm_recursivo(ftp: &mut FtpSessao, remote: &str) -> Result<(), String> {
+    if ftp.rm(remote).is_ok() {
+        return Ok(());
+    }
+    let mut itens: Vec<(String, bool)> = Vec::new();
+    match ftp.mlsd(Some(remote)) {
+        Ok(linhas) => {
+            for linha in &linhas {
+                if let Some(e) = parse_mlsd_line(linha) {
+                    itens.push((e.name, e.is_dir));
+                }
+            }
+        }
+        Err(_) => {
+            for linha in ftp.list(Some(remote)).map_err(|e| e.to_string())? {
+                if let Some(l) = parse_list_line(&linha) {
+                    itens.push((l.name, l.is_dir));
+                }
+            }
+        }
+    }
+    for (nome, eh_dir) in itens {
+        let filho = if remote.ends_with('/') {
+            format!("{remote}{nome}")
+        } else {
+            format!("{remote}/{nome}")
+        };
+        if eh_dir {
+            ftp_rm_recursivo(ftp, &filho)?;
+        } else {
+            ftp.rm(&filho)?;
+        }
+    }
+    ftp.rmdir(remote)
 }
 
 // --------------------------------------------------------------------------
@@ -686,7 +967,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn validacoes_do_enqueue_igual_ao_python() {
         let base = dir_teste("valida");
-        let tm = TransferManager::new(&base);
+        let mounts = std::sync::Arc::new(crate::mounts::MountManager::new(&base, Path::new("/mnt/painel")));
+        let tm = TransferManager::new(&base, mounts);
         assert_eq!(
             tm.enqueue("apagar", vec!["/x".into()], "/tmp", "dev"),
             Err("Operação inválida: use 'copy' ou 'move'.".into())
@@ -713,7 +995,8 @@ mod tests {
         let dst = base.join("destino");
         semeia(&src);
         fs::create_dir_all(&dst).unwrap();
-        let tm = TransferManager::new(&base);
+        let mounts = std::sync::Arc::new(crate::mounts::MountManager::new(&base, Path::new("/mnt/painel")));
+        let tm = TransferManager::new(&base, mounts);
         let job = tm.enqueue("copy", vec![src.display().to_string()], &dst.display().to_string(), "dev").unwrap();
         let id = job["id"].as_str().unwrap().to_string();
         assert_eq!(job["status"], json!("queued"));
@@ -743,7 +1026,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn move_instantaneo_e_erros_do_worker() {
         let base = dir_teste("move");
-        let tm = TransferManager::new(&base);
+        let mounts = std::sync::Arc::new(crate::mounts::MountManager::new(&base, Path::new("/mnt/painel")));
+        let tm = TransferManager::new(&base, mounts);
 
         // 1. move instantâneo: rename no mesmo fs, current_file retido
         let src = base.join("origem-mov");
@@ -790,7 +1074,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancelamento_e_limpeza() {
         let base = dir_teste("cancela");
-        let tm = Arc::new(TransferManager::new(&base));
+        let mounts = std::sync::Arc::new(crate::mounts::MountManager::new(&base, Path::new("/mnt/painel")));
+        let tm = Arc::new(TransferManager::new(&base, mounts));
         // arquivo grande (esparso): a cópia dura o bastante para o cancel cair
         let src = base.join("grande");
         fs::create_dir_all(&src).unwrap();
@@ -825,7 +1110,8 @@ mod tests {
             "started_at": 1.0, "finished_at": null, "error": null
         });
         fs::write(base.join("transfers.json"), serde_json::to_string_pretty(&vec![job.clone()]).unwrap()).unwrap();
-        let tm = TransferManager::new(&base);
+        let mounts = std::sync::Arc::new(crate::mounts::MountManager::new(&base, Path::new("/mnt/painel")));
+        let tm = TransferManager::new(&base, mounts);
         let jobs = tm.list_jobs();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0]["status"], json!("error"));
@@ -837,7 +1123,8 @@ mod tests {
         job["status"] = json!("done");
         job["finished_at"] = json!(2.0);
         fs::write(base2.join("transfers.json"), serde_json::to_string_pretty(&vec![job]).unwrap()).unwrap();
-        let tm2 = TransferManager::new(&base2);
+        let mounts2 = std::sync::Arc::new(crate::mounts::MountManager::new(&base2, Path::new("/mnt/painel")));
+        let tm2 = TransferManager::new(&base2, mounts2);
         assert_eq!(tm2.list_jobs()[0]["status"], json!("done"));
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&base2);
@@ -863,7 +1150,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         perm.set_mode(0o500);
         fs::set_permissions(&protegida, perm).unwrap();
-        let out = files::delete_entry(&protegida.join("sub").display().to_string());
+        let out = files::delete_entry(&protegida.join("sub").display().to_string(), &MountManager::new(&base, Path::new("/mnt/painel")));
         assert!(
             out["error"].as_str().unwrap_or("").starts_with("[Errno 13] Permission denied: '"),
             "out: {out}"

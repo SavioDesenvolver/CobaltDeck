@@ -19,10 +19,12 @@ import json
 import math
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -295,6 +297,194 @@ def secao_transfers(porta: int, cookie: str) -> dict:
     return r
 
 
+# --------------------------------------------------------------------------
+# 10f. Montagens FTP: mini servidor FTP de teste + mesma sequência nos dois
+# --------------------------------------------------------------------------
+FTP_RAIZ = "/tmp/opencode/paridade-ftp-raiz"        # raiz do servidor FTP
+FTP_DESTINO = "/tmp/opencode/paridade-ftp-destino"  # dst do copy ftp → local
+FTP_ORIGEM = "/tmp/opencode/paridade-ftp-origem"    # src do copy local → ftp
+FTP_ARQUIVO = "relatorio.txt"
+FTP_RENOMEADO = "relatorio-v2.txt"
+FTP_BINARIO = "dados.bin"
+FTP_CONTEUDO = "Relatório CobaltDeck — paridade FTP\nacentuação: ção, ãõ, ü\n".encode("utf-8")
+FTP_CONTEUDO_BIN = bytes(range(256)) * 257  # 65_792 bytes determinísticos
+FTP_CAMPOS = (
+    "mount_create", "mounts_list", "list_vazia", "mkdir", "upload", "list_docs",
+    "download", "view", "rename", "delete_arq", "delete_docs",
+    "xfer_ftp_para_local_job", "xfer_ftp_para_local_arvore",
+    "xfer_local_para_ftp_job", "xfer_local_para_ftp_list",
+    "xfer_local_para_ftp_bytes", "mount_delete",
+)
+
+
+def _nub_uri(obj, mount_id: str):
+    """Troca o id do mount (que pode sufixar -2/-3) por <id> em strings aninhadas."""
+    if isinstance(obj, dict):
+        return {k: _nub_uri(v, mount_id) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_nub_uri(x, mount_id) for x in obj]
+    if isinstance(obj, str) and mount_id:
+        return obj.replace(mount_id, "<id>")
+    return obj
+
+
+def _nub_mount(m, mount_id: str):
+    """Mount sem o campo id (o path já carrega o id — normalizado por _nub_uri)."""
+    if not isinstance(m, dict):
+        return m
+    return _nub_uri({k: v for k, v in m.items() if k != "id"}, mount_id)
+
+
+def _arvore_simples(raiz: str) -> dict:
+    """Tipo + tamanho + md5 (sem mtime/mode: cópias via FTP não preservam carimbos)."""
+    import hashlib
+    out: dict = {}
+    for r, dirs, files in os.walk(raiz):
+        for nome in dirs:
+            out[os.path.relpath(os.path.join(r, nome), raiz)] = ["dir"]
+        for nome in files:
+            p = os.path.join(r, nome)
+            with open(p, "rb") as f:
+                out[os.path.relpath(p, raiz)] = ["file", os.path.getsize(p),
+                                                 hashlib.md5(f.read()).hexdigest()]
+    return out
+
+
+def _porta_livre() -> int:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    porta = s.getsockname()[1]
+    s.close()
+    return porta
+
+
+def _espera_ftp(porta: int, timeout: float = 8.0) -> bool:
+    """Aguarda o banner 220 do mini servidor FTP de teste."""
+    fim = time.time() + timeout
+    while time.time() < fim:
+        try:
+            with socket.create_connection(("127.0.0.1", porta), timeout=1.5) as s:
+                s.settimeout(1.5)
+                if s.recv(128).startswith(b"220"):
+                    return True
+        except OSError:
+            time.sleep(0.15)
+    return False
+
+
+def secao_ftp(porta: int, cookie: str, ftp_porta: int) -> dict:
+    """Mesma sequência de operações sobre um mount FTP; devolve respostas normalizadas."""
+    r: dict = {campo: None for campo in FTP_CAMPOS}
+    q = urllib.parse.quote
+
+    def espera_terminal(jid: str, timeout: float = 30.0):
+        if not jid:
+            return None
+        fim = time.time() + timeout
+        while time.time() < fim:
+            _, data = req(porta, "/api/transfers", cookie)
+            for j in data.get("jobs", []):
+                if j.get("id") == jid and j.get("status") in ("done", "error", "cancelled"):
+                    return j
+            time.sleep(0.08)
+        return None
+
+    # a. cria o mount FTP (o id real vem da resposta — pode ganhar sufixo -2/-3)
+    st_c, r_c = req(porta, "/api/files/mounts", cookie, "POST",
+                    {"kind": "ftp", "name": "Paridade FTP", "host": "127.0.0.1",
+                     "port": ftp_porta, "username": "teste", "password": "teste",
+                     "base_path": "/"})
+    mount = r_c.get("mount") if isinstance(r_c, dict) else None
+    mount_id = (mount or {}).get("id") or ""
+
+    def uri(caminho: str = "/") -> str:
+        return f"ftp://{mount_id}{caminho}"
+
+    r["mount_create"] = [st_c, _nub_mount(mount, mount_id)]
+    try:
+        # b. o mount aparece na listagem com mounted=True
+        st_l, r_l = req(porta, "/api/files/mounts", cookie)
+        teste = next((m for m in r_l.get("mounts", []) if m.get("id") == mount_id), None)
+        r["mounts_list"] = [st_l, _nub_mount(teste, mount_id)]
+
+        # c. listagem vazia da raiz remota
+        st_li, r_li = req(porta, f"/api/files/list?path={q(uri('/'))}", cookie)
+        r["list_vazia"] = [st_li, _nub_uri(sem_volatile(r_li), mount_id)]
+
+        # d. mkdir remoto
+        st_d, r_d = req(porta, "/api/files/mkdir", cookie, "POST", {"path": uri("/"), "name": "docs"})
+        r["mkdir"] = [st_d, _nub_uri(r_d, mount_id)]
+
+        # e. upload remoto (multipart)
+        st_u, body_u, _ = req_multipart(porta, f"/api/files/upload?path={q(uri('/docs'))}",
+                                        cookie, FTP_ARQUIVO, FTP_CONTEUDO)
+        try:
+            body_u = json.loads(body_u.decode())
+        except Exception:
+            pass
+        r["upload"] = [st_u, _nub_uri(body_u, mount_id)]
+
+        # f. listagem de /docs
+        st_f, r_f = req(porta, f"/api/files/list?path={q(uri('/docs'))}", cookie)
+        r["list_docs"] = [st_f, _nub_uri(sem_volatile(r_f), mount_id)]
+
+        # g. download e view do arquivo remoto
+        st_dl, dl, hdrs = req_raw(porta, f"/api/files/download?path={q(uri(f'/docs/{FTP_ARQUIVO}'))}", cookie)
+        r["download"] = [st_dl, dl, hdrs.get("Content-Disposition", ""), hdrs.get("Content-Type", "")]
+        st_v, vw, vhdrs = req_raw(porta, f"/api/files/view?path={q(uri(f'/docs/{FTP_ARQUIVO}'))}", cookie)
+        r["view"] = [st_v, vw, vhdrs.get("Content-Disposition", ""), vhdrs.get("Content-Type", "")]
+
+        # h. rename remoto
+        st_h, r_h = req(porta, "/api/files/rename", cookie, "POST",
+                        {"path": uri(f"/docs/{FTP_ARQUIVO}"), "new_name": FTP_RENOMEADO})
+        r["rename"] = [st_h, _nub_uri(r_h, mount_id)]
+
+        # i. delete do arquivo e depois da pasta remota
+        st_da, r_da = req(porta, "/api/files/delete", cookie, "POST", {"path": uri(f"/docs/{FTP_RENOMEADO}")})
+        r["delete_arq"] = [st_da, r_da]
+        st_dd, r_dd = req(porta, "/api/files/delete", cookie, "POST", {"path": uri("/docs")})
+        r["delete_docs"] = [st_dd, r_dd]
+
+        # re-seed determinístico para as transferências (docs/ com um binário)
+        req(porta, "/api/files/mkdir", cookie, "POST", {"path": uri("/"), "name": "docs"})
+        req_multipart(porta, f"/api/files/upload?path={q(uri('/docs'))}",
+                      cookie, FTP_BINARIO, FTP_CONTEUDO_BIN)
+
+        # j. transferência FTP → local (copy recursiva da pasta docs)
+        shutil.rmtree(FTP_DESTINO, ignore_errors=True)
+        os.makedirs(FTP_DESTINO)
+        st_j, r_j = req(porta, "/api/transfers", cookie, "POST",
+                        {"op": "copy", "sources": [uri("/docs")], "dst_dir": FTP_DESTINO})
+        job_j = espera_terminal((r_j.get("job") or {}).get("id", ""))
+        r["xfer_ftp_para_local_job"] = _nub_uri(_nub_job(job_j), mount_id) if job_j else None
+        r["xfer_ftp_para_local_arvore"] = _arvore_simples(FTP_DESTINO)
+
+        # k. transferência local → FTP (copy da pasta de origem)
+        shutil.rmtree(FTP_ORIGEM, ignore_errors=True)
+        os.makedirs(f"{FTP_ORIGEM}/sub")
+        with open(f"{FTP_ORIGEM}/notas.txt", "wb") as f:
+            f.write(b"notas locais\n")
+        with open(f"{FTP_ORIGEM}/sub/blob.bin", "wb") as f:
+            f.write(FTP_CONTEUDO_BIN)
+        st_k, r_k = req(porta, "/api/transfers", cookie, "POST",
+                        {"op": "copy", "sources": [FTP_ORIGEM], "dst_dir": uri("/")})
+        job_k = espera_terminal((r_k.get("job") or {}).get("id", ""))
+        r["xfer_local_para_ftp_job"] = _nub_uri(_nub_job(job_k), mount_id) if job_k else None
+        st_kl, r_kl = req(porta, f"/api/files/list?path={q(uri('/paridade-ftp-origem/sub'))}", cookie)
+        r["xfer_local_para_ftp_list"] = [st_kl, _nub_uri(sem_volatile(r_kl), mount_id)]
+        st_kb, kb, _ = req_raw(porta, f"/api/files/download?path={q(uri('/paridade-ftp-origem/sub/blob.bin'))}", cookie)
+        import hashlib
+        r["xfer_local_para_ftp_bytes"] = [st_kb, hashlib.md5(kb).hexdigest()]
+
+        # l. remove o mount
+        st_del, r_del = req(porta, f"/api/files/mounts/{mount_id}", cookie, "DELETE")
+        r["mount_delete"] = [st_del, r_del]
+    finally:
+        if mount_id:  # limpeza à prova de falhas (não afeta a comparação)
+            req(porta, f"/api/files/mounts/{mount_id}", cookie, "DELETE")
+    return r
+
+
 def req(porta: int, path: str, cookie: str | None = None, method: str = "GET", body: dict | None = None):
     r = urllib.request.Request(f"http://127.0.0.1:{porta}{path}", method=method)
     if cookie:
@@ -530,6 +720,47 @@ def main() -> int:
             checar(f"transfers/{campo} idêntico", py_xf[campo] == rs_xf[campo],
                    f"\n  py={json.dumps(py_xf[campo], ensure_ascii=False, default=str)[:300]}"
                    f"\n  rs={json.dumps(rs_xf[campo], ensure_ascii=False, default=str)[:300]}")
+
+        # 10f. Montagens FTP: mini servidor FTP de teste + mesma sequência nos dois
+        ftp_porta = _porta_livre()
+        ftp_log = open("/tmp/opencode/paridade-ftp-servidor.log", "wb")
+        ftp_proc = subprocess.Popen(
+            [sys.executable, str(RAIZ / "rust" / "tests" / "ftp_servidor_teste.py"),
+             str(ftp_porta), FTP_RAIZ],
+            stdout=subprocess.DEVNULL, stderr=ftp_log,
+        )
+        try:
+            ftp_ok = _espera_ftp(ftp_porta)
+            shutil.rmtree(FTP_RAIZ, ignore_errors=True)
+            os.makedirs(FTP_RAIZ)
+            py_ftp = secao_ftp(PY_PORT, py_ck, ftp_porta)
+            shutil.rmtree(FTP_RAIZ, ignore_errors=True)
+            os.makedirs(FTP_RAIZ)
+            rs_ftp = secao_ftp(RS_PORT, rs_ck, ftp_porta)
+        finally:
+            ftp_proc.terminate()
+            try:
+                ftp_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                ftp_proc.kill()
+            ftp_log.close()
+            # salvaguarda: um backend sem suporte a ftp:// pode ter tratado o
+            # caminho como relativo e criado um diretório "ftp:" no cwd
+            shutil.rmtree(Path.cwd() / "ftp:", ignore_errors=True)
+        for campo in py_ftp:
+            checar(f"ftp/{campo} idêntico", py_ftp[campo] == rs_ftp[campo],
+                   f"\n  py={json.dumps(py_ftp[campo], ensure_ascii=False, default=str)[:300]}"
+                   f"\n  rs={json.dumps(rs_ftp[campo], ensure_ascii=False, default=str)[:300]}")
+        # checagens absolutas: comparações py==rs não detectam "os dois quebrados"
+        checar("ftp: mounts criados nos dois backends",
+               py_ftp["mount_create"][0] == 200 and rs_ftp["mount_create"][0] == 200,
+               f"py={py_ftp['mount_create'][0]} rs={rs_ftp['mount_create'][0]}"
+               + ("" if ftp_ok else " — servidor FTP de teste não subiu"))
+        checar("ftp: transferências done nos dois backends",
+               (py_ftp.get("xfer_ftp_para_local_job") or {}).get("status") == "done"
+               and (rs_ftp.get("xfer_ftp_para_local_job") or {}).get("status") == "done",
+               f"py={(py_ftp.get('xfer_ftp_para_local_job') or {}).get('status')} "
+               f"rs={(rs_ftp.get('xfer_ftp_para_local_job') or {}).get('status')}")
 
         # 11. rate-limit POR ÚLTIMO: 5 erros → 429 trava 127.0.0.1 nos dois
         import re as _re

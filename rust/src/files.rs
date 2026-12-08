@@ -1,8 +1,10 @@
-//! Gerenciador de arquivos local — port de `app/files.py` (parte local; o FTP
-//! entra junto com o MountManager na fase 3b).
+//! Gerenciador de arquivos — port de `app/files.py`: sistema de arquivos local
+//! (e montagens SMB/RAID) + FTP remoto via `crate::mounts::MountManager`.
 //!
 //! Mesmas mensagens de erro, mesma ordenação (pastas primeiro, nome.minúsculas)
-//! e mesmo formato de entrada para o frontend.
+//! e mesmo formato de entrada para o frontend. Nos caminhos `ftp://<id>/...`
+//! cada operação abre uma sessão própria (como o `open_ftp` do Python) e o
+//! mapeamento entrada→JSON é idêntico (`entrada_ftp_json`).
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CStr, CString};
@@ -11,6 +13,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Value};
+
+use crate::mounts::{
+    is_ftp_path, join_ftp_uri, parse_ftp_mlsd_time, parse_ftp_uri, parse_list_line, parse_mlsd_line,
+};
 
 const TEXT_EXTS: [&str; 32] = [
     ".txt", ".log", ".conf", ".cfg", ".ini", ".env", ".service", ".timer", ".socket",
@@ -204,7 +210,10 @@ fn stat_entry(p: &Path) -> Value {
     })
 }
 
-pub fn list_dir(path: &str) -> Value {
+pub fn list_dir(path: &str, mounts: &crate::mounts::MountManager) -> Value {
+    if is_ftp_path(path) {
+        return ftp_list_dir(path, mounts);
+    }
     let resolved = match fs::canonicalize(path) {
         Ok(p) => p,
         Err(exc) => {
@@ -242,11 +251,14 @@ pub fn list_dir(path: &str) -> Value {
     })
 }
 
-pub fn make_dir(path: &str, name: &str, user: &str) -> Value {
+pub fn make_dir(path: &str, name: &str, user: &str, mounts: &crate::mounts::MountManager) -> Value {
     let clean = match validate_entry_name(name) {
         Ok(c) => c,
         Err(msg) => return json!({ "error": msg }),
     };
+    if is_ftp_path(path) {
+        return ftp_mkdir(path, &clean, mounts);
+    }
     let target = Path::new(path).canonicalize().map(|p| p.join(&clean)).unwrap_or_else(|_| Path::new(path).join(&clean));
     // mode 0o755 com umask, como Path.mkdir(mode=0o755) do Python
     let c_target = match CString::new(target.as_os_str().to_string_lossy().as_bytes()) {
@@ -267,11 +279,14 @@ pub fn make_dir(path: &str, name: &str, user: &str) -> Value {
     }
 }
 
-pub fn rename_entry(path: &str, new_name: &str) -> Value {
+pub fn rename_entry(path: &str, new_name: &str, mounts: &crate::mounts::MountManager) -> Value {
     let clean = match validate_entry_name(new_name) {
         Ok(c) => c,
         Err(msg) => return json!({ "error": msg }),
     };
+    if is_ftp_path(path) {
+        return ftp_rename(path, &clean, mounts);
+    }
     let Ok(p) = Path::new(path).canonicalize() else {
         return json!({ "error": "Diretório não encontrado." });
     };
@@ -304,7 +319,10 @@ pub fn rmtree(path: &Path) -> std::io::Result<()> {
     }
 }
 
-pub fn delete_entry(path: &str) -> Value {
+pub fn delete_entry(path: &str, mounts: &crate::mounts::MountManager) -> Value {
+    if is_ftp_path(path) {
+        return ftp_delete(path, mounts);
+    }
     let Ok(p) = Path::new(path).canonicalize() else {
         return json!({ "error": "Diretório não encontrado." });
     };
@@ -317,8 +335,308 @@ pub fn delete_entry(path: &str) -> Value {
     }
 }
 
-/// `/api/files/places`: home, pools montadas e pontos de montagem de discos.
-pub fn places(home: &str, inventory: &Value) -> Value {
+// --------------------------------------------------------------------------
+// FTP remoto (via suppaftp/MountManager) — port das _ftp_* de app/files.py
+// --------------------------------------------------------------------------
+
+/// `posixpath.join(remote, name)`: junta com "/" sem duplicar barras.
+/// ("/a", "b") → "/a/b"; ("/", "b") → "/b"; ("", "b") → "b".
+fn join_remote(remote: &str, name: &str) -> String {
+    if remote.is_empty() {
+        return name.to_string();
+    }
+    if remote.ends_with('/') {
+        format!("{remote}{name}")
+    } else {
+        format!("{remote}/{name}")
+    }
+}
+
+/// `posixpath.dirname`: ("/a/b") → "/a"; ("/a") → "/"; ("a") → ""; ("") → "".
+fn posix_dirname(p: &str) -> String {
+    match p.rfind('/') {
+        Some(0) => "/".into(),
+        Some(i) => p[..i].to_string(),
+        None => String::new(),
+    }
+}
+
+/// Monta o JSON de uma entrada de listagem FTP — mesma forma exata do Python
+/// (`_ftp_list_dir`, MLSD e fallback LIST). `remote` já é o caminho remoto
+/// completo (posixpath.join(remote_dir, name)); `mtime` já vem parseado
+/// (None no LIST); `owner`/`group` vazios no MLSD. O mime NUNCA faz probe de
+/// `file` (probe_content=false; caminhos ftp:// não existem localmente).
+fn entrada_ftp_json(
+    name: &str,
+    remote: &str,
+    mount_id: &str,
+    is_dir: bool,
+    is_link: bool,
+    size: u64,
+    mtime: Option<f64>,
+    owner: &str,
+    group: &str,
+) -> Value {
+    let mime = if is_dir { String::new() } else { get_mime(name, false) };
+    json!({
+        "name": name,
+        "path": join_ftp_uri(mount_id, remote),
+        "is_dir": is_dir,
+        "is_link": is_link,
+        "size": if is_dir { 0 } else { size },
+        "mtime": mtime.map(Value::from).unwrap_or(Value::Null),
+        "owner": owner,
+        "group": group,
+        "mime": mime,
+        "viewable": !is_dir && is_viewable(&mime),
+    })
+}
+
+/// `_ftp_list_dir`: tenta MLSD; em erro de permissão (550 etc.) cai para LIST
+/// (`ftp.cwd` + `retrlines("LIST")` no Python ≙ `list(Some(remote))` no
+/// suppaftp). Erro de conexão do `open_ftp` vira `{"error": …, "entries": []}`.
+fn ftp_list_dir(uri: &str, mounts: &crate::mounts::MountManager) -> Value {
+    let (mount_id, remote) = match parse_ftp_uri(uri) {
+        Ok(v) => v,
+        Err(e) => return json!({ "error": e, "entries": [] }),
+    };
+    let mut ftp = match mounts.open_ftp(&mount_id) {
+        Ok(f) => f,
+        Err(e) => return json!({ "error": e, "entries": [] }),
+    };
+    let resultado = (|| -> Result<Value, String> {
+        let mut entries: Vec<Value> = Vec::new();
+        match ftp.mlsd(Some(&remote)) {
+            Ok(linhas) => {
+                for linha in &linhas {
+                    let Some(e) = parse_mlsd_line(linha) else { continue };
+                    let mtime = parse_ftp_mlsd_time(e.modify.as_deref().unwrap_or(""));
+                    entries.push(entrada_ftp_json(
+                        &e.name,
+                        &join_remote(&remote, &e.name),
+                        &mount_id,
+                        e.is_dir,
+                        false,
+                        e.size,
+                        mtime,
+                        "",
+                        "",
+                    ));
+                }
+            }
+            Err(_) => {
+                for linha in ftp.list(Some(&remote))? {
+                    let Some(l) = parse_list_line(&linha) else { continue };
+                    entries.push(entrada_ftp_json(
+                        &l.name,
+                        &join_remote(&remote, &l.name),
+                        &mount_id,
+                        l.is_dir,
+                        l.is_link,
+                        l.size,
+                        None,
+                        &l.owner,
+                        &l.group,
+                    ));
+                }
+            }
+        }
+        // pastas primeiro, depois nome.minúsculas (igual ao local)
+        entries.sort_by(|a, b| {
+            let da = a["is_dir"].as_bool().unwrap_or(false);
+            let db = b["is_dir"].as_bool().unwrap_or(false);
+            db.cmp(&da).then_with(|| {
+                let na = a["name"].as_str().unwrap_or("").to_lowercase();
+                let nb = b["name"].as_str().unwrap_or("").to_lowercase();
+                na.cmp(&nb)
+            })
+        });
+        // posixpath.dirname(remote.rstrip("/")) or "/"
+        let parent = if remote == "/" {
+            Value::Null
+        } else {
+            let pai = posix_dirname(remote.trim_end_matches('/'));
+            json!(join_ftp_uri(&mount_id, if pai.is_empty() { "/" } else { &pai }))
+        };
+        Ok(json!({
+            "path": join_ftp_uri(&mount_id, &remote),
+            "parent": parent,
+            "remote": true,
+            "entries": entries,
+        }))
+    })();
+    ftp.quit();
+    resultado.unwrap_or_else(|e| json!({ "error": e, "entries": [] }))
+}
+
+/// `_ftp_mkdir`: `ftp.mkd(posixpath.join(remote, name))`; o nome já vem
+/// validado pelo despacho em `make_dir`. Sessão fechada com quit nos dois casos.
+fn ftp_mkdir(uri: &str, name: &str, mounts: &crate::mounts::MountManager) -> Value {
+    let (mount_id, remote) = match parse_ftp_uri(uri) {
+        Ok(v) => v,
+        Err(e) => return json!({ "error": e }),
+    };
+    let target = join_remote(&remote, name);
+    let mut ftp = match mounts.open_ftp(&mount_id) {
+        Ok(f) => f,
+        Err(e) => return json!({ "error": e }),
+    };
+    let out = match ftp.mkdir(&target) {
+        Ok(()) => json!({ "ok": true, "path": join_ftp_uri(&mount_id, &target) }),
+        Err(e) => json!({ "error": e }),
+    };
+    ftp.quit();
+    out
+}
+
+/// `_ftp_rename`: dest = posixpath.join(dirname(remote.rstrip("/")), clean).
+fn ftp_rename(uri: &str, new_name: &str, mounts: &crate::mounts::MountManager) -> Value {
+    let (mount_id, remote) = match parse_ftp_uri(uri) {
+        Ok(v) => v,
+        Err(e) => return json!({ "error": e }),
+    };
+    if remote == "/" {
+        return json!({ "error": "Não é possível renomear a raiz." });
+    }
+    let dest = join_remote(&posix_dirname(remote.trim_end_matches('/')), new_name);
+    let mut ftp = match mounts.open_ftp(&mount_id) {
+        Ok(f) => f,
+        Err(e) => return json!({ "error": e }),
+    };
+    let out = match ftp.rename(&remote, &dest) {
+        Ok(()) => json!({ "ok": true, "path": join_ftp_uri(&mount_id, &dest) }),
+        Err(e) => json!({ "error": e }),
+    };
+    ftp.quit();
+    out
+}
+
+/// `_ftp_delete`: raiz protegida; pasta é removida recursivamente.
+fn ftp_delete(uri: &str, mounts: &crate::mounts::MountManager) -> Value {
+    let (mount_id, remote) = match parse_ftp_uri(uri) {
+        Ok(v) => v,
+        Err(e) => return json!({ "error": e }),
+    };
+    if remote == "/" {
+        return json!({ "error": "Não é possível excluir a raiz." });
+    }
+    let mut ftp = match mounts.open_ftp(&mount_id) {
+        Ok(f) => f,
+        Err(e) => return json!({ "error": e }),
+    };
+    let out = match ftp_rm_recursive(&mut ftp, &remote) {
+        Ok(()) => json!({ "ok": true }),
+        Err(e) => json!({ "error": e }),
+    };
+    ftp.quit();
+    out
+}
+
+/// `_ftp_rm_recursive`: tenta `DELE`; em erro (é diretório) lista os filhos
+/// (MLSD → fallback LIST via `parse_list_line`), remove cada filho
+/// recursivamente e por fim `RMD`.
+fn ftp_rm_recursive(ftp: &mut crate::mounts::FtpSessao, remote: &str) -> Result<(), String> {
+    if ftp.rm(remote).is_ok() {
+        return Ok(());
+    }
+    // É diretório: remove filhos primeiro
+    let mut items: Vec<(String, bool)> = Vec::new();
+    match ftp.mlsd(Some(remote)) {
+        Ok(linhas) => {
+            for linha in &linhas {
+                if let Some(e) = parse_mlsd_line(linha) {
+                    items.push((e.name, e.is_dir));
+                }
+            }
+        }
+        Err(_) => {
+            for linha in ftp.list(Some(remote))? {
+                if let Some(l) = parse_list_line(&linha) {
+                    items.push((l.name, l.is_dir));
+                }
+            }
+        }
+    }
+    for (name, is_dir) in items {
+        let child = join_remote(remote, &name);
+        if is_dir {
+            ftp_rm_recursive(ftp, &child)?;
+        } else {
+            ftp.rm(&child)?;
+        }
+    }
+    ftp.rmdir(remote)
+}
+
+/// Nome de temporário no padrão do `tempfile.mkstemp(prefix="painel-ftp-")`.
+fn nome_temp_ftp() -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!("painel-ftp-{}-{}-{}", std::process::id(), nanos, seq))
+}
+
+/// `ftp_download_to_temp`: baixa um arquivo FTP para um temporário para servir
+/// via FileResponse. Ok((caminho_temp, nome_arquivo, mime)); em qualquer
+/// falha apaga o temporário e devolve Err.
+pub fn ftp_download_to_temp(
+    uri: &str,
+    mounts: &crate::mounts::MountManager,
+) -> Result<(std::path::PathBuf, String, String), String> {
+    use std::io::Write;
+    let (mount_id, remote) = parse_ftp_uri(uri)?;
+    let name = Path::new(&remote)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "arquivo".into());
+    let mime = get_mime(&name, false);
+    let tmp_path = nome_temp_ftp();
+    let mut ftp = mounts.open_ftp(&mount_id)?;
+    let resultado = (|| -> Result<(), String> {
+        let mut fh = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+        // mkstemp do Python cria com 0600
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        // retrbinary(..., blocksize=65536)
+        ftp.retr(&remote, 65536, |chunk| fh.write_all(chunk))?;
+        Ok(())
+    })();
+    ftp.quit();
+    if let Err(e) = resultado {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok((tmp_path, name, mime))
+}
+
+/// `ftp_upload_file`: STOR do temporário local em blocos de 65536;
+/// Ok(uri_final `ftp://<id>/<dir>/<filename>`).
+pub fn ftp_upload_file(
+    dir_uri: &str,
+    filename: &str,
+    local_tmp: &std::path::Path,
+    mounts: &crate::mounts::MountManager,
+) -> Result<String, String> {
+    let (mount_id, remote_dir) = parse_ftp_uri(dir_uri)?;
+    let remote_file = join_remote(&remote_dir, filename);
+    let mut ftp = mounts.open_ftp(&mount_id)?;
+    let resultado = (|| -> Result<String, String> {
+        let mut fh = std::fs::File::open(local_tmp).map_err(|e| e.to_string())?;
+        // storbinary(..., blocksize=65536)
+        ftp.stor(&remote_file, &mut fh, 65536, |_chunk: &[u8]| Ok(()))?;
+        Ok(join_ftp_uri(&mount_id, &remote_file))
+    })();
+    ftp.quit();
+    resultado
+}
+
+/// `/api/files/places`: home, pools montadas, pontos de montagem de discos e
+/// os mounts gerenciados (SMB/FTP) do MountManager.
+pub fn places(home: &str, inventory: &Value, mounts: Vec<Value>) -> Value {
     let mut pools: Vec<Value> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for p in inventory["pools"].as_array().unwrap_or(&vec![]) {
@@ -348,12 +666,13 @@ pub fn places(home: &str, inventory: &Value) -> Value {
             }
         }
     }
-    json!({ "home": home, "pools": pools, "disks": disks, "mounts": [] })
+    json!({ "home": home, "pools": pools, "disks": disks, "mounts": mounts })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mounts::MountManager;
 
     #[test]
     fn validates_entry_names_like_python() {
@@ -385,11 +704,13 @@ mod tests {
     fn list_dir_dirs_first_sorted() {
         let dir = std::env::temp_dir().join(format!("cobalt-files-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = MountManager::new(&dir, Path::new("/mnt/painel"));
         std::fs::create_dir_all(dir.join("zeta")).unwrap();
         std::fs::create_dir_all(dir.join("alpha")).unwrap();
         std::fs::write(dir.join("miolo.txt"), "x").unwrap();
         std::fs::write(dir.join("Beta.TXT"), "x").unwrap();
-        let out = list_dir(&dir.display().to_string());
+        let out = list_dir(&dir.display().to_string(), &mgr);
         let names: Vec<&str> = out["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
         // pastas primeiro (alpha, zeta), depois arquivos por nome.minúsculas (beta.txt, miolo.txt)
         assert_eq!(names, vec!["alpha", "zeta", "Beta.TXT", "miolo.txt"]);
@@ -401,13 +722,17 @@ mod tests {
 
     #[test]
     fn list_dir_errors_match_python() {
-        let e = list_dir("/diretorio-inexistente-xyz");
+        let base = std::env::temp_dir().join(format!("cobalt-notdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let mgr = MountManager::new(&base, Path::new("/mnt/painel"));
+        let e = list_dir("/diretorio-inexistente-xyz", &mgr);
         assert_eq!(e["error"], json!("Diretório não encontrado."));
         assert_eq!(e["entries"], json!([]));
-        let f = std::env::temp_dir().join(format!("cobalt-notdir-{}", std::process::id()));
+        let f = base.join("arquivo");
         std::fs::write(&f, "x").unwrap();
-        assert_eq!(list_dir(&f.display().to_string())["error"], json!("Não é um diretório."));
-        std::fs::remove_file(&f).ok();
+        assert_eq!(list_dir(&f.display().to_string(), &mgr)["error"], json!("Não é um diretório."));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -415,34 +740,44 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cobalt-mrd-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let mgr = MountManager::new(&dir, Path::new("/mnt/painel"));
         let dir_s = dir.display().to_string();
 
-        let made = make_dir(&dir_s, "nova", "savio");
+        let made = make_dir(&dir_s, "nova", "savio", &mgr);
         assert_eq!(made["ok"], json!(true));
         assert_eq!(made["path"], json!(dir.join("nova").display().to_string()));
         // duplicada → mesma mensagem do Python
-        assert_eq!(make_dir(&dir_s, "nova", "savio")["error"], json!("Já existe um item com esse nome."));
+        assert_eq!(make_dir(&dir_s, "nova", "savio", &mgr)["error"], json!("Já existe um item com esse nome."));
 
         // renomeia
-        let ren = rename_entry(&dir.join("nova").display().to_string(), "renomeada");
+        let ren = rename_entry(&dir.join("nova").display().to_string(), "renomeada", &mgr);
         assert_eq!(ren["ok"], json!(true));
         assert_eq!(ren["path"], json!(dir.join("renomeada").display().to_string()));
         // destino existe
         assert_eq!(
-            rename_entry(&dir.join("renomeada").display().to_string(), "renomeada")["error"],
+            rename_entry(&dir.join("renomeada").display().to_string(), "renomeada", &mgr)["error"],
             json!("Já existe um item com esse nome.")
         );
 
         // cria arquivo e exclui
         std::fs::write(dir.join("arq.txt"), "x").unwrap();
-        assert_eq!(delete_entry(&dir.join("arq.txt").display().to_string())["ok"], json!(true));
+        assert_eq!(delete_entry(&dir.join("arq.txt").display().to_string(), &mgr)["ok"], json!(true));
         // exclui pasta recursivamente
         std::fs::create_dir_all(dir.join("renomeada").join("sub")).unwrap();
         std::fs::write(dir.join("renomeada").join("sub").join("a.txt"), "x").unwrap();
-        assert_eq!(delete_entry(&dir.join("renomeada").display().to_string())["ok"], json!(true));
+        assert_eq!(delete_entry(&dir.join("renomeada").display().to_string(), &mgr)["ok"], json!(true));
         // raiz protegida
-        assert_eq!(delete_entry("/")["error"], json!("Não é possível excluir a raiz."));
-        assert_eq!(rename_entry("/", "x")["error"], json!("Não é possível renomear a raiz."));
+        assert_eq!(delete_entry("/", &mgr)["error"], json!("Não é possível excluir a raiz."));
+        assert_eq!(rename_entry("/", "x", &mgr)["error"], json!("Não é possível renomear a raiz."));
+        // raiz FTP protegida (sem conexão: os guards disparam antes do open_ftp)
+        assert_eq!(
+            delete_entry("ftp://qualquer/", &mgr)["error"],
+            json!("Não é possível excluir a raiz.")
+        );
+        assert_eq!(
+            rename_entry("ftp://qualquer/", "x", &mgr)["error"],
+            json!("Não é possível renomear a raiz.")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -457,7 +792,7 @@ mod tests {
                  "partitions": [{"mounts": [{"path": "/media/usb"}], "label": "pendrive"}]},
             ],
         });
-        let out = places("/home/savio", &inv);
+        let out = places("/home/savio", &inv, vec![]);
         assert_eq!(out["home"], json!("/home/savio"));
         assert_eq!(out["pools"][0]["path"], json!("/dados"));
         assert_eq!(out["disks"][0]["path"], json!("/media/usb"));

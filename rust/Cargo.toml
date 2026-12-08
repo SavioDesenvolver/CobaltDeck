@@ -24,6 +24,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 flate2 = "1"
 tar = "0.4"
 sha2 = "0.10"
+suppaftp = { version = "6", features = ["rustls"] }
+webpki-roots = "0.26"
 
 [profile.release]
 opt-level = 3

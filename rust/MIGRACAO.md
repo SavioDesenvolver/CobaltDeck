@@ -87,8 +87,18 @@ Medido nesta máquina (mesma carga, amostrador a 1 s + processos):
       `/api/files/move` + `/api/files/copy` com os mesmos códigos 422/400/404
       e mensagens do Python (inclusive `str(OSError)` no formato
       `[Errno N] msg: 'caminho'`, agora também em files.rs).
-- [ ] **3b(2) — Montagens SMB/FTP**: `mount.cifs`, FTP/FTPS nativo, caminhos
-      `ftp://<id>/...` integrados ao gerenciador e às transferências
+- [x] **3b(2) — Montagens SMB/FTP** (`mounts.rs` + ramos em files/transfers):
+      MountManager persistido em `mounts.json` (0600, interoperável), SMB via
+      `mount.cifs` com credentials 0600 + umount no remove, FTP/FTPS nativo
+      via suppaftp (rustls; `prot_p` ↔ canal de dados seguro; timeout de
+      socket 15 s em todas as operações, como `ftp.connect(timeout=15)`)
+      com caminhos virtuais `ftp://<id>/...` integrados ao gerenciador
+      (list MLSD com fallback LIST, mkdir/rename/delete recursivo,
+      download/view via temporário, upload com STOR) e às transferências
+      (FTP→local, local→FTP e FTP↔FTP via temp com o progresso dividido
+      n//2 / n - n//2). Rotas `/api/files/mounts` (GET/POST), remount e
+      DELETE com os mesmos códigos do Python (422/400/404). `places` passa a
+      incluir os mounts.
 - [ ] Terminal PTY por WebSocket (crate `portable-pty` ou `libc::openpty`)
 - [ ] Mídias LTO/CD-DVD (beta) e TLS nativo (rustls)
 
@@ -113,6 +123,33 @@ Medido nesta máquina (mesma carga, amostrador a 1 s + processos):
 - **Frontend**: os fluxos copiar/colar, "mover para…" e a fila de
   transferências da aba Arquivos passam a funcionar sobre o backend Rust
   (progresso, velocidade e cancelamento inclusive).
+
+### Validação da Fase 3b(2) (07/12/2026)
+
+- **cargo test**: 69/69 — testes novos: slugify/URI/parse de MLSD e LIST
+  (réplica do ftplib e da `_LIST_LINE_RE`), persistência e `_public_view` do
+  mounts.json (usuario vazio → anonymous, source ftps://, mounted), falha de
+  conexão do add_ftp ("Falha ao conectar no FTP host:porta: …") sem salvar,
+  validações do add_smb sem mount.cifs, unidade systemd do cgroup,
+  find_binary do pacote de release e correção do last_check obsoleto.
+- **Paridade Python ↔ Rust**: **95/95 checagens** — nova seção FTP exercita
+  os DOIS backends contra o mesmo servidor FTP de teste (mini servidor em
+  Python puro, `rust/tests/ftp_servidor_teste.py`, com MLSD/LIST/PASV/STOR/
+  RETR/etc.): criação do mount (POST /api/files/mounts), listagem, mkdir,
+  upload multipart para ftp://, download/view com mesmos bytes e headers,
+  rename, delete de arquivo e pasta recursivo, transferências FTP→local e
+  local→FTP (jobs done com mesmos files/bytes e árvores idênticas) e
+  DELETE do mount.
+- **E2E no navegador**: os fluxos da aba Arquivos sobre caminhos ftp://
+  (modal de rede, navegação ftp://<id>/, upload/download, fila de
+  transferências com origem/destino FTP) passam a funcionar sobre o backend
+  Rust.
+- **Limitação consciente**: o FTPS usa rustls com validação de certificado
+  por webpki-roots (paridade com o FTP_TLS padrão do Python); falha de
+  `cwd(base_path)` no add_ftp devolve 400 (o Python deixaria vazar
+  error_perm → 500); o temporário de download/view FTP é limpo por um
+  varredor de 60 s (o Python apaga no fim da resposta — invisível ao
+  usuário).
 
 ### Fase 4 — paridade e entrega
 

@@ -19,6 +19,7 @@ use crate::auth::{Auth, COOKIE, SESSION_TTL};
 use crate::disks::InventoryService;
 use crate::files;
 use crate::ipmi::IpmiService;
+use crate::mounts::{self, MountManager};
 use crate::netproc::NetworkProcessMonitor;
 use crate::settings::{Settings, UserPrefs};
 use crate::transfers::TransferManager;
@@ -37,6 +38,7 @@ pub struct AppState {
     pub netproc: Arc<NetworkProcessMonitor>,
     pub transfers: Arc<TransferManager>,
     pub updater: Arc<UpdateManager>,
+    pub mounts: Arc<MountManager>,
     pub procs: Arc<Mutex<sysinfo::System>>,
 }
 
@@ -87,7 +89,9 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/files/upload", post(files_upload))
         .route("/api/files/download", get(files_download))
         .route("/api/files/view", get(files_view))
-        .route("/api/files/mounts", get(files_mounts))
+        .route("/api/files/mounts", get(files_mounts).post(files_mounts_create))
+        .route("/api/files/mounts/{mount_id}/remount", post(files_mounts_remount))
+        .route("/api/files/mounts/{mount_id}", axum::routing::delete(files_mounts_delete))
         .route("/api/files/move", post(files_move))
         .route("/api/files/copy", post(files_copy))
         .route("/api/transfers", get(get_transfers).post(post_transfers).delete(delete_transfers))
@@ -454,7 +458,7 @@ async fn get_network_processes(
 }
 
 // --------------------------------------------------------------------------
-// Gerenciador de arquivos (local; FTP/SMB entram com o MountManager — 3b)
+// Gerenciador de arquivos (local + SMB montado + FTP remoto)
 // --------------------------------------------------------------------------
 async fn files_places(State(state): State<SharedState>, headers: HeaderMap) -> Response {
     let Ok(user) = require_user(&state, &headers) else {
@@ -462,7 +466,13 @@ async fn files_places(State(state): State<SharedState>, headers: HeaderMap) -> R
     };
     let home = procs::home_dir(&user);
     let inv = state.disks.get();
-    ok_json(files::places(&home, &inv))
+    let lista_mounts = tokio::task::spawn_blocking({
+        let mounts = state.mounts.clone();
+        move || mounts.list_mounts()
+    })
+    .await
+    .unwrap_or_default();
+    ok_json(files::places(&home, &inv, lista_mounts))
 }
 
 async fn files_list(State(state): State<SharedState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
@@ -471,7 +481,8 @@ async fn files_list(State(state): State<SharedState>, headers: HeaderMap, Query(
     }
     let path = q.get("path").cloned().unwrap_or_else(|| "/".into());
     let path = if path.is_empty() { "/".to_string() } else { path };
-    let out = tokio::task::spawn_blocking(move || files::list_dir(&path))
+    let state2 = state.clone();
+    let out = tokio::task::spawn_blocking(move || files::list_dir(&path, &state2.mounts))
         .await
         .unwrap_or_else(|_| json!({ "error": "falha interna", "entries": [] }));
     if let Some(err) = out["error"].as_str() {
@@ -489,7 +500,8 @@ async fn files_mkdir(State(state): State<SharedState>, headers: HeaderMap, body:
     };
     let (path, name) = (v["path"].as_str().unwrap_or("").to_string(), v["name"].as_str().unwrap_or("").to_string());
     let user2 = user.clone();
-    let out = tokio::task::spawn_blocking(move || files::make_dir(&path, &name, &user2))
+    let state2 = state.clone();
+    let out = tokio::task::spawn_blocking(move || files::make_dir(&path, &name, &user2, &state2.mounts))
         .await
         .unwrap_or_else(|_| json!({ "error": "falha interna" }));
     if let Some(err) = out["error"].as_str() {
@@ -506,7 +518,8 @@ async fn files_rename(State(state): State<SharedState>, headers: HeaderMap, body
         return api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido.");
     };
     let (path, new_name) = (v["path"].as_str().unwrap_or("").to_string(), v["new_name"].as_str().unwrap_or("").to_string());
-    let out = tokio::task::spawn_blocking(move || files::rename_entry(&path, &new_name))
+    let state2 = state.clone();
+    let out = tokio::task::spawn_blocking(move || files::rename_entry(&path, &new_name, &state2.mounts))
         .await
         .unwrap_or_else(|_| json!({ "error": "falha interna" }));
     if let Some(err) = out["error"].as_str() {
@@ -523,7 +536,8 @@ async fn files_delete(State(state): State<SharedState>, headers: HeaderMap, body
         return api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido.");
     };
     let path = v["path"].as_str().unwrap_or("").to_string();
-    let out = tokio::task::spawn_blocking(move || files::delete_entry(&path))
+    let state2 = state.clone();
+    let out = tokio::task::spawn_blocking(move || files::delete_entry(&path, &state2.mounts))
         .await
         .unwrap_or_else(|_| json!({ "error": "falha interna" }));
     if let Some(err) = out["error"].as_str() {
@@ -532,11 +546,113 @@ async fn files_delete(State(state): State<SharedState>, headers: HeaderMap, body
     ok_json(out)
 }
 
+/// `GET /api/files/mounts` — lista gerenciadas + montagens de rede externas.
 async fn files_mounts(State(state): State<SharedState>, headers: HeaderMap) -> Response {
     if require_user(&state, &headers).is_err() {
         return unauthorized();
     }
-    ok_json(json!({ "mounts": [] }))
+    let mounts = tokio::task::spawn_blocking({
+        let mounts = state.mounts.clone();
+        move || mounts.list_mounts()
+    })
+    .await
+    .unwrap_or_default();
+    ok_json(json!({ "mounts": mounts }))
+}
+
+/// `POST /api/files/mounts` — cria montagem SMB ou FTP (mesmos códigos do
+/// Python: 422 validação, 400 falha de execução).
+async fn files_mounts_create(State(state): State<SharedState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    if require_user(&state, &headers).is_err() {
+        return unauthorized();
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido.");
+    };
+    let kind = v["kind"].as_str().unwrap_or("").to_string();
+    if kind != "smb" && kind != "ftp" {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "Tipo de montagem inválido (use 'smb' ou 'ftp').");
+    }
+    let mounts = state.mounts.clone();
+    let resultado = tokio::task::spawn_blocking(move || {
+        if kind == "smb" {
+            mounts.add_smb(
+                v["name"].as_str().unwrap_or(""),
+                v["host"].as_str().unwrap_or(""),
+                v["share"].as_str().unwrap_or(""),
+                v["username"].as_str().unwrap_or(""),
+                v["password"].as_str().unwrap_or(""),
+                v["domain"].as_str().unwrap_or(""),
+                v["port"].as_u64().unwrap_or(445) as u16,
+            )
+        } else {
+            mounts.add_ftp(
+                v["name"].as_str().unwrap_or(""),
+                v["host"].as_str().unwrap_or(""),
+                v["port"].as_u64().unwrap_or(21) as u16,
+                v["username"].as_str().unwrap_or(""),
+                v["password"].as_str().unwrap_or(""),
+                v["tls"].as_bool().unwrap_or(false),
+                v["base_path"].as_str().unwrap_or("/"),
+            )
+        }
+    })
+    .await
+    .unwrap_or_else(|_| Err("falha interna".into()));
+    match resultado {
+        Ok(mount) => ok_json(json!({ "mount": mount })),
+        Err(msg) => api_error(StatusCode::BAD_REQUEST, &msg),
+    }
+}
+
+/// `POST /api/files/mounts/{mount_id}/remount` — remonta SMB.
+async fn files_mounts_remount(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    axum::extract::Path(mount_id): axum::extract::Path<String>,
+) -> Response {
+    if require_user(&state, &headers).is_err() {
+        return unauthorized();
+    }
+    let mounts = state.mounts.clone();
+    let resultado = tokio::task::spawn_blocking(move || mounts.remount_smb(&mount_id))
+        .await
+        .unwrap_or_else(|_| Err("falha interna".into()));
+    match resultado {
+        Ok(mount) => ok_json(json!({ "mount": mount })),
+        Err(msg) => {
+            if msg.contains("não encontrado") {
+                api_error(StatusCode::NOT_FOUND, &msg)
+            } else {
+                api_error(StatusCode::BAD_REQUEST, &msg)
+            }
+        }
+    }
+}
+
+/// `DELETE /api/files/mounts/{mount_id}` — desmonta e remove.
+async fn files_mounts_delete(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    axum::extract::Path(mount_id): axum::extract::Path<String>,
+) -> Response {
+    if require_user(&state, &headers).is_err() {
+        return unauthorized();
+    }
+    let mounts = state.mounts.clone();
+    let resultado = tokio::task::spawn_blocking(move || mounts.remove_mount(&mount_id))
+        .await
+        .unwrap_or_else(|_| Err("falha interna".into()));
+    match resultado {
+        Ok(ok) => ok_json(ok),
+        Err(msg) => {
+            if msg == "Montagem não encontrada." {
+                api_error(StatusCode::NOT_FOUND, &msg)
+            } else {
+                api_error(StatusCode::BAD_REQUEST, &msg)
+            }
+        }
+    }
 }
 
 // --------------------------------------------------------------------------
@@ -667,9 +783,6 @@ async fn files_upload(
     let Some(path) = q.get("path").cloned() else {
         return api_error(StatusCode::UNPROCESSABLE_ENTITY, "path obrigatório.");
     };
-    if path.starts_with("ftp://") {
-        return api_error(StatusCode::BAD_REQUEST, "Upload para FTP chega na fase 3b da migração.");
-    }
     loop {
         match multipart.next_field().await {
             Ok(Some(field)) => {
@@ -681,6 +794,35 @@ async fn files_upload(
                         .unwrap_or_default();
                     if safe.is_empty() || safe == "." || safe == ".." {
                         return api_error(StatusCode::UNPROCESSABLE_ENTITY, "Nome de arquivo inválido.");
+                    }
+                    // Ramo FTP (main.py: temporário local + STOR; erro → 400)
+                    if path.starts_with("ftp://") {
+                        let tmp = std::env::temp_dir().join(format!(
+                            "painel-up-{}-{}",
+                            std::process::id(),
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.subsec_nanos())
+                                .unwrap_or(0)
+                        ));
+                        let size = match stream_upload_to_file(&mut { field }, &tmp).await {
+                            Ok(s) => s,
+                            Err(msg) => {
+                                let _ = std::fs::remove_file(&tmp);
+                                return api_error(StatusCode::BAD_REQUEST, &msg);
+                            }
+                        };
+                        let mounts = state.mounts.clone();
+                        let tmp2 = tmp.clone();
+                        let resultado =
+                            tokio::task::spawn_blocking(move || files::ftp_upload_file(&path, &safe, &tmp2, &mounts))
+                                .await
+                                .unwrap_or_else(|_| Err("falha interna".into()));
+                        let _ = std::fs::remove_file(&tmp);
+                        return match resultado {
+                            Ok(dest_uri) => ok_json(json!({ "ok": true, "path": dest_uri, "size": size })),
+                            Err(msg) => api_error(StatusCode::BAD_REQUEST, &msg),
+                        };
                     }
                     let dest = std::path::Path::new(&path).join(&safe);
                     match stream_upload_to_file(&mut { field }, &dest).await {
@@ -701,6 +843,57 @@ async fn files_upload(
     api_error(StatusCode::UNPROCESSABLE_ENTITY, "Campo 'file' ausente.")
 }
 
+/// `_serve_file` do Python: FTP baixa para temporário e serve; local abre
+/// direto. `anexo` define attachment (download) ou inline (view).
+async fn servir_arquivo(state: &SharedState, path: &str, anexo: bool) -> Response {
+    let disposicao = if anexo { "attachment" } else { "inline" };
+    if mounts::is_ftp_path(path) {
+        let mounts = state.mounts.clone();
+        let p = path.to_string();
+        let baixado = tokio::task::spawn_blocking(move || files::ftp_download_to_temp(&p, &mounts))
+            .await
+            .unwrap_or_else(|_| Err("falha interna".into()));
+        let (tmp, name, mime) = match baixado {
+            Ok(v) => v,
+            Err(msg) => return api_error(StatusCode::NOT_FOUND, &msg),
+        };
+        match tokio::fs::File::open(&tmp).await {
+            Ok(file) => {
+                let stream = tokio_util::io::ReaderStream::new(file);
+                let mut resp = Response::new(axum::body::Body::from_stream(stream));
+                resp.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_str(&mime).unwrap_or(header::HeaderValue::from_static("application/octet-stream")));
+                if let Ok(v) = header::HeaderValue::from_str(&format!("{}; filename=\"{}\"", disposicao, name.replace('"', ""))) {
+                    resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+                }
+                resp
+            }
+            Err(e) => api_error(StatusCode::FORBIDDEN, &e.to_string()),
+        }
+    } else {
+        let p = std::path::PathBuf::from(path);
+        let Ok(meta) = tokio::fs::metadata(&p).await else {
+            return api_error(StatusCode::NOT_FOUND, "Arquivo não encontrado.");
+        };
+        if !meta.is_file() {
+            return api_error(StatusCode::NOT_FOUND, "Arquivo não encontrado.");
+        }
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "arquivo".into());
+        let mime = files::get_mime(path, true);
+        match tokio::fs::File::open(&p).await {
+            Ok(file) => {
+                let stream = tokio_util::io::ReaderStream::new(file);
+                let mut resp = Response::new(axum::body::Body::from_stream(stream));
+                resp.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_str(&mime).unwrap_or(header::HeaderValue::from_static("application/octet-stream")));
+                if let Ok(v) = header::HeaderValue::from_str(&format!("{}; filename=\"{}\"", disposicao, name.replace('"', ""))) {
+                    resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+                }
+                resp
+            }
+            Err(e) => api_error(StatusCode::FORBIDDEN, &e.to_string()),
+        }
+    }
+}
+
 async fn files_download(State(state): State<SharedState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
     if require_user(&state, &headers).is_err() {
         return unauthorized();
@@ -708,27 +901,7 @@ async fn files_download(State(state): State<SharedState>, headers: HeaderMap, Qu
     let Some(path) = q.get("path").cloned() else {
         return api_error(StatusCode::UNPROCESSABLE_ENTITY, "path obrigatório.");
     };
-    let p = std::path::PathBuf::from(&path);
-    let Ok(meta) = tokio::fs::metadata(&p).await else {
-        return api_error(StatusCode::NOT_FOUND, "Arquivo não encontrado.");
-    };
-    if !meta.is_file() {
-        return api_error(StatusCode::NOT_FOUND, "Arquivo não encontrado.");
-    }
-    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "arquivo".into());
-    let mime = files::get_mime(&path, true);
-    match tokio::fs::File::open(&p).await {
-        Ok(file) => {
-            let stream = tokio_util::io::ReaderStream::new(file);
-            let mut resp = Response::new(axum::body::Body::from_stream(stream));
-            resp.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_str(&mime).unwrap_or(header::HeaderValue::from_static("application/octet-stream")));
-            if let Ok(v) = header::HeaderValue::from_str(&format!("attachment; filename=\"{}\"", name.replace('"', ""))) {
-                resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
-            }
-            resp
-        }
-        Err(e) => api_error(StatusCode::FORBIDDEN, &e.to_string()),
-    }
+    servir_arquivo(&state, &path, true).await
 }
 
 async fn files_view(State(state): State<SharedState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
@@ -738,27 +911,7 @@ async fn files_view(State(state): State<SharedState>, headers: HeaderMap, Query(
     let Some(path) = q.get("path").cloned() else {
         return api_error(StatusCode::UNPROCESSABLE_ENTITY, "path obrigatório.");
     };
-    let p = std::path::PathBuf::from(&path);
-    let Ok(meta) = tokio::fs::metadata(&p).await else {
-        return api_error(StatusCode::NOT_FOUND, "Arquivo não encontrado.");
-    };
-    if !meta.is_file() {
-        return api_error(StatusCode::NOT_FOUND, "Arquivo não encontrado.");
-    }
-    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "arquivo".into());
-    let mime = files::get_mime(&path, true);
-    match tokio::fs::File::open(&p).await {
-        Ok(file) => {
-            let stream = tokio_util::io::ReaderStream::new(file);
-            let mut resp = Response::new(axum::body::Body::from_stream(stream));
-            resp.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_str(&mime).unwrap_or(header::HeaderValue::from_static("application/octet-stream")));
-            if let Ok(v) = header::HeaderValue::from_str(&format!("inline; filename=\"{}\"", name.replace('"', ""))) {
-                resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
-            }
-            resp
-        }
-        Err(e) => api_error(StatusCode::FORBIDDEN, &e.to_string()),
-    }
+    servir_arquivo(&state, &path, false).await
 }
 
 async fn get_disks(State(state): State<SharedState>, headers: HeaderMap) -> Response {
