@@ -26,8 +26,9 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+use axum::body::Body;
 use axum::extract::Request;
-use axum::http::{header, HeaderValue};
+use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
 use tower_http::services::ServeDir;
@@ -66,10 +67,61 @@ const CSP: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src
 media-src 'self' blob:; frame-src 'self'; connect-src 'self' ws: wss:; frame-ancestors 'none'; \
 base-uri 'none'; form-action 'self'";
 
-/// Mesmos headers do middleware Python (inclui no-store para /api).
+/// Corpo JSON fixo do FastAPI/Starlette para erros de roteamento.
+fn json_error(resp: &mut Response, method: &Method, status: StatusCode, body: &'static str) {
+    *resp.status_mut() = status;
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    // O corpo foi trocado; não deixe um Content-Length antigo (0) truncá-lo.
+    h.remove(header::CONTENT_LENGTH);
+    h.remove(header::ALLOW);
+    *resp.body_mut() = if *method == Method::HEAD {
+        Body::empty()
+    } else {
+        Body::from(body)
+    };
+}
+
+/// Mesmos headers do middleware Python (inclui no-store para /api) e a mesma
+/// semântica de erro do Starlette/FastAPI quando o roteador não casa:
+/// - 404 de rota/arquivo inexistente → `{"detail":"Not Found"}`;
+/// - método não permitido → 405 JSON com `Allow: GET, HEAD` (o mount estático
+///   sempre aceita GET/HEAD). O axum/ServeDir respondem corpo vazio, então
+///   normalizamos aqui para manter o contrato idêntico ao Python.
 async fn security_headers(req: Request, next: Next) -> Response {
     let is_api = req.uri().path().starts_with("/api/");
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
     let mut resp = next.run(req).await;
+
+    let is_read = method == Method::GET || method == Method::HEAD;
+    match resp.status() {
+        // GET/HEAD que não casam com uma rota caem no mount estático no
+        // Python (404), mesmo quando o caminho existe só para escrita; o axum
+        // responderia 405. Replica o fall-through.
+        StatusCode::METHOD_NOT_ALLOWED if is_read => {
+            json_error(&mut resp, &method, StatusCode::NOT_FOUND, r#"{"detail":"Not Found"}"#);
+        }
+        StatusCode::METHOD_NOT_ALLOWED => {
+            json_error(&mut resp, &method, StatusCode::METHOD_NOT_ALLOWED, r#"{"detail":"Method Not Allowed"}"#);
+            resp.headers_mut().insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+        }
+        StatusCode::NOT_FOUND => {
+            // Só reescreve o 404 "vazio" do roteador/estático; handlers de API
+            // já devolvem JSON próprio (montagem/arquivo não encontrado etc.).
+            let vazio = resp.headers().get(header::CONTENT_TYPE).is_none();
+            if vazio {
+                json_error(&mut resp, &method, StatusCode::NOT_FOUND, r#"{"detail":"Not Found"}"#);
+            }
+        }
+        _ => {}
+    }
+    // Quirk do Python: `HEAD /` não é servido (o `@app.get("/")` só aceita GET
+    // e o StaticFiles sem html=True devolve 404 para diretório).
+    if method == Method::HEAD && path == "/" && resp.status().is_success() {
+        json_error(&mut resp, &method, StatusCode::NOT_FOUND, r#"{"detail":"Not Found"}"#);
+    }
+
     let h = resp.headers_mut();
     h.insert("X-Content-Type-Options", HeaderValue::from_static("nosniff"));
     h.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
@@ -88,6 +140,24 @@ async fn security_headers(req: Request, next: Next) -> Response {
     }
     if is_api {
         h.insert("Cache-Control", HeaderValue::from_static("no-store"));
+    }
+    resp
+}
+
+/// O `MethodRouter` do axum injeta `Allow` DEPOIS do handler (por isso o
+/// middleware interno não consegue removê-lo). Esta camada externa fixa o
+/// cabeçalho no contrato do Starlette: 405 sempre `GET, HEAD`; 404 sem `Allow`.
+async fn normalize_allow(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    match resp.status() {
+        StatusCode::METHOD_NOT_ALLOWED => {
+            resp.headers_mut()
+                .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+        }
+        StatusCode::NOT_FOUND => {
+            resp.headers_mut().remove(header::ALLOW);
+        }
+        _ => {}
     }
     resp
 }
@@ -184,9 +254,14 @@ async fn main() {
     }
 
     let static_svc = ServeDir::new(&static_path);
-    let app = routes::router(state.clone())
+    let inner = routes::router(state.clone())
         .fallback_service(static_svc)
         .layer(axum::middleware::from_fn(security_headers));
+    // O axum finaliza `Allow`/Content-Length no `RouteFuture` de topo, FORA
+    // do Router interno; só um Router por fora enxerga a resposta final.
+    let app = axum::Router::new()
+        .fallback_service(inner)
+        .layer(axum::middleware::from_fn(normalize_allow));
 
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()

@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::{Query, State, WebSocketUpgrade};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -116,10 +117,6 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/update/apply", post(crate::update::update_apply))
         .route("/ws/metrics", get(ws_metrics))
         .route("/ws/terminal", get(ws_terminal))
-        .route(
-            "/api/{*rest}",
-            get(api_not_found).post(api_not_found).put(api_not_found).delete(api_not_found),
-        )
         .with_state(state)
 }
 
@@ -1338,20 +1335,23 @@ async fn media_optical_write_files(
 async fn ws_metrics(
     State(state): State<SharedState>,
     headers: HeaderMap,
-    upgrade: WebSocketUpgrade,
+    upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
-    ws::metrics_socket(state, headers, upgrade).await
+    // GET sem upgrade (ou com cabeçalhos inválidos) não é uma rota WebSocket
+    // para o Starlette: cai no mount estático e vira 404 JSON.
+    match upgrade {
+        Ok(u) => ws::metrics_socket(state, headers, u).await,
+        Err(_) => api_error(StatusCode::NOT_FOUND, "Not Found"),
+    }
 }
 
 async fn ws_terminal(
     State(state): State<SharedState>,
     headers: HeaderMap,
-    upgrade: WebSocketUpgrade,
+    upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
-    ws::terminal_socket(state, headers, upgrade).await
-}
-
-/// Endpoints ainda não migrados: JSON 404 (o fallback estático devolveria HTML).
-pub async fn api_not_found() -> Response {
-    (StatusCode::NOT_FOUND, Json(json!({ "detail": "Not Found" }))).into_response()
+    match upgrade {
+        Ok(u) => ws::terminal_socket(state, headers, u).await,
+        Err(_) => api_error(StatusCode::NOT_FOUND, "Not Found"),
+    }
 }

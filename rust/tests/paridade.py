@@ -536,6 +536,51 @@ def req_headers(porta: int, path: str, cookie: str | None = None) -> dict:
         return {k: exc.headers.get(k) for k in campos}
 
 
+def req_erro(porta: int, path: str, method: str = "GET") -> list:
+    """Resposta crua (sem assumir JSON): status, Content-Type, Allow e corpo."""
+    import http.client
+
+    c = http.client.HTTPConnection("127.0.0.1", porta, timeout=10)
+    try:
+        c.request(method, path)
+        r = c.getresponse()
+        corpo = r.read().decode("utf-8", "replace")
+        return [r.status, r.getheader("Content-Type"), r.getheader("Allow"), corpo]
+    finally:
+        c.close()
+
+
+def secao_roteamento(porta: int) -> dict:
+    """Erros de roteamento do Starlette/FastAPI: 404 JSON de arquivo/rota
+    inexistente e 405 JSON com Allow GET, HEAD (o mount estático sempre
+    oferece GET/HEAD). Também cobre entrega de estáticos e HEAD."""
+    casos = [
+        ("GET", "/naoexiste.txt"),
+        ("GET", "/api/naoexiste"),
+        ("POST", "/api/naoexiste"),
+        ("PUT", "/api/naoexiste"),
+        ("DELETE", "/api/naoexiste"),
+        ("PATCH", "/api/naoexiste"),
+        ("OPTIONS", "/api/naoexiste"),
+        ("GET", "/api/login"),
+        ("POST", "/api/system"),
+        ("DELETE", "/api/system"),
+        ("PUT", "/api/settings"),
+        ("PATCH", "/api/settings"),
+        ("GET", "/css/style.css"),
+        ("GET", "/js/app.js"),
+        ("POST", "/js/app.js"),
+        ("HEAD", "/naoexiste.txt"),
+        ("HEAD", "/"),
+        ("HEAD", "/js/app.js"),
+        ("GET", "/ws/terminal"),
+        ("GET", "/ws/metrics"),
+        ("POST", "/ws/terminal"),
+        ("POST", "/ws/metrics"),
+    ]
+    return {f"{m} {p}": req_erro(porta, p, m) for m, p in casos}
+
+
 def login(porta: int) -> str:
     status, body = req(porta, "/api/login", method="POST", body={"username": "dev", "password": "dev"})
     assert status == 200, f"login {porta}: {status} {body}"
@@ -951,6 +996,14 @@ def main() -> int:
         rs_ha = req_headers(RS_PORT, "/api/system", rs_ck)
         checar("segurança: cabeçalhos de /api idênticos", py_ha == rs_ha,
                f"\n  py={py_ha}\n  rs={rs_ha}")
+
+        # 0b. Erros de roteamento e entrega de estáticos (Starlette/FastAPI).
+        py_rt, rs_rt = secao_roteamento(PY_PORT), secao_roteamento(RS_PORT)
+        for campo in py_rt:
+            py_v, rs_v = py_rt[campo], rs_rt[campo]
+            # Evita despejar corpos estáticos grandes no detalhe de falha.
+            detalhe = (f"\n  py={str(py_v)[:300]}\n  rs={str(rs_v)[:300]}")
+            checar(f"roteamento/{campo} idêntico", py_v == rs_v, detalhe)
 
         # 1. /api/system — igualdade exata
         py_sys, rs_sys = req(PY_PORT, "/api/system", py_ck)[1], req(RS_PORT, "/api/system", rs_ck)[1]

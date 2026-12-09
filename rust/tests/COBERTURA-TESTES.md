@@ -29,6 +29,18 @@ contrato HTTP/WS observável). Esta tabela mapeia cada arquivo de teste.
 | `test_ipmi.py` | `ipmi::tests`: parsers (mc-info/DCMI/sensores), mock/fan state, perfil desconhecido exige escolha, corrente não vira watts |
 | `test_media.py` | `media::tests`: validação de dispositivos, parsers, membros/limites, rótulo, escape de nome, flags seguras, cópia de ISO, drenagem de pipe; paridade de erros e inventário |
 
+## Cobertura adicional de contrato HTTP (além do pytest)
+
+O harness também cobre comportamentos que o `tests/` original não exercita
+diretamente, mas que o navegador consome:
+
+- 401 nos mesmos 9 endpoints protegidos;
+- cabeçalhos de segurança do `/` e de `/api` (incluindo `Cache-Control: no-store`);
+- matriz de roteamento (404/405) por método em rota inexistente e em rota só
+  de escrita, com `Allow: GET, HEAD` e JSON `{"detail": …}`;
+- entrega de estáticos (`/css/style.css`, `/js/app.js`) e `HEAD`;
+- `GET /ws/terminal` e `/ws/metrics` via HTTP (sem upgrade) → 404 JSON.
+
 ## Como rodar
 
 ```bash

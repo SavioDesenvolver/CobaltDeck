@@ -294,6 +294,29 @@ Medido nesta máquina (mesma carga, amostrador a 1 s + processos):
 - **Limitação consciente**: o benchmark é de uma VM compartilhada; sirva como
   ordem de grandeza, não como SLA.
 
+### Correção de paridade — erros de roteamento (09/12/2026)
+
+- Auditoria das rotas Python ↔ Rust: todas as rotas do `app/main.py` existem
+  no Rust (as `/api/update/*` são extras documentados).
+- Divergência encontrada e corrigida: o `StaticFiles` montado em `/` faz o
+  FastAPI tratar 404/405 de forma peculiar. O Rust agora replica:
+  - arquivo/rota inexistente (GET/HEAD) → **404 JSON** `{"detail":"Not Found"}`
+    (antes: corpo vazio);
+  - método não permitido → **405 JSON** `{"detail":"Method Not Allowed"}` com
+    `Allow: GET, HEAD` (o mount estático sempre oferece GET/HEAD);
+  - GET/HEAD em rota que só aceita escrita (ex.: `GET /api/login`) →
+    **404 JSON** (cai no estático no Python), não 405;
+  - `GET /ws/terminal`/`/ws/metrics` sem upgrade → **404 JSON** (o Starlette
+    não casa a rota WebSocket para HTTP);
+  - `HEAD /` → **404 JSON** (o `@app.get("/")` só aceita GET e o
+    `StaticFiles` sem `html=True` devolve 404 para diretório).
+- O `Allow` do axum é injetado pelo `MethodRouter` **depois** do handler; uma
+  camada externa de middleware ajusta o cabeçalho final.
+- **Paridade Python ↔ Rust**: **161/161 checagens** — 22 novas cobrem a matriz
+  de métodos (GET/HEAD/POST/PUT/DELETE/PATCH/OPTIONS) em rota inexistente, em
+  rota só de escrita, em estáticos existentes/ausentes e nos WebSockets via
+  HTTP, além de content-type/corpo/`Allow`.
+
 ### Validação da Fase 3a (05/12/2026)
 
 - **cargo test**: 42/42 — inclui nomes de entrada, mime por extensão/probe,
@@ -320,7 +343,7 @@ PANEL_DEV_AUTH=usuario:senha PANEL_PORT=9443 PANEL_HOST=127.0.0.1 \
 Testes: `cargo test` da suíte atual e paridade contra o backend Python com
 `python3 rust/tests/paridade.py` (exige o venv do Python em `PANEL_PYTHON`,
 padrão `/tmp/opencode/cobaltdeck-venv/bin/python`). A contagem de checagens
-cresce a cada fase — hoje são 139 (136 anteriores + 3 de contrato HTTP).
+cresce a cada fase — hoje são 161 (139 da Fase 4 + 22 de roteamento/estáticos).
 
 ## Resultado da validação da Fase 1 (03/12/2026)
 
