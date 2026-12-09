@@ -522,6 +522,20 @@ def req(porta: int, path: str, cookie: str | None = None, method: str = "GET", b
             return exc.code, {}
 
 
+def req_headers(porta: int, path: str, cookie: str | None = None) -> dict:
+    """Cabeçalhos que fazem parte do contrato (segurança, cache, tipo)."""
+    campos = ("content-security-policy", "x-content-type-options", "x-frame-options",
+              "referrer-policy", "cache-control", "content-type")
+    r = urllib.request.Request(f"http://127.0.0.1:{porta}{path}")
+    if cookie:
+        r.add_header("Cookie", cookie)
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            return {k: resp.headers.get(k) for k in campos}
+    except urllib.error.HTTPError as exc:
+        return {k: exc.headers.get(k) for k in campos}
+
+
 def login(porta: int) -> str:
     status, body = req(porta, "/api/login", method="POST", body={"username": "dev", "password": "dev"})
     assert status == 200, f"login {porta}: {status} {body}"
@@ -655,14 +669,16 @@ def _ws_frame(sock, opcode: int, payload: bytes) -> None:
     sock.sendall(cab + mask + mascarado)
 
 
-def _ws_abrir(porta: int, cookie: str | None = None, timeout: float = 8.0, tls: bool = False):
-    """Handshake do /ws/terminal; devolve (socket, status HTTP)."""
+def _ws_abrir(porta: int, cookie: str | None = None, timeout: float = 8.0,
+              tls: bool = False, path: str = "/ws/terminal"):
+    """Handshake do WebSocket (`/ws/terminal` ou `/ws/metrics`); devolve
+    (socket, status HTTP)."""
     sock = socket.create_connection(("127.0.0.1", porta), timeout=timeout)
     if tls:
         sock = _tls_context().wrap_socket(sock, server_hostname="127.0.0.1")
     chave = base64.b64encode(os.urandom(16)).decode()
     linhas = [
-        "GET /ws/terminal HTTP/1.1",
+        f"GET {path} HTTP/1.1",
         f"Host: 127.0.0.1:{porta}",
         "Upgrade: websocket",
         "Connection: Upgrade",
@@ -914,6 +930,27 @@ def main() -> int:
         assert _espera_porta(PY_PORT), "backend Python não subiu"
         assert _espera_porta(RS_PORT), "backend Rust não subiu"
         py_ck, rs_ck = login(PY_PORT), login(RS_PORT)
+
+        # 0. Contrato HTTP básico (espelha tests/test_api.py): 401 nos mesmos
+        # endpoints protegidos e cabeçalhos de segurança/cache iguais.
+        protegidos = [
+            "/api/system", "/api/disks", "/api/processes", "/api/settings",
+            "/api/network/processes", "/api/files/list", "/api/files/places",
+            "/api/files/mounts", "/api/transfers",
+        ]
+        py_401s = [req(PY_PORT, p)[0] for p in protegidos]
+        rs_401s = [req(RS_PORT, p)[0] for p in protegidos]
+        checar("401 nos mesmos endpoints protegidos",
+               py_401s == rs_401s == [401] * len(protegidos),
+               f"py={py_401s} rs={rs_401s}")
+        py_h = req_headers(PY_PORT, "/")
+        rs_h = req_headers(RS_PORT, "/")
+        checar("segurança: cabeçalhos do / idênticos", py_h == rs_h,
+               f"\n  py={py_h}\n  rs={rs_h}")
+        py_ha = req_headers(PY_PORT, "/api/system", py_ck)
+        rs_ha = req_headers(RS_PORT, "/api/system", rs_ck)
+        checar("segurança: cabeçalhos de /api idênticos", py_ha == rs_ha,
+               f"\n  py={py_ha}\n  rs={rs_ha}")
 
         # 1. /api/system — igualdade exata
         py_sys, rs_sys = req(PY_PORT, "/api/system", py_ck)[1], req(RS_PORT, "/api/system", rs_ck)[1]

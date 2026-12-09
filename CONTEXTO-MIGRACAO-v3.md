@@ -1,12 +1,13 @@
 # CONTEXTO DE TRABALHO — COBALTDECK: MIGRAÇÃO PYTHON → RUST (v3)
 
-Atualizado em 09/12/2026 (pós-Fase 3e) · substitui a v2 · passe este arquivo
+Atualizado em 09/12/2026 (pós-Fase 4) · substitui a v2 · passe este arquivo
 para a IA que vai continuar (junto com `rust/MIGRACAO.md`, o documento-mestre).
 
 ## 1. ESTADO ATUAL (09/12/2026)
 
 Branch local `rust` (NÃO publicada). Commits (do mais recente):
-- (mais recente) `feat(rust): Fase 3e — TLS nativo (rustls)` + este docs
+- (mais recente) `feat(rust): Fase 4 — paridade de testes, benchmark e deploy` + este docs
+- `feat(rust): Fase 3e — TLS nativo (rustls)`
 - `feat(rust): Fase 3d — mídias LTO/CD-DVD (beta)`
 - `feat(rust): Fase 3c — terminal PTY por WebSocket`
 - `7e741e5` docs: contexto v3 — estado pós-3b(2)
@@ -15,11 +16,14 @@ Branch local `rust` (NÃO publicada). Commits (do mais recente):
 - `86ae366` feat(rust): atualização automática pelo GitHub (NOVO recurso)
 - (antes: Fase 3b(1) transferências locais, 3a arquivos, 2a/2b coletores, 1 núcleo)
 
-**Fases concluídas**: 1, 2a, 2b, 3a, 3b(1), 3b(2), 3c, 3d, **3e** + auto-update.
-**Validação corrente**: cargo test **85/85**, paridade **136/136** (inclui
+**Fases concluídas**: 1, 2a, 2b, 3a, 3b(1), 3b(2), 3c, 3d, 3e, **4** + auto-update.
+**Validação corrente**: cargo test **85/85**, paridade **139/139** (inclui
 FTP, terminal com cliente WebSocket em stdlib, energia determinística,
-mídias LTO/CD-DVD e HTTPS/WSS com certificado de teste), build release/dev
-sem warnings.
+mídias LTO/CD-DVD, HTTPS/WSS com certificado de teste e checagens de
+contrato HTTP: 401, cabeçalhos de segurança e `Cache-Control`), build
+release/dev sem warnings. Benchmark e deploy em `rust/BENCHMARK.md`,
+`rust/tests/benchmark.py`, `deploy/install-rust.sh`/`painel-rust.service`;
+cobertura dos testes pytest em `rust/tests/COBERTURA-TESTES.md`.
 
 O que já funciona sobre o backend Rust (frontend intacto): login/PAM, visão
 geral WS, energia, discos/IPMI, rede por processo, arquivos LOCAIS e
@@ -75,10 +79,15 @@ por `request.url.scheme == "https"` OU `x-forwarded-proto: https`.
 Respostas `text/*` recebem `; charset=utf-8` como o Starlette. Detalhes e
 validação (136/136, seção `tls`) em `rust/MIGRACAO.md`.
 
-### 3d. FASE 4 — PARIDADE E ENTREGA — PRÓXIMO PASSO
-- Testes pytest de tests/ do Python (portar ou cobrir no harness)
-- Benchmark (memória sob 10 clientes WS, latência)
-- deploy/install-rust.sh, unit systemd, migração de dados
+### 3d. FASE 4 — PARIDADE E ENTREGA — CONCLUÍDA (09/12/2026)
+- Cobertura dos testes pytest mapeada em `rust/tests/COBERTURA-TESTES.md`;
+  três checagens novas de contrato HTTP elevam a paridade a **139/139**.
+- Benchmark em `rust/tests/benchmark.py` + resultados em `rust/BENCHMARK.md`
+  (`/api/processes` 156,5 → 3,8 ms; RSS 53,4 → 14,5 MB; 10 WS).
+- `deploy/install-rust.sh` (build ou `--no-build`, deps de runtime sem
+  Python, backup dos dados, certificado/env iguais) instala
+  `deploy/painel-rust.service` como `painel.service`; `/var/lib/painel` é
+  reutilizado sem conversão. Detalhes/validação em `rust/MIGRACAO.md`.
 
 ## 4. REGRAS DE OURO (valem todas as da v1)
 
@@ -94,17 +103,18 @@ validação (136/136, seção `tls`) em `rust/MIGRACAO.md`.
 8. Cancelamento cooperativo em FTP preserva o status "cancelled" (ver
    cancelavel/ftp_resultado em transfers.rs).
 
-## 5. PONTOS DE PARTIDA — Fase 4 (paridade e entrega)
+## 5. PONTOS DE PARTIDA — ENTREGA/VERIFICAÇÃO (pós-Fase 4)
 
-1. Comparar a suíte `tests/` do Python com os testes Rust: portar o que ainda
-   não tem equivalente (contratos de API e casos de borda) ou cobrir no
-   harness de paridade.
-2. Benchmark: memória RSS sob 10 clientes WS simultâneos e latência das
-   rotas principais (Python vs Rust), registrando ambiente e método.
-3. `deploy/install-rust.sh` + unit systemd, seguindo o deploy existente;
-   migração de dados (`/var/lib/painel`) sem perder histórico de energia,
-   preferências, montagens, jobs e usuários.
-4. Manter o frontend intacto e as mesmas variáveis de ambiente; validar o
-   serviço systemd com TLS real (`PANEL_TLS_CERT`/`PANEL_TLS_KEY`).
-5. Rodar `cargo test`, `cargo build --release` e a paridade completa antes de
-   cada commit de fase.
+A migração funcional está concluída; o que resta é a entrega real fora do
+ambiente de desenvolvimento:
+
+1. O `deploy/install-rust.sh` e o `painel.service` foram validados só com
+   `bash -n` — `systemctl`/`apt-get`/criação de certificado não rodam neste
+   ambiente. Testar num Debian 13 limpo (ou VM) antes de publicar.
+2. Conferir o serviço systemd com TLS real (`PANEL_TLS_CERT`/`PANEL_TLS_KEY`)
+   e o backup automático em `/var/backups/painel-pre-rust-*.tar.gz`.
+3. O benchmark (`rust/BENCHMARK.md`) é de VM compartilhada: números são ordem
+   de grandeza, não SLA. Repetir no hardware alvo se for usar como referência.
+4. Rodar `cargo test`, `cargo build --release` e a paridade completa antes de
+   qualquer commit/publicação; a paridade total é **139/139**.
+5. Manter o frontend intacto e as mesmas variáveis de ambiente.

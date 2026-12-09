@@ -253,9 +253,46 @@ Medido nesta máquina (mesma carga, amostrador a 1 s + processos):
 
 ### Fase 4 — paridade e entrega
 
-- [ ] Paridade de testes com `tests/` do Python
-- [ ] Benchmark comparativo (memória sob 10 clientes WS, latência das rotas)
-- [ ] `deploy/install-rust.sh`, unit systemd e migração de dados existentes
+- [x] **Paridade de testes com `tests/` do Python**: `rust/tests/COBERTURA-TESTES.md`
+      mapeia cada teste pytest para o teste unitário Rust ou checagem do
+      harness; três checagens novas fecham lacunas de contrato HTTP (401 nos
+      mesmos endpoints protegidos, cabeçalhos de segurança do `/` e de `/api`,
+      incluindo `Cache-Control: no-store`).
+- [x] **Benchmark comparativo**: `rust/tests/benchmark.py` mede latência
+      (mediana/p95), RSS em repouso e com 10 clientes WS. Resultados em
+      `rust/BENCHMARK.md` (ex.: `/api/processes` 156,5 ms → 3,8 ms; RSS
+      53,4 MB → 14,5 MB).
+- [x] **Deploy/instalação**: `deploy/install-rust.sh` (build ou binário pronto,
+      dependências de runtime sem Python, certificado e `painel.env` iguais)
+      instala `deploy/painel-rust.service` como o mesmo unit `painel.service`
+      apontando para `/opt/painel/cobaltdeck` com `PANEL_STATIC_DIR`.
+- [x] **Migração de dados**: `/var/lib/painel` é reutilizado sem conversão
+      (`settings.json`, `users.json`, `energy_history.jsonl`,
+      `energy_current.json`, `transfers.json`, `media_jobs.json`, `mounts.json`
+      têm os mesmos nomes/formatos); o instalador para o serviço antigo e cria
+      backup em `/var/backups/painel-pre-rust-*.tar.gz` antes da troca.
+
+### Validação da Fase 4 (09/12/2026)
+
+- **cargo test**: 85/85 (sem regressões).
+- **Paridade Python ↔ Rust**: **139/139 checagens**. Além das seções
+  existentes, três checagens espelham `tests/test_api.py`: os mesmos 9
+  endpoints devolvem 401 sem sessão; cabeçalhos de segurança do `/`
+  (CSP/nosniff/DENY/referrer) idênticos; e `/api/system` idêntico incluindo
+  `Cache-Control: no-store` e `Content-Type`.
+- **Benchmark**: `rust/tests/benchmark.py` (latência mediana/p95, RSS em
+  repouso e com 10 WS). Destaques: `/api/processes` **156,5 → 3,8 ms**,
+  `/api/system` **3,2 → 1,6 ms**, `/` **6,8 → 2,1 ms**; RSS **53,4 → 14,5 MB**.
+  Números e método em `rust/BENCHMARK.md` (indicativos, dependem da VM).
+- **Cobertura dos testes pytest**: `rust/tests/COBERTURA-TESTES.md` mapeia
+  cada arquivo/caso de `tests/` para testes unitários Rust ou checagens do
+  harness, incluindo os casos que no Python usam `monkeypatch`.
+- **Deploy**: `deploy/install-rust.sh` + `deploy/painel-rust.service`
+  (instalado como `painel.service`) e migração sem conversão com backup
+  automático. O script foi validado com `bash -n`; a execução real de
+  `systemctl`/`apt` não roda neste ambiente de desenvolvimento.
+- **Limitação consciente**: o benchmark é de uma VM compartilhada; sirva como
+  ordem de grandeza, não como SLA.
 
 ### Validação da Fase 3a (05/12/2026)
 
@@ -283,7 +320,7 @@ PANEL_DEV_AUTH=usuario:senha PANEL_PORT=9443 PANEL_HOST=127.0.0.1 \
 Testes: `cargo test` da suíte atual e paridade contra o backend Python com
 `python3 rust/tests/paridade.py` (exige o venv do Python em `PANEL_PYTHON`,
 padrão `/tmp/opencode/cobaltdeck-venv/bin/python`). A contagem de checagens
-cresce a cada fase — hoje são 136 (128 anteriores + 8 de TLS).
+cresce a cada fase — hoje são 139 (136 anteriores + 3 de contrato HTTP).
 
 ## Resultado da validação da Fase 1 (03/12/2026)
 

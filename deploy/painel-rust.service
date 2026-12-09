@@ -1,0 +1,19 @@
+[Unit]
+Description=Painel do servidor (Rust)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/painel
+ExecStart=/opt/painel/cobaltdeck
+EnvironmentFile=-/etc/painel/painel.env
+# O binário não embute o caminho do frontend no alvo; aponte explicitamente.
+Environment=PANEL_STATIC_DIR=/opt/painel/static
+Restart=on-failure
+RestartSec=3
+# Roda como root porque o login usa PAM (/etc/shadow) e o terminal e os arquivos
+# precisam assumir o usuário que entrou. Não exponha a porta na internet.
+
+[Install]
+WantedBy=multi-user.target
