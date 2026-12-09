@@ -30,6 +30,15 @@ apt-get install -y -qq libpam0g iproute2 util-linux smartmontools mdadm lvm2 \
   cifs-utils file openssl ipmitool mt-st xorriso eject
 
 BIN="$SRC/rust/target/release/cobaltdeck"
+# `sudo` costuma limpar o PATH do usuário; procura o cargo do root e do
+# usuário que chamou o sudo (rustup instala em ~/.cargo/bin).
+for dir in "/root/.cargo/bin" "${SUDO_USER:+/home/$SUDO_USER/.cargo/bin}" "$HOME/.cargo/bin"; do
+  if [[ -n "$dir" && -d "$dir" ]]; then
+    PATH="$dir:$PATH"
+  fi
+done
+export PATH
+
 if [[ $BUILD -eq 1 ]]; then
   if ! command -v cargo >/dev/null 2>&1; then
     echo "cargo não encontrado. Instale o Rust (https://rustup.rs) ou use --no-build" >&2
@@ -47,7 +56,7 @@ fi
 mkdir -p "$DEST" /etc/painel/tls "$DATA" /mnt/painel
 
 # 1. Para o serviço antigo antes de mexer nos dados/binário.
-if systemctl list-unit-files painel.service >/dev/null 2>&1; then
+if command -v systemctl >/dev/null 2>&1; then
   systemctl stop painel >/dev/null 2>&1 || true
 fi
 
@@ -86,10 +95,15 @@ EOF
 fi
 
 # 5. Unit systemd (mesmo nome `painel`, agora ExecStart do binário Rust).
-install -m 644 "$SRC/deploy/painel-rust.service" /etc/systemd/system/painel.service
-systemctl daemon-reload
-systemctl enable painel >/dev/null 2>&1 || true
-systemctl restart painel
+if command -v systemctl >/dev/null 2>&1; then
+  install -m 644 "$SRC/deploy/painel-rust.service" /etc/systemd/system/painel.service
+  systemctl daemon-reload
+  systemctl enable painel >/dev/null 2>&1 || true
+  systemctl restart painel
+else
+  echo "aviso: systemctl não encontrado; unit NÃO instalada. Rode o binário manualmente:" >&2
+  echo "  PANEL_STATIC_DIR=$DEST/static $DEST/cobaltdeck" >&2
+fi
 
 IP_OUT="$(hostname -I | awk '{print $1}')"
 echo "Pronto! Acesse: https://${IP_OUT:-localhost}:9443  (certificado autoassinado)"
