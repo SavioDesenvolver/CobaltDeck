@@ -201,7 +201,7 @@ fn stat_entry(p: &Path) -> Value {
         "is_link": is_link,
         "link_target": if is_link { json!(fs::read_link(p).map(|t| t.to_string_lossy().into_owned()).unwrap_or_default()) } else { Value::Null },
         "size": if is_dir { 0 } else { sb.st_size },
-        "mtime": sb.st_mtime as f64,
+        "mtime": sb.st_mtime as f64 + sb.st_mtime_nsec as f64 / 1_000_000_000.0,
         "mode": format!("0o{:o}", sb.st_mode & 0o7777),
         "owner": user_name(sb.st_uid),
         "group": group_name(sb.st_gid),

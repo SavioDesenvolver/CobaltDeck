@@ -167,6 +167,15 @@ def secao_files(porta: int, cookie: str, base: str) -> dict:
         pass
     r["upload"] = [st_up, body_up]  # headers de transporte (date/server) não fazem parte da API
     r["list_apos"] = sem_volatile(req(porta, f"/api/files/list?path={base}", cookie)[1])
+    _, bruto_apos = req(porta, f"/api/files/list?path={base}", cookie)
+    entrada = next((e for e in bruto_apos.get("entries", []) if e.get("name") == "nota.txt"), {})
+    # mtime é float com fração em segundos (como os.stat().st_mtime no Python);
+    # `sem_volatile` remove o campo da comparação estrutural, então conferimos
+    # aqui contra o stat real do arquivo recém-enviado.
+    r["mtime_confere"] = (
+        isinstance(entrada.get("mtime"), float)
+        and abs(entrada["mtime"] - os.stat(f"{base}/nota.txt").st_mtime) < 1e-6
+    )
     st, dl, hdrs = req_raw(porta, f"/api/files/download?path={base}/nota.txt", cookie)
     r["download_bytes"] = dl.decode()
     r["download_cd"] = hdrs.get("Content-Disposition", "")
@@ -895,6 +904,353 @@ def secao_media(porta: int, cookie: str, base: str) -> dict:
     return r
 
 
+def secao_ui(porta: int) -> dict:
+    """Todo o frontend servido byte a byte: arquivos, tipos e HEAD."""
+    import hashlib
+
+    def bruto(path: str, method: str = "GET"):
+        import http.client
+
+        c = http.client.HTTPConnection("127.0.0.1", porta, timeout=15)
+        try:
+            c.request(method, path)
+            r = c.getresponse()
+            corpo = r.read()
+            return [r.status, r.getheader("Content-Type"), len(corpo), hashlib.sha256(corpo).hexdigest()]
+        finally:
+            c.close()
+
+    raiz = RAIZ / "static"
+    r: dict = {}
+    for p in sorted(raiz.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = "/" + p.relative_to(raiz).as_posix()
+        r[rel] = [bruto(rel), bruto(rel, "HEAD")]
+    r["/"] = bruto("/")
+    r["/index.html"] = bruto("/index.html")
+    return r
+
+
+def secao_ui_refs(porta: int) -> dict:
+    """Todo recurso local referenciado pelo HTML carrega (status 200)."""
+    import http.client
+    import re
+
+    c = http.client.HTTPConnection("127.0.0.1", porta, timeout=10)
+    try:
+        c.request("GET", "/")
+        html = c.getresponse().read().decode("utf-8", "replace")
+    finally:
+        c.close()
+    refs = sorted(set(re.findall(r'(?:src|href)="([^"]+)"', html)))
+    locais = [
+        x for x in refs
+        if not x.startswith(("http://", "https://", "//", "#", "data:", "mailto:", "ws:", "wss:"))
+    ]
+    out = {}
+    for ref in locais:
+        c = http.client.HTTPConnection("127.0.0.1", porta, timeout=10)
+        try:
+            c.request("GET", ref)
+            out[ref] = c.getresponse().status
+        finally:
+            c.close()
+    return out
+
+
+def secao_processos(porta: int, cookie: str) -> dict:
+    """Linhas de /api/processes e invariantes contra o /proc real.
+
+    O sysinfo lista threads como processos; o psutil lista só processos. Este
+    teste falha se algum PID não existir em /proc, se cmd/user vierem vazios
+    ou se a contagem de threads divergir de `/proc/<pid>/status`.
+    """
+    rows = req(porta, "/api/processes?sort=cpu&limit=200", cookie)[1].get("rows", [])
+    por_pid = {r["pid"]: r for r in rows}
+
+    def threads_proc(pid: int):
+        try:
+            with open(f"/proc/{pid}/status", encoding="utf-8", errors="replace") as f:
+                for linha in f:
+                    if linha.startswith("Threads:"):
+                        return int(linha.split()[1])
+        except OSError:
+            return None
+        return None
+
+    divergentes, exatos = [], 0
+    for pid, r in por_pid.items():
+        real = threads_proc(pid)
+        if real is None:
+            continue
+        if r.get("threads") == real:
+            exatos += 1
+        elif abs(r.get("threads", 0) - real) > 1:
+            divergentes.append((pid, r.get("threads"), real))
+    total = max(1, len(por_pid))
+    return {
+        "linhas": por_pid,
+        "nao_sao_processos": sorted(p for p in por_pid if not os.path.isdir(f"/proc/{p}")),
+        "sem_cmd": sorted(p for p, r in por_pid.items() if not r.get("cmd")),
+        "sem_usuario": sorted(p for p, r in por_pid.items() if r.get("user") in ("", "?")),
+        "threads_invalidas": sorted(
+            p for p, r in por_pid.items()
+            if not isinstance(r.get("threads"), int) or r["threads"] < 1
+        ),
+        "threads_fora_do_proc": divergentes,
+        "threads_exatos_pct": exatos / total,
+    }
+
+
+def secao_arquivos_extra(porta: int, cookie: str, base: str) -> dict:
+    """`/api/files/copy` e `/api/files/move` pela ponte HTTP (sucesso + erro).
+
+    Diferente de `/api/transfers`, estes endpoints devolvem o job SEM o
+    envelope `{"job": ...}` (como no Python) — o id vem direto na raiz.
+    """
+    def espera(jid: str, timeout: float = 30.0):
+        if not jid:
+            return None
+        fim = time.time() + timeout
+        while time.time() < fim:
+            _, data = req(porta, "/api/transfers", cookie)
+            for j in data.get("jobs", []):
+                if j.get("id") == jid and j.get("status") in ("done", "error", "cancelled"):
+                    return j
+            time.sleep(0.08)
+        return None
+
+    def job_id(resposta: dict) -> str:
+        return (resposta.get("job") or resposta).get("id") or ""
+
+    r: dict = {}
+    shutil.rmtree(base, ignore_errors=True)
+    os.makedirs(f"{base}/origem/sub")
+    open(f"{base}/origem/a.txt", "wb").write(b"alpha\n")
+    open(f"{base}/origem/sub/b.bin", "wb").write(b"beta" * 1000)
+    # mtime fixo: cada backend recria os arquivos em instantes diferentes e a
+    # cópia preserva mtime (copystat), então a árvore só é comparável assim.
+    for caminho in (f"{base}/origem/a.txt", f"{base}/origem/sub/b.bin"):
+        os.utime(caminho, (1600000000, 1600000000))
+    os.makedirs(f"{base}/dst")
+    st, body = req(porta, "/api/files/copy", cookie, "POST",
+                   {"src": f"{base}/origem", "dst_dir": f"{base}/dst"})
+    job = espera(job_id(body))
+    r["copy"] = [st, _nub_job(job) if job else None, _arvore(f"{base}/dst")]
+
+    os.makedirs(f"{base}/mover")
+    open(f"{base}/mover/x.txt", "wb").write(b"x\n")
+    os.utime(f"{base}/mover/x.txt", (1600000001, 1600000001))
+    os.makedirs(f"{base}/mover_dst")
+    st2, body2 = req(porta, "/api/files/move", cookie, "POST",
+                     {"src": f"{base}/mover", "dst_dir": f"{base}/mover_dst"})
+    job2 = espera(job_id(body2))
+    r["move"] = [st2, _nub_job(job2) if job2 else None, _arvore(f"{base}/mover_dst"),
+                 os.path.exists(f"{base}/mover")]
+
+    st3, body3 = req(porta, "/api/files/copy", cookie, "POST",
+                     {"src": f"{base}/fantasma", "dst_dir": f"{base}/dst"})
+    job3 = espera(job_id(body3))
+    r["copy_inexistente"] = [st3, _nub_job(job3) if job3 else None]
+    return r
+
+
+def secao_config_extra(porta: int, cookie: str) -> dict:
+    """POST de settings válido persiste; parâmetros inválidos dão 422 idêntico."""
+    r: dict = {}
+    patch = {
+        "power_idle_w": 21.5, "power_max_w": 77.5, "resolve_dns": False,
+        "beta_media_drives": False, "energy_price_per_kwh": 0.99,
+        "energy_currency": "US$",
+    }
+    r["post"] = req(porta, "/api/settings", cookie, "POST", patch)
+    r["get"] = req(porta, "/api/settings", cookie)[1]["settings"]
+    casos = [
+        "/api/processes?sort=xpto",
+        "/api/processes?limit=0",
+        "/api/processes?limit=201",
+        "/api/processes?limit=abc",
+        "/api/network/processes?local=xpto",
+        "/api/files/download",
+        "/api/files/view",
+        "/api/energy/history?days=-1",
+        "/api/energy/profile?days=-1",
+    ]
+    r["erros"] = {p: req(porta, p, cookie) for p in casos}
+    return r
+
+
+def _shape(v):
+    """Assinatura recursiva de tipos (ignora valores voláteis)."""
+    if isinstance(v, dict):
+        return {k: _shape(x) for k, x in sorted(v.items())}
+    if isinstance(v, list):
+        return [_shape(v[0])] if v else []
+    if isinstance(v, bool):
+        return "bool"
+    if isinstance(v, (int, float)):
+        return "number"
+    if isinstance(v, str):
+        return "str"
+    if v is None:
+        return "null"
+    return type(v).__name__
+
+
+def secao_ws_metrics(porta: int, cookie: str) -> dict:
+    """Protocolo do /ws/metrics: hello (sistema idêntico) e sample (forma)."""
+    r: dict = {}
+    sock, status = _ws_abrir(porta, cookie, path="/ws/metrics")
+    r["handshake"] = status
+    hello = sample = None
+    if status == 101:
+        try:
+            sock.settimeout(10.0)
+            hello = _ws_ler_json(sock)
+            # o amostrador publica a cada ~1 s; lê pelo menos um sample
+            for _ in range(3):
+                msg = _ws_ler_json(sock)
+                if msg is None:
+                    break
+                if isinstance(msg, dict) and msg.get("type") == "sample":
+                    sample = msg
+                    break
+        except Exception as exc:  # noqa: BLE001
+            r["excecao"] = type(exc).__name__
+    sock.close()
+    if isinstance(hello, dict):
+        r["hello_tipo"] = hello.get("type")
+        r["hello_chaves"] = sorted(hello)
+        r["hello_sistema"] = hello.get("system")
+        r["hello_sistema_forma"] = _shape(hello.get("system"))
+        hist = hello.get("history")
+        r["history_len_positiva"] = isinstance(hist, list) and len(hist) > 0
+        r["history_forma"] = _shape(hist)
+    if isinstance(sample, dict):
+        r["sample"] = _shape(sample)
+    sock2, status2 = _ws_abrir(porta, None, path="/ws/metrics")
+    sock2.close()
+    r["sem_sessao"] = status2
+    return r
+
+
+def secao_corpos(porta: int, cookie: str) -> dict:
+    """Validação de corpo no formato do FastAPI/Pydantic: `missing`,
+    `string_type`, `float_parsing`, `bool_parsing`/`bool_type`, `int_parsing`,
+    `int_from_float`, `list_type`, `model_attributes_type` e `json_invalid`
+    (mensagens e posições do decoder do CPython)."""
+    casos = [
+        ("login vazio", "/api/login", {}),
+        ("login sem senha", "/api/login", {"username": "dev"}),
+        ("login user null", "/api/login", {"username": None, "password": "x"}),
+        ("login user int", "/api/login", {"username": 1, "password": "dev"}),
+        ("login corpo null", "/api/login", None),
+        ("login corpo vazio", "/api/login", b""),
+        ("login lista", "/api/login", [1]),
+        ("login numero", "/api/login", b"5"),
+        ("json objeto aberto", "/api/login", b"{"),
+        ("json [1,", "/api/login", b"[1,"),
+        ("json abc", "/api/login", b"abc"),
+        ("json unterm", "/api/login", b'"unterminated'),
+        ("json extra", "/api/login", b"{} extra"),
+        ("json valor ausente", "/api/login", b'{"a":}'),
+        ("json dois pontos", "/api/login", b'{"a" 1}'),
+        ("json trailing comma", "/api/login", b'{"a":1,}'),
+        ("json trailing array", "/api/login", b"[1,]"),
+        ("json invalid escape", "/api/login", b'"\\q"'),
+        ("json control char", "/api/login", b'"a\x01b"'),
+        ("json uXXXX", "/api/login", b'"\\uZZZZ"'),
+        ("login ok extra", "/api/login", {"username": "dev", "password": "dev", "x": 1}),
+        ("settings float str", "/api/settings", {"power_idle_w": "abc"}),
+        ("settings float bool", "/api/settings", {"power_idle_w": True}),
+        ("settings float null", "/api/settings", {"power_idle_w": None}),
+        ("settings float lista", "/api/settings", {"power_idle_w": []}),
+        ("settings bool int1", "/api/settings", {"resolve_dns": 1}),
+        ("settings bool int2", "/api/settings", {"resolve_dns": 2}),
+        ("settings bool str ok", "/api/settings", {"resolve_dns": "true"}),
+        ("settings bool str ruim", "/api/settings", {"resolve_dns": "talvez"}),
+        ("settings str int", "/api/settings", {"energy_currency": 1}),
+        ("settings float str num", "/api/settings", {"power_idle_w": "18.5"}),
+        ("prefs int", "/api/preferences", {"accent": 1}),
+        ("prefs null", "/api/preferences", {"accent": None}),
+        ("mkdir vazio", "/api/files/mkdir", {}),
+        ("mkdir so path", "/api/files/mkdir", {"path": "/tmp"}),
+        ("mkdir name null", "/api/files/mkdir", {"path": "/tmp", "name": None}),
+        ("mkdir path int", "/api/files/mkdir", {"path": 1, "name": "x"}),
+        ("rename vazio", "/api/files/rename", {}),
+        ("delete vazio", "/api/files/delete", {}),
+        ("move vazio", "/api/files/move", {}),
+        ("copy vazio", "/api/files/copy", {}),
+        ("mount vazio", "/api/files/mounts", {}),
+        ("mount name null", "/api/files/mounts", {"kind": "smb", "name": None, "host": "h"}),
+        ("mount port str", "/api/files/mounts", {"kind": "smb", "host": "h", "port": "abc"}),
+        ("mount port frac", "/api/files/mounts", {"kind": "smb", "host": "h", "port": 123.5}),
+        ("mount base_path null", "/api/files/mounts", {"kind": "smb", "host": "h", "base_path": None}),
+        ("mount tls str", "/api/files/mounts", {"kind": "smb", "host": "h", "tls": "sim"}),
+        ("mount kind int", "/api/files/mounts", {"kind": 1}),
+        ("transfer vazio", "/api/transfers", {}),
+        ("transfer sources str", "/api/transfers", {"op": "copy", "sources": "x", "dst_dir": "/tmp"}),
+        ("transfer sources null", "/api/transfers", {"op": "copy", "sources": None, "dst_dir": "/tmp"}),
+        ("transfer item null", "/api/transfers", {"op": "copy", "sources": [None], "dst_dir": "/tmp"}),
+        ("transfer op null", "/api/transfers", {"op": None, "sources": [], "dst_dir": "/tmp"}),
+        ("ipmi vazio", "/api/ipmi/fan", {}),
+        ("ipmi mode int", "/api/ipmi/fan", {"mode": 1}),
+        ("ipmi pct float frac", "/api/ipmi/fan", {"mode": "auto", "target_pct": 50.5}),
+        ("ipmi pct str", "/api/ipmi/fan", {"mode": "auto", "target_pct": "50"}),
+        ("lto control vazio", "/api/media/lto/control", {}),
+        ("lto control device int", "/api/media/lto/control", {"device": 1, "action": "status"}),
+        ("lto list rewind str", "/api/media/lto/list", {"device": "/dev/nst0", "rewind_first": "x"}),
+        ("lto list rewind null", "/api/media/lto/list", {"device": "/dev/nst0", "rewind_first": None}),
+        ("lto read members item null", "/api/media/lto/read",
+         {"device": "/dev/nst0", "dst_dir": "/tmp", "members": [None]}),
+        ("lto write mode null", "/api/media/lto/write", {"device": "/dev/nst0", "sources": [], "mode": None}),
+        ("optical read filename null", "/api/media/optical/read_iso",
+         {"device": "/dev/sr0", "dst_dir": "/tmp", "filename": None}),
+        ("optical write eject str", "/api/media/optical/write_iso",
+         {"device": "/dev/sr0", "iso_path": "/x.iso", "eject_after": "x"}),
+        ("optical files volume null", "/api/media/optical/write_files",
+         {"device": "/dev/sr0", "sources": [], "volume_label": None}),
+        ("optical control vazio", "/api/media/optical/control", {}),
+        ("list erro 200", "/api/files/list?path=/naoexiste-xyz", None, "GET"),
+        ("list path vazio", "/api/files/list?path=", None, "GET"),
+        ("download path vazio", "/api/files/download?path=", None, "GET"),
+    ]
+
+    def bruto(path: str, method: str, body):
+        import http.client
+
+        c = http.client.HTTPConnection("127.0.0.1", porta, timeout=15)
+        h = {"Cookie": cookie, "Content-Type": "application/json"}
+        data = None if body is None else (body if isinstance(body, (bytes, bytearray)) else json.dumps(body).encode())
+        try:
+            c.request(method, path, body=data, headers=h)
+            r = c.getresponse()
+            b = r.read()
+            try:
+                parsed = json.loads(b.decode())
+            except Exception:
+                parsed = b.decode("utf-8", "replace")
+            return [r.status, parsed]
+        finally:
+            c.close()
+
+    r: dict = {}
+    for caso in casos:
+        nome, path, body = caso[0], caso[1], caso[2]
+        method = caso[3] if len(caso) > 3 else "POST"
+        resposta = bruto(path, method, body)
+        if nome == "list path vazio":
+            # Lista a raiz: as entradas de /proc mudam entre as duas chamadas
+            # (processos nascem/morrem). Compara só o envelope + metadados.
+            dados = resposta[1] if isinstance(resposta[1], dict) else {}
+            resposta = [resposta[0], sorted(dados),
+                        dados.get("path"), dados.get("parent"),
+                        dados.get("remote"), isinstance(dados.get("entries"), list)]
+        r[nome] = resposta
+    return r
+
+
 def _tls_headers(porta: int, path: str):
     """GET via HTTPS devolvendo só (status, Content-Type)."""
     import http.client
@@ -1004,6 +1360,18 @@ def main() -> int:
             # Evita despejar corpos estáticos grandes no detalhe de falha.
             detalhe = (f"\n  py={str(py_v)[:300]}\n  rs={str(rs_v)[:300]}")
             checar(f"roteamento/{campo} idêntico", py_v == rs_v, detalhe)
+
+        # 0c. Interface web: TODO o static/ é servido igual (bytes, tipo, HEAD).
+        # O Rust não tem frontend próprio — serve o mesmo diretório; este teste
+        # prova que a UI no navegador é idêntica à do backend Python.
+        py_ui, rs_ui = secao_ui(PY_PORT), secao_ui(RS_PORT)
+        for campo in py_ui:
+            checar(f"ui/{campo} idêntico", py_ui[campo] == rs_ui[campo],
+                   f"\n  py={py_ui[campo]}\n  rs={rs_ui[campo]}")
+        py_refs, rs_refs = secao_ui_refs(PY_PORT), secao_ui_refs(RS_PORT)
+        checar("ui: recursos do index.html carregam nos dois",
+               py_refs == rs_refs and all(v == 200 for v in py_refs.values()),
+               f"py={py_refs} rs={rs_refs}")
 
         # 1. /api/system — igualdade exata
         py_sys, rs_sys = req(PY_PORT, "/api/system", py_ck)[1], req(RS_PORT, "/api/system", rs_ck)[1]
@@ -1122,6 +1490,52 @@ def main() -> int:
             checar("netproc: linhas presentes nos dois", py_row is None and rs_row is None,
                    f"py={py_row is not None} rs={rs_row is not None}")
 
+        # 10c-bis. Processos: sem threads como linhas, cmd/user reais e os
+        # mesmos campos para os PIDs que existem nos dois backends.
+        # Dois snapshots por backend: só comparamos PIDs cujos campos são
+        # estáveis no PRÓPRIO backend (threads nascem/morrem o tempo todo).
+        py_a = secao_processos(PY_PORT, py_ck)
+        rs_a = secao_processos(RS_PORT, rs_ck)
+        for nome, dados in (("py", py_a), ("rs", rs_a)):
+            checar(f"processos/{nome}: só PIDs de processo (sem threads)",
+                   dados["nao_sao_processos"] == [],
+                   f"pids sem /proc: {dados['nao_sao_processos'][:10]}")
+            checar(f"processos/{nome}: cmd preenchido", dados["sem_cmd"] == [],
+                   f"sem cmd: {dados['sem_cmd'][:10]}")
+            checar(f"processos/{nome}: usuário resolvido", dados["sem_usuario"] == [],
+                   f"sem usuário: {dados['sem_usuario'][:10]}")
+            checar(f"processos/{nome}: threads >= 1", dados["threads_invalidas"] == [],
+                   f"threads inválidas: {dados['threads_invalidas'][:10]}")
+            # Contagem de threads bate com /proc/<pid>/status (verdade real).
+            # O bug clássico do sysinfo (tasks como processos) dava threads
+            # erradas em ~100% das linhas; aqui exigimos >= 90% exatos e
+            # tolerância de 1 para os poucos processos com churn real.
+            checar(f"processos/{nome}: threads = /proc (≥90% exatos)",
+                   dados["threads_fora_do_proc"] == []
+                   and dados["threads_exatos_pct"] >= 0.9,
+                   f"fora do /proc: {dados['threads_fora_do_proc'][:6]} "
+                   f"exatos={dados['threads_exatos_pct']:.0%}")
+
+        comuns = sorted(set(py_a["linhas"]) & set(rs_a["linhas"]))
+        difs_campos = []
+        for pid in comuns:
+            a, b = py_a["linhas"][pid], rs_a["linhas"][pid]
+            # Kernel threads (cmd "[...]") trocam o comm em execução
+            # (kworker/2:0-events ↔ mm_percpu_wq): nome/cmd não são estáveis
+            # entre os dois snapshots e o psutil também não os estende.
+            kernel = (a.get("cmd") or "").startswith("[") or (b.get("cmd") or "").startswith("[")
+            if a.get("user") != b.get("user"):
+                difs_campos.append((pid, "user", a.get("user"), b.get("user")))
+            if not kernel:
+                for campo in ("name", "cmd"):
+                    if a.get(campo) != b.get(campo):
+                        difs_campos.append((pid, campo, a.get(campo), b.get(campo)))
+        checar("processos: campos iguais nos PIDs comuns", difs_campos == [],
+               f"divergências: {difs_campos[:8]}")
+        cobertura = len(comuns) / max(1, min(len(py_a["linhas"]), len(rs_a["linhas"])))
+        checar("processos: cobertura de PIDs >= 80%", cobertura >= 0.8,
+               f"py={len(py_a['linhas'])} rs={len(rs_a['linhas'])} comuns={len(comuns)}")
+
         # 10d. Arquivos: mesma sequência sobre o MESMO diretório (reset entre os dois)
         base = "/tmp/opencode/paridade-files"
         def reset_base():
@@ -1141,6 +1555,15 @@ def main() -> int:
         checar("files/places idêntico", py_pl == rs_pl,
                f"py={json.dumps(py_pl)[:300]} rs={json.dumps(rs_pl)[:300]}")
 
+        # 10d-bis. /api/files/copy e /api/files/move pela ponte HTTP.
+        base_extra = "/tmp/opencode/paridade-files-extra"
+        py_fx = secao_arquivos_extra(PY_PORT, py_ck, base_extra)
+        rs_fx = secao_arquivos_extra(RS_PORT, rs_ck, base_extra)
+        for campo in py_fx:
+            checar(f"files_extra/{campo} idêntico", py_fx[campo] == rs_fx[campo],
+                   f"\n  py={json.dumps(py_fx[campo], ensure_ascii=False, default=str)[:400]}"
+                   f"\n  rs={json.dumps(rs_fx[campo], ensure_ascii=False, default=str)[:400]}")
+
         # 10e. Transferências: copy/move em segundo plano, erros e cancelamento
         py_xf = secao_transfers(PY_PORT, py_ck)
         rs_xf = secao_transfers(RS_PORT, rs_ck)
@@ -1148,6 +1571,41 @@ def main() -> int:
             checar(f"transfers/{campo} idêntico", py_xf[campo] == rs_xf[campo],
                    f"\n  py={json.dumps(py_xf[campo], ensure_ascii=False, default=str)[:300]}"
                    f"\n  rs={json.dumps(rs_xf[campo], ensure_ascii=False, default=str)[:300]}")
+
+        # 10e-bis. POST de settings válido + validação de query (422 do FastAPI).
+        py_cfg = secao_config_extra(PY_PORT, py_ck)
+        rs_cfg = secao_config_extra(RS_PORT, rs_ck)
+        for campo in ("post", "get"):
+            checar(f"config_extra/{campo} idêntico", py_cfg[campo] == rs_cfg[campo],
+                   f"\n  py={json.dumps(py_cfg[campo], ensure_ascii=False)[:400]}"
+                   f"\n  rs={json.dumps(rs_cfg[campo], ensure_ascii=False)[:400]}")
+        for campo in py_cfg["erros"]:
+            checar(f"config_extra/erro {campo} idêntico",
+                   py_cfg["erros"][campo] == rs_cfg["erros"][campo],
+                   f"\n  py={json.dumps(py_cfg['erros'][campo], ensure_ascii=False)[:400]}"
+                   f"\n  rs={json.dumps(rs_cfg['erros'][campo], ensure_ascii=False)[:400]}")
+        # `resolve` NÃO é parâmetro do Python (sai das configurações): query
+        # extra é ignorada → 200. Corpos ao vivo divergem por natureza; compara
+        # status e estrutura.
+        py_rl = req(PY_PORT, "/api/network/processes?resolve=xpto", py_ck)
+        rs_rl = req(RS_PORT, "/api/network/processes?resolve=xpto", rs_ck)
+        py_lin = py_rl[1].get("rows", [{}])[0] if py_rl[1].get("rows") else {}
+        rs_lin = rs_rl[1].get("rows", [{}])[0] if rs_rl[1].get("rows") else {}
+        checar("config_extra: query extra (resolve=xpto) ignorada nos dois",
+               py_rl[0] == rs_rl[0] == 200
+               and sorted(py_rl[1]) == sorted(rs_rl[1])
+               and sorted(py_lin) == sorted(rs_lin)
+               and sorted((py_lin.get("dests") or [{}])[0]) == sorted((rs_lin.get("dests") or [{}])[0]),
+               f"py={py_rl[0]}/{sorted(py_rl[1])}/{sorted(py_lin)} "
+               f"rs={rs_rl[0]}/{sorted(rs_rl[1])}/{sorted(rs_lin)}")
+
+        # 10e-ter. Validação de corpos no formato do FastAPI/Pydantic.
+        py_corpos = secao_corpos(PY_PORT, py_ck)
+        rs_corpos = secao_corpos(RS_PORT, rs_ck)
+        for campo in py_corpos:
+            checar(f"corpos/{campo} idêntico", py_corpos[campo] == rs_corpos[campo],
+                   f"\n  py={json.dumps(py_corpos[campo], ensure_ascii=False)[:400]}"
+                   f"\n  rs={json.dumps(rs_corpos[campo], ensure_ascii=False)[:400]}")
 
         # 10f. Montagens FTP: mini servidor FTP de teste + mesma sequência nos dois
         ftp_porta = _porta_livre()
@@ -1204,6 +1662,21 @@ def main() -> int:
         checar("terminal: sem sessão rejeitado com 403 nos dois",
                py_term["sem_sessao"] == rs_term["sem_sessao"] == 403,
                f"py={py_term['sem_sessao']} rs={rs_term['sem_sessao']}")
+
+        # 10g-bis. WebSocket de métricas: hello/sample e rejeição sem sessão.
+        py_wsm = secao_ws_metrics(PY_PORT, py_ck)
+        rs_wsm = secao_ws_metrics(RS_PORT, rs_ck)
+        for campo in ("handshake", "hello_tipo", "hello_chaves", "hello_sistema",
+                      "hello_sistema_forma", "history_len_positiva", "history_forma",
+                      "sample", "sem_sessao"):
+            checar(f"ws/metrics/{campo} idêntico", py_wsm.get(campo) == rs_wsm.get(campo),
+                   f"py={json.dumps(py_wsm.get(campo), ensure_ascii=False)[:400]} "
+                   f"rs={json.dumps(rs_wsm.get(campo), ensure_ascii=False)[:400]}")
+        checar("ws/metrics: handshake 101 e sem sessão 403",
+               py_wsm["handshake"] == rs_wsm["handshake"] == 101
+               and py_wsm["sem_sessao"] == rs_wsm["sem_sessao"] == 403,
+               f"py={py_wsm['handshake']}/{py_wsm['sem_sessao']} "
+               f"rs={rs_wsm['handshake']}/{rs_wsm['sem_sessao']}")
 
         # 10h. Mídias LTO/CD-DVD (beta): gate, inventário fixture e validações
         media_base = "/tmp/opencode/paridade-media"

@@ -17,7 +17,7 @@ Branch local `rust` (NÃO publicada). Commits (do mais recente):
 - (antes: Fase 3b(1) transferências locais, 3a arquivos, 2a/2b coletores, 1 núcleo)
 
 **Fases concluídas**: 1, 2a, 2b, 3a, 3b(1), 3b(2), 3c, 3d, 3e, **4** + auto-update.
-**Validação corrente**: cargo test **85/85**, paridade **161/161** (inclui
+**Validação corrente**: cargo test **85/85**, paridade **275/275** (inclui
 FTP, terminal com cliente WebSocket em stdlib, energia determinística,
 mídias LTO/CD-DVD, HTTPS/WSS com certificado de teste, contrato HTTP — 401 e
 cabeçalhos — e erros de roteamento 404/405, estáticos e WS via HTTP), build
@@ -82,7 +82,7 @@ validação (136/136, seção `tls`) em `rust/MIGRACAO.md`.
 ### 3d. FASE 4 — PARIDADE E ENTREGA — CONCLUÍDA (09/12/2026)
 - Cobertura dos testes pytest mapeada em `rust/tests/COBERTURA-TESTES.md`;
   checagens de contrato HTTP (401/cabeçalhos) e de roteamento (404/405,
-  estáticos e WS via HTTP) elevam a paridade a **161/161**.
+  estáticos e WS via HTTP) elevam a paridade a **275/275**.
 - Benchmark em `rust/tests/benchmark.py` + resultados em `rust/BENCHMARK.md`
   (`/api/processes` 156,5 → 3,8 ms; RSS 53,4 → 14,5 MB; 10 WS).
 - `deploy/install-rust.sh` (build ou `--no-build`, deps de runtime sem
@@ -117,5 +117,5 @@ ambiente de desenvolvimento:
 3. O benchmark (`rust/BENCHMARK.md`) é de VM compartilhada: números são ordem
    de grandeza, não SLA. Repetir no hardware alvo se for usar como referência.
 4. Rodar `cargo test`, `cargo build --release` e a paridade completa antes de
-   qualquer commit/publicação; a paridade total é **161/161**.
+   qualquer commit/publicação; a paridade total é **275/275**.
 5. Manter o frontend intacto e as mesmas variáveis de ambiente.

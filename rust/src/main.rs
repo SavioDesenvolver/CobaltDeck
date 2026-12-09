@@ -13,6 +13,7 @@ mod ipmi;
 mod media;
 mod metrics;
 mod mounts;
+mod pyd;
 mod netproc;
 mod procs;
 mod routes;

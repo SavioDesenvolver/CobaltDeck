@@ -275,8 +275,8 @@ Medido nesta máquina (mesma carga, amostrador a 1 s + processos):
 ### Validação da Fase 4 (09/12/2026)
 
 - **cargo test**: 85/85 (sem regressões).
-- **Paridade Python ↔ Rust**: **161/161 checagens** (139 da Fase 4 + 22 de
-  roteamento/estáticos). Além das seções existentes, três checagens espelham
+- **Paridade Python ↔ Rust**: **275/275 checagens** (139 da Fase 4 + 22 de
+  roteamento/estáticos + 114 da auditoria funcional). Além das seções existentes, três checagens espelham
   `tests/test_api.py`: os mesmos 9 endpoints devolvem 401 sem sessão;
   cabeçalhos de segurança do `/` (CSP/nosniff/DENY/referrer) idênticos; e
   `/api/system` idêntico incluindo `Cache-Control: no-store` e `Content-Type`.
@@ -293,6 +293,50 @@ Medido nesta máquina (mesma carga, amostrador a 1 s + processos):
   `systemctl`/`apt` não roda neste ambiente de desenvolvimento.
 - **Limitação consciente**: o benchmark é de uma VM compartilhada; sirva como
   ordem de grandeza, não como SLA.
+
+### Auditoria funcional Python ↔ Rust (09/12/2026)
+
+Bateria extra de testes comparando os dois backends além do harness da Fase 4
+encontrou e corrigiu divergências **funcionais** reais:
+
+- **`/api/processes` listava threads como processos**: o sysinfo trata as
+  tasks do Linux como processos próprios; o psutil lista só processos. Além
+  disso `cmd` e `user` vinham vazios (refresh sem `with_cmd`/`with_user`) e
+  `threads` ficava 1 a menos (`tasks()` não conta a thread principal).
+  Corrigido: filtro de TIDs, cmdline lida de `/proc` com as regras do psutil
+  (incluindo o fallback `[nome]` e o trailing space de processos com
+  setproctitle), nome estendido como o psutil (comm truncado em 15 → basename
+  de argv0) e ordenação por (chave, rss) com desempate por PID.
+- **`mem_pct` sempre 0.0**: o `System` dos processos não faz refresh de
+  memória; agora o total vem de `/proc/meminfo` (MemTotal), como o psutil.
+- **`/api/network/processes` quebrava com conexões ativas**: as linhas de
+  continuação do `ss` começam com TAB e o parser do Rust só mesclava espaço —
+  sobrava lixo tipo `ip: "ato"`. Além disso, taxas eram serializadas como
+  float (`877272.0`) em vez de inteiro. E `resolve` vinha da QUERY, quando no
+  Python vem de `resolve_dns` (settings); parâmetro extra é ignorado.
+- **`/api/files/list` com erro devolvia 400**: no Python o `{"error": …}` do
+  `list_dir` sai com **200** (só mkdir/rename/delete viram 400).
+- **`mtime` truncado em segundos**: agora float com nanossegundos, como
+  `st_mtime` (ex.: `1779145979.081257`).
+- **Validação de entrada (422)**: replicada no formato exato do FastAPI/Pydantic
+  — `missing`, `string_type`, `float_parsing`/`float_type`, `bool_parsing`/
+  `bool_type`, `int_parsing`/`int_from_float`, `list_type`,
+  `model_attributes_type` e `json_invalid` com as mensagens e posições do
+  decoder do CPython (ex.: `{"a":1,}` → `Illegal trailing comma before end of
+  object` na posição da vírgula). `POST /api/login` sem campos agora devolve
+  422 (antes 401) e `POST /api/files/mkdir` sem `name` também 422 (antes 400).
+  `/api/files/upload` sem `path` e sem `file` devolve os DOIS erros num único
+  422, como o FastAPI.
+- **Interface web idêntica**: o harness agora compara TODO o `static/` byte a
+  byte (status, Content-Type, Content-Length, SHA-256 e HEAD) nos dois
+  backends, mais os recursos referenciados pelo `index.html` — prova de que a
+  UI servida pelo Rust é idêntica à do Python.
+
+Novas seções no harness: `ui` (estáticos completos), `ui_refs`, `processos`
+(invariantes contra `/proc`: sem TIDs, cmd/user preenchidos, threads =
+`/proc/<pid>/status`), `files_extra` (copy/move pela ponte HTTP), `config_extra`
+(settings + validação de query), `ws_metrics` (hello/sample/403), `corpos`
+(71 casos de validação Pydantic) e roteamento (já existente).
 
 ### Correção de paridade — erros de roteamento (09/12/2026)
 
@@ -343,7 +387,8 @@ PANEL_DEV_AUTH=usuario:senha PANEL_PORT=9443 PANEL_HOST=127.0.0.1 \
 Testes: `cargo test` da suíte atual e paridade contra o backend Python com
 `python3 rust/tests/paridade.py` (exige o venv do Python em `PANEL_PYTHON`,
 padrão `/tmp/opencode/cobaltdeck-venv/bin/python`). A contagem de checagens
-cresce a cada fase — hoje são 161 (139 da Fase 4 + 22 de roteamento/estáticos).
+cresce a cada fase — hoje são 275 (139 da Fase 4 + 136 da auditoria de
+roteamento/estáticos/corpos/UI).
 
 ## Resultado da validação da Fase 1 (03/12/2026)
 

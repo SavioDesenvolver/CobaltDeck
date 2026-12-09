@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use sysinfo::{Components, Networks, ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::{Components, Networks, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 pub const HISTORY_LEN: usize = 300;
 
@@ -557,10 +557,16 @@ pub async fn run_sampler(
         next_tick += Duration::from_secs(1);
         let sample = sampler.sample(&mut sys, &settings);
         // Processos: cpu_usage entre refreshes (janela de 1 s, como psutil).
+        // cmd/usuário são necessários para /api/processes; as tasks (threads)
+        // ficam habilitadas para contar threads, mas `procs::rows` as filtra.
         sampler.procs.lock().unwrap().refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
-            ProcessRefreshKind::nothing().with_cpu().with_memory(),
+            ProcessRefreshKind::nothing()
+                .with_cpu()
+                .with_memory()
+                .with_cmd(UpdateKind::Always)
+                .with_user(UpdateKind::Always),
         );
         *sampler.latest.write().unwrap() = Some(sample.clone());
         {

@@ -27,7 +27,7 @@ CobaltDeck é um **painel de administração de servidor** que roda no navegador
 
 Backend em **Rust (axum + tokio)**, frontend em **HTML/CSS/JS puro** (sem frameworks externos), responsivo para desktop e celular. O backend Python (FastAPI) permanece no repositório como **referência de paridade**: o harness compara os dois e qualquer divergência de contrato é tratada como bug.
 
-> **Migração concluída (branch `rust`)**: as fases 1–4 replicaram todo o backend em Rust com paridade validada de ponta a ponta — **161 checagens** Python ↔ Rust e **85 testes unitários** Rust. Ganhos medidos: `/api/processes` **156,5 → 3,8 ms** e RSS em repouso **53,4 → 14,5 MB** (benchmark em `rust/BENCHMARK.md`). Estado, decisões e validação em `rust/MIGRACAO.md`.
+> **Migração concluída (branch `rust`)**: as fases 1–4 replicaram todo o backend em Rust com paridade validada de ponta a ponta — **275 checagens** Python ↔ Rust e **85 testes unitários** Rust. Ganhos medidos: `/api/processes` **156,5 → 3,8 ms** e RSS em repouso **53,4 → 14,5 MB** (benchmark em `rust/BENCHMARK.md`). Estado, decisões e validação em `rust/MIGRACAO.md`.
 
 ---
 
@@ -318,7 +318,7 @@ painel/
 │   │   ├── disks.rs ipmi.rs netproc.rs procs.rs metrics.rs ws.rs
 │   │   └── update.rs      # Atualização automática pelo GitHub
 │   ├── tests/
-│   │   ├── paridade.py    # Harness Python ↔ Rust (161 checagens)
+│   │   ├── paridade.py    # Harness Python ↔ Rust (275 checagens)
 │   │   ├── benchmark.py   # Latência/RSS comparativos
 │   │   └── COBERTURA-TESTES.md
 │   ├── BENCHMARK.md

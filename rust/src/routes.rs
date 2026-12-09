@@ -8,8 +8,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use crate::pyd;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
-use axum::extract::{Query, State, WebSocketUpgrade};
+use axum::extract::{FromRequest, Query, State, WebSocketUpgrade};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -129,11 +130,17 @@ struct LoginBody {
 }
 
 fn parse_login(body: &[u8]) -> Result<LoginBody, Response> {
-    let v: Value = serde_json::from_slice(body)
-        .map_err(|_| api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido."))?;
+    let v = pyd::parse(body)?;
+    let obj = pyd::objeto(&v)?;
+    let mut erros = Vec::new();
+    let username = pyd::req_str(obj, "username", &mut erros);
+    let password = pyd::req_str(obj, "password", &mut erros);
+    if !erros.is_empty() {
+        return Err(pyd::erro_422(erros));
+    }
     Ok(LoginBody {
-        username: v["username"].as_str().unwrap_or("").to_string(),
-        password: v["password"].as_str().unwrap_or("").to_string(),
+        username: username.unwrap_or_default(),
+        password: password.unwrap_or_default(),
     })
 }
 
@@ -227,32 +234,28 @@ async fn get_system(State(state): State<SharedState>, headers: HeaderMap) -> Res
     ok_json(state.system_info.clone())
 }
 
-#[derive(serde::Deserialize, Default)]
-pub struct ProcessQuery {
-    #[serde(default)]
-    sort: Option<String>,
-    #[serde(default)]
-    limit: Option<String>,
-}
-
 async fn get_processes(
     State(state): State<SharedState>,
     headers: HeaderMap,
-    Query(q): Query<ProcessQuery>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     if require_user(&state, &headers).is_err() {
         return unauthorized();
     }
-    let sort = q.sort.as_deref().unwrap_or("cpu");
+    let sort = q.get("sort").map(|s| s.as_str()).unwrap_or("cpu");
     if sort != "cpu" && sort != "mem" {
-        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "sort inválido (use cpu ou mem).");
+        return query_error(
+            "string_pattern_mismatch",
+            "String should match pattern '^(cpu|mem)$'",
+            "sort",
+            sort,
+            json!({ "pattern": "^(cpu|mem)$" }),
+        );
     }
-    let limit: usize = q
-        .limit
-        .as_deref()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(60)
-        .clamp(1, 200);
+    let limit = match q_usize(&q, "limit", 60, 1, 200) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     ok_json(json!({ "rows": procs::rows(&state.procs, sort, limit) }))
 }
 
@@ -276,11 +279,31 @@ async fn post_settings(
     if require_user(&state, &headers).is_err() {
         return unauthorized();
     }
-    let patch: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(_) => return api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido."),
-    };
-    match state.settings.update(&patch) {
+    // SettingsBody do Python (Pydantic valida tipos ANTES das regras custom).
+    let v = match pyd::parse(&body) { Ok(v) => v, Err(r) => return r };
+    let obj = match pyd::objeto(&v) { Ok(o) => o, Err(r) => return r };
+    let mut erros = Vec::new();
+    let mut patch = serde_json::Map::new();
+    for (campo, kind) in [
+        ("power_idle_w", "f"), ("power_max_w", "f"),
+        ("resolve_dns", "b"), ("beta_media_drives", "b"),
+        ("energy_price_per_kwh", "f"), ("energy_currency", "s"),
+    ] {
+        let valor = match kind {
+            "f" => pyd::opt_f64(obj, campo, &mut erros).map(|o| o.map(|x| json!(x))),
+            "b" => pyd::opt_bool(obj, campo, &mut erros).map(|o| o.map(|x| json!(x))),
+            _ => pyd::opt_str(obj, campo, &mut erros).map(|o| o.map(|x| json!(x))),
+        };
+        match valor {
+            Some(Some(v)) => { patch.insert(campo.into(), v); }
+            Some(None) => {}
+            None => return pyd::erro_422(erros),
+        }
+    }
+    if !erros.is_empty() {
+        return pyd::erro_422(erros);
+    }
+    match state.settings.update(&Value::Object(patch)) {
         Ok(settings) => ok_json(json!({ "settings": settings })),
         Err(msg) => api_error(StatusCode::UNPROCESSABLE_ENTITY, &msg),
     }
@@ -299,10 +322,13 @@ async fn post_prefs(State(state): State<SharedState>, headers: HeaderMap, body: 
         Ok(u) => u,
         Err(r) => return r,
     };
-    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
-        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido.");
+    let v = match pyd::parse(&body) { Ok(v) => v, Err(r) => return r };
+    let obj = match pyd::objeto(&v) { Ok(o) => o, Err(r) => return r };
+    let mut erros = Vec::new();
+    let accent = match pyd::opt_str(obj, "accent", &mut erros) {
+        Some(a) => a,
+        None => return pyd::erro_422(erros),
     };
-    let accent = v["accent"].as_str().map(|s| s.to_string());
     match state.prefs.set_accent(&user, accent.as_deref()) {
         Ok(prefs) => ok_json(prefs),
         Err(msg) => api_error(StatusCode::UNPROCESSABLE_ENTITY, &msg),
@@ -314,36 +340,83 @@ async fn post_prefs(State(state): State<SharedState>, headers: HeaderMap, body: 
 // --------------------------------------------------------------------------
 /// Erro de query no mesmo formato do Pydantic/FastAPI (detail como lista).
 fn query_error(kind: &str, msg: &str, field: &str, input: &str, ctx: Value) -> Response {
+    // O Pydantic omite `ctx` quando não há contexto (ex.: `int_parsing`).
+    let mut erro = json!({
+        "type": kind, "loc": ["query", field], "msg": msg, "input": input,
+    });
+    if ctx.as_object().map_or(false, |o| !o.is_empty()) {
+        erro["ctx"] = ctx;
+    }
     (
         StatusCode::UNPROCESSABLE_ENTITY,
-        Json(json!({ "detail": [{
-            "type": kind, "loc": ["query", field], "msg": msg,
-            "input": input, "ctx": ctx,
-        }]})),
+        Json(json!({ "detail": [erro] })),
     )
         .into_response()
+}
+
+/// Erro do FastAPI/Pydantic para parâmetro obrigatório ausente na query.
+fn missing_query(field: &str) -> Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({ "detail": [missing_query_erro(field)] })),
+    )
+        .into_response()
+}
+
+fn missing_query_erro(field: &str) -> Value {
+    json!({
+        "type": "missing", "loc": ["query", field], "msg": "Field required",
+        "input": Value::Null,
+    })
+}
+
+fn missing_body_erro(field: &str) -> Value {
+    json!({
+        "type": "missing", "loc": ["body", field], "msg": "Field required",
+        "input": Value::Null,
+    })
+}
+
+/// `bool` de query como o Pydantic: aceita os mesmos literais e devolve o
+/// erro `bool_parsing` nos demais.
+fn q_bool(query: &HashMap<String, String>, name: &str, default: bool) -> Result<bool, Response> {
+    let Some(raw) = query.get(name) else { return Ok(default) };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "t" | "yes" | "y" | "on" => Ok(true),
+        "0" | "false" | "f" | "no" | "n" | "off" => Ok(false),
+        _ => Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "detail": [{
+                "type": "bool_parsing",
+                "loc": ["query", name],
+                "msg": "Input should be a valid boolean, unable to interpret input",
+                "input": raw,
+            }]})),
+        )
+            .into_response()),
+    }
 }
 
 fn q_usize(query: &HashMap<String, String>, name: &str, default: usize, lo: usize, hi: usize) -> Result<usize, Response> {
 
     match query.get(name) {
         None => Ok(default),
-        Some(raw) => match raw.parse::<usize>() {
-            Ok(v) if v < lo => Err(query_error(
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(v) if v < lo as i64 => Err(query_error(
                 "greater_than_equal",
                 &format!("Input should be greater than or equal to {lo}"),
                 name,
                 raw,
                 json!({ "ge": lo }),
             )),
-            Ok(v) if v > hi => Err(query_error(
+            Ok(v) if v > hi as i64 => Err(query_error(
                 "less_than_equal",
                 &format!("Input should be less than or equal to {hi}"),
                 name,
                 raw,
                 json!({ "le": hi }),
             )),
-            Ok(v) => Ok(v),
+            Ok(v) => Ok(v as usize),
             Err(_) => Err(query_error(
                 "int_parsing",
                 "Input should be a valid integer, unable to parse string as an integer",
@@ -429,12 +502,18 @@ async fn post_ipmi_fan(State(state): State<SharedState>, headers: HeaderMap, bod
     if require_user(&state, &headers).is_err() {
         return unauthorized();
     }
-    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
-        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido.");
-    };
-    let mode = v["mode"].as_str().unwrap_or("").to_string();
-    let target_pct = v["target_pct"].as_u64().map(|n| n as u32);
-    let profile = v["profile"].as_str().map(|s| s.to_string());
+    // IpmiFanBody: mode: str (obrigatório), target_pct: int|None, profile: str|None.
+    let v = match pyd::parse(&body) { Ok(v) => v, Err(r) => return r };
+    let obj = match pyd::objeto(&v) { Ok(o) => o, Err(r) => return r };
+    let mut erros = Vec::new();
+    let mode = pyd::req_str(obj, "mode", &mut erros);
+    let target_pct = pyd::opt_i64(obj, "target_pct", &mut erros).flatten();
+    let profile = pyd::opt_str(obj, "profile", &mut erros).flatten();
+    if !erros.is_empty() {
+        return pyd::erro_422(erros);
+    }
+    let mode = mode.unwrap_or_default();
+    let target_pct = target_pct.map(|n| n as u32);
     let state2 = state.clone();
     let res = tokio::task::spawn_blocking(move || state2.ipmi.set_fan(&mode, target_pct, profile.as_deref()))
         .await
@@ -460,9 +539,13 @@ async fn get_network_processes(
     if require_user(&state, &headers).is_err() {
         return unauthorized();
     }
-    // Python: local=... resolve=... (query bool; default False/True)
-    let local = matches!(q.get("local").map(|s| s.as_str()), Some("1") | Some("true") | Some("True"));
-    let resolve = !matches!(q.get("resolve").map(|s| s.as_str()), Some("0") | Some("false") | Some("False"));
+    // Python: `local` vem da query (bool); `resolve` vem das CONFIGURAÇÕES
+    // (`resolve_dns`), não de um parâmetro — parâmetros extras são ignorados.
+    let local = match q_bool(&q, "local", false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let resolve = state.settings.get()["resolve_dns"].as_bool().unwrap_or(true);
     let state2 = state.clone();
     let snap = tokio::task::spawn_blocking(move || state2.netproc.snapshot(local, resolve))
         .await
@@ -500,20 +583,41 @@ async fn files_list(State(state): State<SharedState>, headers: HeaderMap, Query(
     let out = tokio::task::spawn_blocking(move || files::list_dir(&path, &state2.mounts))
         .await
         .unwrap_or_else(|_| json!({ "error": "falha interna", "entries": [] }));
-    if let Some(err) = out["error"].as_str() {
-        return api_error(StatusCode::BAD_REQUEST, err);
-    }
+    // O Python NÃO levanta HTTPException em list: o `{"error": …}` sai com 200
+    // (diferente de mkdir/rename/delete, que viram 400 no handler).
     ok_json(out)
+}
+
+/// `{path, <campo>}` obrigatório como o Pydantic (MkdirBody/RenameBody).
+fn corpo_path_nome(body: &[u8], campo: &str) -> Result<(String, String), Response> {
+    let v = pyd::parse(body)?;
+    let obj = pyd::objeto(&v)?;
+    let mut erros = Vec::new();
+    let path = pyd::req_str(obj, "path", &mut erros);
+    let nome = pyd::req_str(obj, campo, &mut erros);
+    if !erros.is_empty() {
+        return Err(pyd::erro_422(erros));
+    }
+    Ok((path.unwrap_or_default(), nome.unwrap_or_default()))
+}
+
+/// `{path}` obrigatório (DeleteBody).
+fn corpo_path(body: &[u8]) -> Result<String, Response> {
+    let v = pyd::parse(body)?;
+    let obj = pyd::objeto(&v)?;
+    let mut erros = Vec::new();
+    let path = pyd::req_str(obj, "path", &mut erros);
+    if !erros.is_empty() {
+        return Err(pyd::erro_422(erros));
+    }
+    Ok(path.unwrap_or_default())
 }
 
 async fn files_mkdir(State(state): State<SharedState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     let Ok(user) = require_user(&state, &headers) else {
         return unauthorized();
     };
-    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
-        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido.");
-    };
-    let (path, name) = (v["path"].as_str().unwrap_or("").to_string(), v["name"].as_str().unwrap_or("").to_string());
+    let (path, name) = match corpo_path_nome(&body, "name") { Ok(v) => v, Err(r) => return r };
     let user2 = user.clone();
     let state2 = state.clone();
     let out = tokio::task::spawn_blocking(move || files::make_dir(&path, &name, &user2, &state2.mounts))
@@ -529,10 +633,7 @@ async fn files_rename(State(state): State<SharedState>, headers: HeaderMap, body
     if require_user(&state, &headers).is_err() {
         return unauthorized();
     }
-    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
-        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido.");
-    };
-    let (path, new_name) = (v["path"].as_str().unwrap_or("").to_string(), v["new_name"].as_str().unwrap_or("").to_string());
+    let (path, new_name) = match corpo_path_nome(&body, "new_name") { Ok(v) => v, Err(r) => return r };
     let state2 = state.clone();
     let out = tokio::task::spawn_blocking(move || files::rename_entry(&path, &new_name, &state2.mounts))
         .await
@@ -547,10 +648,7 @@ async fn files_delete(State(state): State<SharedState>, headers: HeaderMap, body
     if require_user(&state, &headers).is_err() {
         return unauthorized();
     }
-    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
-        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido.");
-    };
-    let path = v["path"].as_str().unwrap_or("").to_string();
+    let path = match corpo_path(&body) { Ok(v) => v, Err(r) => return r };
     let state2 = state.clone();
     let out = tokio::task::spawn_blocking(move || files::delete_entry(&path, &state2.mounts))
         .await
@@ -581,35 +679,35 @@ async fn files_mounts_create(State(state): State<SharedState>, headers: HeaderMa
     if require_user(&state, &headers).is_err() {
         return unauthorized();
     }
-    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
-        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido.");
-    };
-    let kind = v["kind"].as_str().unwrap_or("").to_string();
+    // MountCreateBody (Pydantic): kind/host obrigatórios; demais com padrão.
+    let v = match pyd::parse(&body) { Ok(v) => v, Err(r) => return r };
+    let obj = match pyd::objeto(&v) { Ok(o) => o, Err(r) => return r };
+    let mut erros = Vec::new();
+    let kind = pyd::req_str(obj, "kind", &mut erros);
+    let name = pyd::str_padrao(obj, "name", "", &mut erros);
+    let host = pyd::req_str(obj, "host", &mut erros);
+    let share = pyd::str_padrao(obj, "share", "", &mut erros);
+    let port = pyd::opt_i64(obj, "port", &mut erros).flatten();
+    let username = pyd::str_padrao(obj, "username", "", &mut erros);
+    let password = pyd::str_padrao(obj, "password", "", &mut erros);
+    let domain = pyd::str_padrao(obj, "domain", "", &mut erros);
+    let tls = pyd::bool_padrao(obj, "tls", false, &mut erros);
+    let base_path = pyd::str_padrao(obj, "base_path", "/", &mut erros);
+    if !erros.is_empty() {
+        return pyd::erro_422(erros);
+    }
+    let (kind, name, host) = (kind.unwrap_or_default(), name.unwrap_or_default(), host.unwrap_or_default());
+    let (share, username, password) = (share.unwrap_or_default(), username.unwrap_or_default(), password.unwrap_or_default());
+    let (domain, tls, base_path) = (domain.unwrap_or_default(), tls.unwrap_or(false), base_path.unwrap_or_default());
     if kind != "smb" && kind != "ftp" {
         return api_error(StatusCode::UNPROCESSABLE_ENTITY, "Tipo de montagem inválido (use 'smb' ou 'ftp').");
     }
     let mounts = state.mounts.clone();
     let resultado = tokio::task::spawn_blocking(move || {
         if kind == "smb" {
-            mounts.add_smb(
-                v["name"].as_str().unwrap_or(""),
-                v["host"].as_str().unwrap_or(""),
-                v["share"].as_str().unwrap_or(""),
-                v["username"].as_str().unwrap_or(""),
-                v["password"].as_str().unwrap_or(""),
-                v["domain"].as_str().unwrap_or(""),
-                v["port"].as_u64().unwrap_or(445) as u16,
-            )
+            mounts.add_smb(&name, &host, &share, &username, &password, &domain, port.unwrap_or(445) as u16)
         } else {
-            mounts.add_ftp(
-                v["name"].as_str().unwrap_or(""),
-                v["host"].as_str().unwrap_or(""),
-                v["port"].as_u64().unwrap_or(21) as u16,
-                v["username"].as_str().unwrap_or(""),
-                v["password"].as_str().unwrap_or(""),
-                v["tls"].as_bool().unwrap_or(false),
-                v["base_path"].as_str().unwrap_or("/"),
-            )
+            mounts.add_ftp(&name, &host, port.unwrap_or(21) as u16, &username, &password, tls, &base_path)
         }
     })
     .await
@@ -682,13 +780,18 @@ async fn get_transfers(State(state): State<SharedState>, headers: HeaderMap) -> 
 
 /// Corpo comum de `/api/transfers` (op, sources, dst_dir) e `/api/files/move`
 /// + `/api/files/copy` (src, dst_dir).
-fn parse_corpo_xfer(v: &Value) -> (Option<String>, Vec<String>, Option<String>) {
-    let op = v["op"].as_str().map(str::to_string);
-    let sources = v["sources"].as_array().map(|a| {
-        a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect::<Vec<_>>()
-    });
-    let dst_dir = v["dst_dir"].as_str().map(str::to_string);
-    (op, sources.unwrap_or_default(), dst_dir)
+/// TransferCreateBody: op/sources/dst_dir obrigatórios (Pydantic).
+fn corpo_xfer(body: &[u8]) -> Result<(String, Vec<String>, String), Response> {
+    let v = pyd::parse(body)?;
+    let obj = pyd::objeto(&v)?;
+    let mut erros = Vec::new();
+    let op = pyd::req_str(obj, "op", &mut erros);
+    let sources = pyd::req_str_list(obj, "sources", &mut erros);
+    let dst_dir = pyd::req_str(obj, "dst_dir", &mut erros);
+    if !erros.is_empty() {
+        return Err(pyd::erro_422(erros));
+    }
+    Ok((op.unwrap_or_default(), sources.unwrap_or_default(), dst_dir.unwrap_or_default()))
 }
 
 async fn post_transfers(State(state): State<SharedState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
@@ -696,14 +799,7 @@ async fn post_transfers(State(state): State<SharedState>, headers: HeaderMap, bo
         Ok(u) => u,
         Err(r) => return r,
     };
-    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
-        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido.");
-    };
-    let (op, sources, dst_dir) = parse_corpo_xfer(&v);
-    let (Some(op), Some(dst_dir)) = (op, dst_dir) else {
-        // Python: pydantic exige op/sources/dst_dir → 422
-        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido.");
-    };
+    let (op, sources, dst_dir) = match corpo_xfer(&body) { Ok(v) => v, Err(r) => return r };
     match state.transfers.enqueue(&op, sources, &dst_dir, &user) {
         Ok(job) => ok_json(json!({ "job": job })),
         Err(msg) => api_error(StatusCode::UNPROCESSABLE_ENTITY, &msg),
@@ -743,17 +839,16 @@ async fn arquivos_xfer(
         Ok(u) => u,
         Err(r) => return r,
     };
-    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
-        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido.");
-    };
-    let Some(src) = v["src"].as_str().map(str::to_string) else {
-        // Python: pydantic exige src/dst_dir → 422
-        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido.");
-    };
-    let Some(dst_dir) = v["dst_dir"].as_str().map(str::to_string) else {
-        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido.");
-    };
-    match state.transfers.enqueue(op, vec![src], &dst_dir, &user) {
+    // MoveBody/CopyBody: src e dst_dir obrigatórios (Pydantic → 422).
+    let v = match pyd::parse(&body) { Ok(v) => v, Err(r) => return r };
+    let obj = match pyd::objeto(&v) { Ok(o) => o, Err(r) => return r };
+    let mut erros = Vec::new();
+    let src = pyd::req_str(obj, "src", &mut erros);
+    let dst_dir = pyd::req_str(obj, "dst_dir", &mut erros);
+    if !erros.is_empty() {
+        return pyd::erro_422(erros);
+    }
+    match state.transfers.enqueue(op, vec![src.unwrap_or_default()], &dst_dir.unwrap_or_default(), &user) {
         Ok(job) => ok_json(job),
         Err(msg) => api_error(StatusCode::BAD_REQUEST, &msg),
     }
@@ -790,13 +885,27 @@ async fn files_upload(
     State(state): State<SharedState>,
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
-    mut multipart: axum::extract::Multipart,
+    request: axum::extract::Request,
 ) -> Response {
     let Ok(user) = require_user(&state, &headers) else {
         return unauthorized();
     };
-    let Some(path) = q.get("path").cloned() else {
-        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "path obrigatório.");
+    // FastAPI valida path E file juntos: um único 422 com os dois erros.
+    let mut erros: Vec<Value> = Vec::new();
+    let path = match q.get("path").cloned() {
+        Some(p) => Some(p),
+        None => {
+            erros.push(missing_query_erro("path"));
+            None
+        }
+    };
+    let mut multipart = match axum::extract::Multipart::from_request(request, &()).await {
+        Ok(m) => m,
+        Err(_) => {
+            // Corpo não-multipart (ex.: JSON): o campo `file` está ausente.
+            erros.push(missing_body_erro("file"));
+            return pyd::erro_422(erros);
+        }
     };
     loop {
         match multipart.next_field().await {
@@ -811,6 +920,10 @@ async fn files_upload(
                         return api_error(StatusCode::UNPROCESSABLE_ENTITY, "Nome de arquivo inválido.");
                     }
                     // Ramo FTP (main.py: temporário local + STOR; erro → 400)
+                    let path = match &path {
+                        Some(p) => p.clone(),
+                        None => return pyd::erro_422(erros),
+                    };
                     if path.starts_with("ftp://") {
                         let tmp = std::env::temp_dir().join(format!(
                             "painel-up-{}-{}",
@@ -852,10 +965,15 @@ async fn files_upload(
                 }
             }
             Ok(None) => break,
-            Err(e) => return api_error(StatusCode::UNPROCESSABLE_ENTITY, &e.to_string()),
+            Err(_) => {
+                // Corpo multipart malformado → campo file ausente (como o Python).
+                erros.push(missing_body_erro("file"));
+                return pyd::erro_422(erros);
+            }
         }
     }
-    api_error(StatusCode::UNPROCESSABLE_ENTITY, "Campo 'file' ausente.")
+    erros.push(missing_body_erro("file"));
+    pyd::erro_422(erros)
 }
 
 /// `_serve_file` do Python: FTP baixa para temporário e serve; local abre
@@ -914,7 +1032,7 @@ async fn files_download(State(state): State<SharedState>, headers: HeaderMap, Qu
         return unauthorized();
     }
     let Some(path) = q.get("path").cloned() else {
-        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "path obrigatório.");
+        return missing_query("path");
     };
     servir_arquivo(&state, &path, true).await
 }
@@ -924,7 +1042,7 @@ async fn files_view(State(state): State<SharedState>, headers: HeaderMap, Query(
         return unauthorized();
     }
     let Some(path) = q.get("path").cloned() else {
-        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "path obrigatório.");
+        return missing_query("path");
     };
     servir_arquivo(&state, &path, false).await
 }
@@ -974,28 +1092,10 @@ fn media_error(exc: crate::media::MediaError) -> Response {
     }
 }
 
-fn media_json(body: &[u8]) -> Result<Value, Response> {
-    serde_json::from_slice(body)
-        .map_err(|_| api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido."))
-}
-
-fn media_body_string(v: &Value, key: &str) -> String {
-    v.get(key).and_then(Value::as_str).unwrap_or("").to_string()
-}
-
-fn media_body_bool(v: &Value, key: &str, default: bool) -> bool {
-    v.get(key).and_then(Value::as_bool).unwrap_or(default)
-}
-
-fn media_body_list(v: &Value, key: &str) -> Vec<String> {
-    v.get(key)
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|m| m.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+/// Corpo de mídia validado como no Pydantic (gate beta já verificado antes).
+fn media_corpo(body: &[u8]) -> Result<serde_json::Map<String, Value>, Response> {
+    let v = pyd::parse(body)?;
+    pyd::objeto(&v).map(|o| o.clone())
 }
 
 fn media_falha_interna() -> crate::media::MediaError {
@@ -1065,12 +1165,17 @@ async fn media_lto_control(
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    let v = match media_json(&body) {
-        Ok(v) => v,
+    let obj = match media_corpo(&body) {
+        Ok(o) => o,
         Err(resp) => return resp,
     };
-    let device = media_body_string(&v, "device");
-    let action = media_body_string(&v, "action");
+    let mut erros = Vec::new();
+    let device = pyd::req_str(&obj, "device", &mut erros);
+    let action = pyd::req_str(&obj, "action", &mut erros);
+    if !erros.is_empty() {
+        return pyd::erro_422(erros);
+    }
+    let (device, action) = (device.unwrap_or_default(), action.unwrap_or_default());
 
     if action == "status" {
         let out = tokio::task::spawn_blocking(move || crate::media::lto_quick_status(&device))
@@ -1102,13 +1207,20 @@ async fn media_lto_list(
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    let v = match media_json(&body) {
-        Ok(v) => v,
+    let obj = match media_corpo(&body) {
+        Ok(o) => o,
         Err(resp) => return resp,
     };
-    let device = media_body_string(&v, "device");
-    let rewind_first = media_body_bool(&v, "rewind_first", true);
-    let block_factor = v.get("block_factor").cloned();
+    let mut erros = Vec::new();
+    let device = pyd::req_str(&obj, "device", &mut erros);
+    let rewind_first = pyd::bool_padrao(&obj, "rewind_first", true, &mut erros);
+    let block_factor = pyd::opt_i64(&obj, "block_factor", &mut erros).flatten();
+    if !erros.is_empty() {
+        return pyd::erro_422(erros);
+    }
+    let device = device.unwrap_or_default();
+    let rewind_first = rewind_first.unwrap_or(true);
+    let block_factor = block_factor.map(|x| json!(x));
     let media = state.media.clone();
     let out = tokio::task::spawn_blocking(move || {
         media.enqueue_lto_list(&device, rewind_first, block_factor.as_ref(), &user)
@@ -1130,15 +1242,23 @@ async fn media_lto_read(
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    let v = match media_json(&body) {
-        Ok(v) => v,
+    let obj = match media_corpo(&body) {
+        Ok(o) => o,
         Err(resp) => return resp,
     };
-    let device = media_body_string(&v, "device");
-    let dst_dir = media_body_string(&v, "dst_dir");
-    let rewind_first = media_body_bool(&v, "rewind_first", true);
-    let members = media_body_list(&v, "members");
-    let block_factor = v.get("block_factor").cloned();
+    let mut erros = Vec::new();
+    let device = pyd::req_str(&obj, "device", &mut erros);
+    let dst_dir = pyd::req_str(&obj, "dst_dir", &mut erros);
+    let rewind_first = pyd::bool_padrao(&obj, "rewind_first", true, &mut erros);
+    let members = pyd::list_padrao(&obj, "members", Vec::new(), &mut erros);
+    let block_factor = pyd::opt_i64(&obj, "block_factor", &mut erros).flatten();
+    if !erros.is_empty() {
+        return pyd::erro_422(erros);
+    }
+    let (device, dst_dir) = (device.unwrap_or_default(), dst_dir.unwrap_or_default());
+    let rewind_first = rewind_first.unwrap_or(true);
+    let members = members.unwrap_or_default();
+    let block_factor = block_factor.map(|x| json!(x));
     let media = state.media.clone();
     let out = tokio::task::spawn_blocking(move || {
         media.enqueue_lto_read(
@@ -1167,18 +1287,22 @@ async fn media_lto_write(
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    let v = match media_json(&body) {
-        Ok(v) => v,
+    let obj = match media_corpo(&body) {
+        Ok(o) => o,
         Err(resp) => return resp,
     };
-    let device = media_body_string(&v, "device");
-    let sources = media_body_list(&v, "sources");
-    let mode = v
-        .get("mode")
-        .and_then(Value::as_str)
-        .unwrap_or("append")
-        .to_string();
-    let block_factor = v.get("block_factor").cloned();
+    let mut erros = Vec::new();
+    let device = pyd::req_str(&obj, "device", &mut erros);
+    let sources = pyd::req_str_list(&obj, "sources", &mut erros);
+    let mode = pyd::str_padrao(&obj, "mode", "append", &mut erros);
+    let block_factor = pyd::opt_i64(&obj, "block_factor", &mut erros).flatten();
+    if !erros.is_empty() {
+        return pyd::erro_422(erros);
+    }
+    let device = device.unwrap_or_default();
+    let sources = sources.unwrap_or_default();
+    let mode = mode.unwrap_or_else(|| "append".into());
+    let block_factor = block_factor.map(|x| json!(x));
     let media = state.media.clone();
     let out = tokio::task::spawn_blocking(move || {
         media.enqueue_lto_write(&device, sources, &mode, block_factor.as_ref(), &user)
@@ -1200,12 +1324,17 @@ async fn media_optical_control(
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    let v = match media_json(&body) {
-        Ok(v) => v,
+    let obj = match media_corpo(&body) {
+        Ok(o) => o,
         Err(resp) => return resp,
     };
-    let device = media_body_string(&v, "device");
-    let action = media_body_string(&v, "action");
+    let mut erros = Vec::new();
+    let device = pyd::req_str(&obj, "device", &mut erros);
+    let action = pyd::req_str(&obj, "action", &mut erros);
+    if !erros.is_empty() {
+        return pyd::erro_422(erros);
+    }
+    let (device, action) = (device.unwrap_or_default(), action.unwrap_or_default());
 
     if action == "blank_fast" || action == "blank_all" {
         let mode = if action == "blank_fast" { "fast" } else { "all" };
@@ -1237,17 +1366,19 @@ async fn media_optical_read_iso(
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    let v = match media_json(&body) {
-        Ok(v) => v,
+    let obj = match media_corpo(&body) {
+        Ok(o) => o,
         Err(resp) => return resp,
     };
-    let device = media_body_string(&v, "device");
-    let dst_dir = media_body_string(&v, "dst_dir");
-    let filename = v
-        .get("filename")
-        .and_then(Value::as_str)
-        .unwrap_or("disco.iso")
-        .to_string();
+    let mut erros = Vec::new();
+    let device = pyd::req_str(&obj, "device", &mut erros);
+    let dst_dir = pyd::req_str(&obj, "dst_dir", &mut erros);
+    let filename = pyd::str_padrao(&obj, "filename", "disco.iso", &mut erros);
+    if !erros.is_empty() {
+        return pyd::erro_422(erros);
+    }
+    let (device, dst_dir) = (device.unwrap_or_default(), dst_dir.unwrap_or_default());
+    let filename = filename.unwrap_or_else(|| "disco.iso".into());
     let media = state.media.clone();
     let out = tokio::task::spawn_blocking(move || {
         media.enqueue_optical_read_iso(&device, &dst_dir, &filename, &user)
@@ -1269,14 +1400,21 @@ async fn media_optical_write_iso(
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    let v = match media_json(&body) {
-        Ok(v) => v,
+    let obj = match media_corpo(&body) {
+        Ok(o) => o,
         Err(resp) => return resp,
     };
-    let device = media_body_string(&v, "device");
-    let iso_path = media_body_string(&v, "iso_path");
-    let eject_after = media_body_bool(&v, "eject_after", true);
-    let speed = v.get("speed").cloned();
+    let mut erros = Vec::new();
+    let device = pyd::req_str(&obj, "device", &mut erros);
+    let iso_path = pyd::req_str(&obj, "iso_path", &mut erros);
+    let eject_after = pyd::bool_padrao(&obj, "eject_after", true, &mut erros);
+    let speed = pyd::opt_i64(&obj, "speed", &mut erros).flatten();
+    if !erros.is_empty() {
+        return pyd::erro_422(erros);
+    }
+    let (device, iso_path) = (device.unwrap_or_default(), iso_path.unwrap_or_default());
+    let eject_after = eject_after.unwrap_or(true);
+    let speed = speed.map(|x| json!(x));
     let media = state.media.clone();
     let out = tokio::task::spawn_blocking(move || {
         media.enqueue_optical_write_iso(&device, &iso_path, speed.as_ref(), eject_after, &user)
@@ -1298,20 +1436,25 @@ async fn media_optical_write_files(
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    let v = match media_json(&body) {
-        Ok(v) => v,
+    let obj = match media_corpo(&body) {
+        Ok(o) => o,
         Err(resp) => return resp,
     };
-    let device = media_body_string(&v, "device");
-    let sources = media_body_list(&v, "sources");
-    let volume_label = v
-        .get("volume_label")
-        .and_then(Value::as_str)
-        .unwrap_or("COBALTDECK")
-        .to_string();
-    let multisession = media_body_bool(&v, "multisession", false);
-    let eject_after = media_body_bool(&v, "eject_after", true);
-    let speed = v.get("speed").cloned();
+    let mut erros = Vec::new();
+    let device = pyd::req_str(&obj, "device", &mut erros);
+    let sources = pyd::req_str_list(&obj, "sources", &mut erros);
+    let volume_label = pyd::str_padrao(&obj, "volume_label", "COBALTDECK", &mut erros);
+    let multisession = pyd::bool_padrao(&obj, "multisession", false, &mut erros);
+    let eject_after = pyd::bool_padrao(&obj, "eject_after", true, &mut erros);
+    let speed = pyd::opt_i64(&obj, "speed", &mut erros).flatten();
+    if !erros.is_empty() {
+        return pyd::erro_422(erros);
+    }
+    let device = device.unwrap_or_default();
+    let sources = sources.unwrap_or_default();
+    let volume_label = volume_label.unwrap_or_else(|| "COBALTDECK".into());
+    let (multisession, eject_after) = (multisession.unwrap_or(false), eject_after.unwrap_or(true));
+    let speed = speed.map(|x| json!(x));
     let media = state.media.clone();
     let out = tokio::task::spawn_blocking(move || {
         media.enqueue_optical_write_files(

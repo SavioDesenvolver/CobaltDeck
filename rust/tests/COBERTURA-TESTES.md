@@ -39,6 +39,13 @@ diretamente, mas que o navegador consome:
 - matriz de roteamento (404/405) por método em rota inexistente e em rota só
   de escrita, com `Allow: GET, HEAD` e JSON `{"detail": …}`;
 - entrega de estáticos (`/css/style.css`, `/js/app.js`) e `HEAD`;
+- validação de corpo no formato do FastAPI/Pydantic (71 casos: `missing`,
+  `string_type`, `float_parsing`, `bool_parsing`, `int_from_float`,
+  `list_type`, `model_attributes_type` e `json_invalid` com as mensagens e
+  posições do decoder do CPython);
+- frontend byte a byte: TODOS os arquivos de `static/` comparados por
+  SHA-256/status/Content-Type/HEAD nos dois backends + recursos do
+  `index.html`;
 - `GET /ws/terminal` e `/ws/metrics` via HTTP (sem upgrade) → 404 JSON.
 
 ## Como rodar

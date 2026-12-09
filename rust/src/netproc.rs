@@ -40,7 +40,9 @@ pub fn parse_ss(text: &str) -> Vec<Value> {
         if line.trim().is_empty() {
             continue;
         }
-        if line.starts_with(' ') && !blocks.is_empty() {
+        // O Python usa `line[0].isspace()`: as linhas de continuação do `ss`
+        // começam com TAB, não com espaço.
+        if line.starts_with(|c: char| c.is_whitespace()) && !blocks.is_empty() {
             let last = blocks.last_mut().unwrap();
             last.push(' ');
             last.push_str(line.trim());
@@ -316,7 +318,8 @@ impl NetworkProcessMonitor {
                 .values()
                 .map(|d| json!({
                     "ip": d.ip, "port": d.port,
-                    "up": d.up.round(), "down": d.down.round(),
+                    // `round()` do Python devolve int; serialize como inteiro.
+                    "up": d.up.round() as i64, "down": d.down.round() as i64,
                     "conns": d.conns, "local": d.local, "host": null,
                 }))
                 .collect();
@@ -339,8 +342,8 @@ impl NetworkProcessMonitor {
             rows.push(json!({
                 "pid": pid,
                 "name": name.unwrap_or_else(|| if pid.is_none() { "(sem acesso)".into() } else { "?".into() }),
-                "up": entry.up.round(),
-                "down": entry.down.round(),
+                "up": entry.up.round() as i64,
+                "down": entry.down.round() as i64,
                 "conns": conns_total,
                 "dests": dests.into_iter().take(12).collect::<Vec<_>>(),
                 "dest_count": entry.dests.len(),
