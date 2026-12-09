@@ -275,11 +275,11 @@ Medido nesta máquina (mesma carga, amostrador a 1 s + processos):
 ### Validação da Fase 4 (09/12/2026)
 
 - **cargo test**: 85/85 (sem regressões).
-- **Paridade Python ↔ Rust**: **139/139 checagens**. Além das seções
-  existentes, três checagens espelham `tests/test_api.py`: os mesmos 9
-  endpoints devolvem 401 sem sessão; cabeçalhos de segurança do `/`
-  (CSP/nosniff/DENY/referrer) idênticos; e `/api/system` idêntico incluindo
-  `Cache-Control: no-store` e `Content-Type`.
+- **Paridade Python ↔ Rust**: **161/161 checagens** (139 da Fase 4 + 22 de
+  roteamento/estáticos). Além das seções existentes, três checagens espelham
+  `tests/test_api.py`: os mesmos 9 endpoints devolvem 401 sem sessão;
+  cabeçalhos de segurança do `/` (CSP/nosniff/DENY/referrer) idênticos; e
+  `/api/system` idêntico incluindo `Cache-Control: no-store` e `Content-Type`.
 - **Benchmark**: `rust/tests/benchmark.py` (latência mediana/p95, RSS em
   repouso e com 10 WS). Destaques: `/api/processes` **156,5 → 3,8 ms**,
   `/api/system` **3,2 → 1,6 ms**, `/` **6,8 → 2,1 ms**; RSS **53,4 → 14,5 MB**.
