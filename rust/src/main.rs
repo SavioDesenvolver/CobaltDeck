@@ -1,10 +1,9 @@
 //! CobaltDeck em Rust — Fase 1 da migração.
 //!
-//! Servidor HTTP (axum/tokio) que replica os contratos JSON do backend Python
-//! e serve o mesmo frontend em `static/` sem alterações. Variáveis idênticas:
-//! PANEL_HOST, PANEL_PORT, PANEL_DATA_DIR, PANEL_STATIC_DIR, PANEL_DEV_AUTH.
-//! TLS e módulos restantes (discos, IPMI, arquivos, terminal) entram nas
-//! próximas fases — veja rust/MIGRACAO.md.
+//! Servidor HTTP/HTTPS (axum/tokio + rustls) que replica os contratos JSON do
+//! backend Python e serve o mesmo frontend em `static/` sem alterações.
+//! Variáveis idênticas: PANEL_HOST, PANEL_PORT, PANEL_DATA_DIR,
+//! PANEL_STATIC_DIR, PANEL_DEV_AUTH, PANEL_TLS_CERT, PANEL_TLS_KEY.
 
 mod auth;
 mod disks;
@@ -24,11 +23,11 @@ mod update;
 mod ws;
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use axum::extract::Request;
-use axum::http::HeaderValue;
+use axum::http::{header, HeaderValue};
 use axum::middleware::Next;
 use axum::response::Response;
 use tower_http::services::ServeDir;
@@ -78,6 +77,15 @@ async fn security_headers(req: Request, next: Next) -> Response {
     if let Ok(v) = HeaderValue::from_str(CSP) {
         h.insert("Content-Security-Policy", v);
     }
+    // Como o Starlette/FastAPI: `text/*` sem charset recebe `; charset=utf-8`
+    // (arquivos estáticos e download/view de texto).
+    if let Some(ct) = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+        if ct.starts_with("text/") && !ct.to_ascii_lowercase().contains("charset=") {
+            if let Ok(v) = HeaderValue::from_str(&format!("{ct}; charset=utf-8")) {
+                h.insert(header::CONTENT_TYPE, v);
+            }
+        }
+    }
     if is_api {
         h.insert("Cache-Control", HeaderValue::from_static("no-store"));
     }
@@ -117,6 +125,13 @@ async fn shutdown_signal(state: routes::SharedState) {
 async fn main() {
     let host = std::env::var("PANEL_HOST").unwrap_or_else(|_| "0.0.0.0".into());
     let port: u16 = std::env::var("PANEL_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(9443);
+    // Como o `run.py`: usa PANEL_TLS_CERT/PANEL_TLS_KEY (com os mesmos padrões)
+    // e só ativa HTTPS quando os DOIS arquivos existem; senão, HTTP puro.
+    let cert = std::env::var("PANEL_TLS_CERT")
+        .unwrap_or_else(|_| "/etc/painel/tls/cert.pem".into());
+    let key = std::env::var("PANEL_TLS_KEY")
+        .unwrap_or_else(|_| "/etc/painel/tls/key.pem".into());
+    let tls = Path::new(&cert).is_file() && Path::new(&key).is_file();
     let data = data_dir();
     let static_path = static_dir();
     if !static_path.join("index.html").exists() {
@@ -157,6 +172,7 @@ async fn main() {
         media,
         updater,
         mounts,
+        tls,
         procs: sampler.procs.clone(),
     });
 
@@ -175,17 +191,67 @@ async fn main() {
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()
         .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], port)));
-    eprintln!("CobaltDeck (Rust, Fase 1) em http://{addr}");
-    if std::env::var("PANEL_TLS_CERT").is_ok() || std::env::var("PANEL_TLS_KEY").is_ok() {
-        eprintln!("aviso: TLS ainda não implementado na Fase 1 da migração — respondendo em HTTP puro");
+
+    if tls {
+        eprintln!("HTTPS ativo em https://{addr}");
+    } else {
+        eprintln!("Sem certificado TLS: o painel vai responder em HTTP puro. Use só em rede confiável.");
     }
 
     let listener = bind_with_retry(addr).await;
-    if let Err(exc) = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(state.clone()))
-        .await
-    {
-        eprintln!("erro no servidor: {exc}");
+    if tls {
+        let config = match axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key).await {
+            Ok(c) => c,
+            Err(exc) => {
+                eprintln!("erro ao carregar o certificado TLS ({cert}, {key}): {exc}");
+                std::process::exit(1);
+            }
+        };
+        // O uvicorn (Python) fala HTTP/1.1 (h11/httptools), sem HTTP/2. Mantém
+        // o mesmo contrato anunciando só http/1.1 no ALPN; o modo automático do
+        // hyper (sem `http1_only`) preserva o upgrade de WebSocket.
+        {
+            let base = config.get_inner();
+            let mut sc = (*base).clone();
+            sc.alpn_protocols = vec![b"http/1.1".to_vec()];
+            config.reload_from_config(std::sync::Arc::new(sc));
+        }
+        let handle = axum_server::Handle::new();
+        let handle2 = handle.clone();
+        let state2 = state.clone();
+        tokio::spawn(async move {
+            shutdown_signal(state2).await;
+            // Tempo para conexões em andamento terminarem (o Python usa o
+            // graceful shutdown padrão do uvicorn).
+            handle2.graceful_shutdown(Some(std::time::Duration::from_secs(5)));
+        });
+        let server = match axum_server::from_tcp_rustls(listener, config) {
+            Ok(s) => s,
+            Err(exc) => {
+                eprintln!("erro ao iniciar o servidor TLS: {exc}");
+                std::process::exit(1);
+            }
+        };
+        // O ALPN acima anuncia só http/1.1; NÃO usar `http1_only()` aqui, pois
+        // ele desabilita upgrades (WebSocket). O modo automático do hyper
+        // aceita HTTP/1.1 e mantém o upgrade, como o uvicorn.
+        if let Err(exc) = server.handle(handle).serve(app.into_make_service()).await {
+            eprintln!("erro no servidor: {exc}");
+        }
+    } else {
+        let listener = match tokio::net::TcpListener::from_std(listener) {
+            Ok(l) => l,
+            Err(exc) => {
+                eprintln!("erro ao iniciar o servidor: {exc}");
+                return;
+            }
+        };
+        if let Err(exc) = axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal(state.clone()))
+            .await
+        {
+            eprintln!("erro no servidor: {exc}");
+        }
     }
     // Atualização automática: trocou o binário e pediu reinício? Reexecuta.
     if state.updater.restart_requested() {
@@ -195,15 +261,22 @@ async fn main() {
 
 /// Bind com retry (usado pelo reinício automático: o processo novo espera o
 /// antigo liberar a porta). PANEL_BIND_RETRY = tentativas (padrão 1).
-async fn bind_with_retry(addr: SocketAddr) -> tokio::net::TcpListener {
+async fn bind_with_retry(addr: SocketAddr) -> std::net::TcpListener {
     let attempts: u32 = std::env::var("PANEL_BIND_RETRY")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1)
         .max(1);
     for tentativa in 1..=attempts {
-        match tokio::net::TcpListener::bind(addr).await {
-            Ok(l) => return l,
+        match std::net::TcpListener::bind(addr) {
+            Ok(l) => {
+                // `axum_server::from_tcp` e `TcpListener::from_std` exigem modo
+                // não bloqueante.
+                if let Err(exc) = l.set_nonblocking(true) {
+                    panic!("falha ao configurar a porta: {exc}");
+                }
+                return l;
+            }
             Err(exc) if tentativa < attempts => {
                 eprintln!("porta {addr} ocupada ({exc}); tentando de novo ({tentativa}/{attempts})…");
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;

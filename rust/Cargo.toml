@@ -7,6 +7,7 @@ license = "MIT"
 
 [dependencies]
 axum = { version = "0.8", features = ["ws", "multipart"] }
+axum-server = { version = "0.9", features = ["tls-rustls-ring"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "fs", "io-util", "process", "time", "sync"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["fs"] }

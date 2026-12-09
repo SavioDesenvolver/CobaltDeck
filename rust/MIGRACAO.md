@@ -120,7 +120,15 @@ Medido nesta máquina (mesma carga, amostrador a 1 s + processos):
       últimos 60; lista limitada a 30; logs 60×300), cancelamento por
       SIGTERM e os mesmos 422/400/404. Gate beta `beta_media_drives` → 403
       com a mensagem exata do Python.
-- [ ] TLS nativo (rustls)
+- [x] **3e — TLS nativo (rustls)** (`main.rs` + `axum-server`): HTTPS com
+      `PANEL_TLS_CERT`/`PANEL_TLS_KEY` (padrões `/etc/painel/tls/{cert,key}.pem`)
+      e a mesma regra do `run.py` — só ativa quando os DOIS arquivos existem,
+      senão HTTP puro com o aviso equivalente. ALPN só `http/1.1` (o uvicorn
+      não fala HTTP/2) e modo automático do hyper (preserva upgrade de
+      WebSocket); encerramento gracioso de 5 s. Cookie `Secure` decidido por
+      `request.url.scheme == "https"` OU `x-forwarded-proto: https` (flag
+      `tls` no estado). Respostas `text/*` ganham `; charset=utf-8`, como o
+      Starlette/FastAPI (arquivos estáticos e download/view).
 
 ### Validação da Fase 3b(1) (05/12/2026)
 
@@ -226,6 +234,23 @@ Medido nesta máquina (mesma carga, amostrador a 1 s + processos):
   unitários (inclusive a cópia de ISO) e o worker usa exatamente as mesmas
   linhas de comando do Python.
 
+### Validação da Fase 3e (09/12/2026)
+
+- **cargo test**: 85/85 (sem novos testes unitários: TLS exige certificado e
+  loopback; o caminho completo é exercitado no harness de paridade).
+- **Paridade Python ↔ Rust**: **136/136 checagens**. A seção `tls` sobe um
+  SEGUNDO par de backends com um certificado autoassinado (gerado via
+  `openssl`, aceito sem verificação) e compara: `/api/me` sem sessão (401),
+  login com cookie `Secure`, `/api/me` autenticado, `GET /` (status e
+  Content-Type com charset) e o handshake WSS do `/ws/terminal` (101 +
+  mensagem de usuário inexistente), além do 403 sem sessão. O caminho HTTP
+  puro continua coberto pelo par principal (sem certificado).
+- **Frontend**: o mesmo `static/` funciona sobre HTTPS/WSS sem alterações;
+  o cookie de sessão passa a sair com `Secure` quando servido por TLS.
+- **Limitação consciente**: o certificado de teste é autoassinado e o cliente
+  do harness desabilita a verificação; validação de cadeia real fica a cargo
+  do navegador/sistema, como no Python.
+
 ### Fase 4 — paridade e entrega
 
 - [ ] Paridade de testes com `tests/` do Python
@@ -258,7 +283,7 @@ PANEL_DEV_AUTH=usuario:senha PANEL_PORT=9443 PANEL_HOST=127.0.0.1 \
 Testes: `cargo test` da suíte atual e paridade contra o backend Python com
 `python3 rust/tests/paridade.py` (exige o venv do Python em `PANEL_PYTHON`,
 padrão `/tmp/opencode/cobaltdeck-venv/bin/python`). A contagem de checagens
-cresce a cada fase — hoje são 128 (100 anteriores + 28 de mídias).
+cresce a cada fase — hoje são 136 (128 anteriores + 8 de TLS).
 
 ## Resultado da validação da Fase 1 (03/12/2026)
 

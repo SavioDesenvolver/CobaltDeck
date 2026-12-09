@@ -1,12 +1,13 @@
 # CONTEXTO DE TRABALHO — COBALTDECK: MIGRAÇÃO PYTHON → RUST (v3)
 
-Atualizado em 09/12/2026 (pós-Fase 3d) · substitui a v2 · passe este arquivo
+Atualizado em 09/12/2026 (pós-Fase 3e) · substitui a v2 · passe este arquivo
 para a IA que vai continuar (junto com `rust/MIGRACAO.md`, o documento-mestre).
 
 ## 1. ESTADO ATUAL (09/12/2026)
 
 Branch local `rust` (NÃO publicada). Commits (do mais recente):
-- (mais recente) `feat(rust): Fase 3d — mídias LTO/CD-DVD (beta)` + este docs
+- (mais recente) `feat(rust): Fase 3e — TLS nativo (rustls)` + este docs
+- `feat(rust): Fase 3d — mídias LTO/CD-DVD (beta)`
 - `feat(rust): Fase 3c — terminal PTY por WebSocket`
 - `7e741e5` docs: contexto v3 — estado pós-3b(2)
 - `4909998` feat(rust): Fase 3b(2) — montagens SMB/FTP e caminhos ftp://
@@ -14,17 +15,18 @@ Branch local `rust` (NÃO publicada). Commits (do mais recente):
 - `86ae366` feat(rust): atualização automática pelo GitHub (NOVO recurso)
 - (antes: Fase 3b(1) transferências locais, 3a arquivos, 2a/2b coletores, 1 núcleo)
 
-**Fases concluídas**: 1, 2a, 2b, 3a, 3b(1), 3b(2), 3c, **3d** + auto-update.
-**Validação corrente**: cargo test **85/85**, paridade **128/128** (inclui
-FTP, terminal com cliente WebSocket em stdlib, energia determinística e
-mídias LTO/CD-DVD), build release/dev sem warnings.
+**Fases concluídas**: 1, 2a, 2b, 3a, 3b(1), 3b(2), 3c, 3d, **3e** + auto-update.
+**Validação corrente**: cargo test **85/85**, paridade **136/136** (inclui
+FTP, terminal com cliente WebSocket em stdlib, energia determinística,
+mídias LTO/CD-DVD e HTTPS/WSS com certificado de teste), build release/dev
+sem warnings.
 
 O que já funciona sobre o backend Rust (frontend intacto): login/PAM, visão
 geral WS, energia, discos/IPMI, rede por processo, arquivos LOCAIS e
 **ftp://** (list/mkdir/rename/delete/upload/download/view), montagens
 SMB/FTP (criar/remontar/remover), transferências em 2º plano local↔local e
 envolvendo **FTP**, **terminal PTY por WebSocket**, **mídias LTO/CD-DVD
-(beta)** e atualização automática pelo GitHub.
+(beta)**, **HTTPS/WSS nativo (rustls)** e atualização automática pelo GitHub.
 
 ## 2. AMBIENTE
 
@@ -63,13 +65,17 @@ por dispositivo, `media_jobs.json`, cancelamento SIGTERM, logs/limites) e
 gate `beta_media_drives` (403/422/400/404 exatos). Detalhes/validação em
 `rust/MIGRACAO.md`.
 
-### 3c. FASE 3e — TLS NATIVO (rustls) no servidor HTTP — PRÓXIMO PASSO
-Hoje avisa "TLS ainda não implementado"; usar axum-server/rustls com
-PANEL_TLS_CERT/PANEL_TLS_KEY (mesmas variáveis do Python). Alternativa: o
-Cargo já traz rustls/tokio-rustls como dependências transitivas (FTP), então
-evitar duplicar versões.
+### 3c. FASE 3e — TLS NATIVO (rustls) — CONCLUÍDA (09/12/2026)
+`axum-server` + rustls (ring, mesma versão do FTP) com
+`PANEL_TLS_CERT`/`PANEL_TLS_KEY` (padrões `/etc/painel/tls/{cert,key}.pem`);
+HTTPS só quando os DOIS arquivos existem (mesma regra do `run.py`), senão
+HTTP puro. ALPN só `http/1.1` (uvicorn não fala HTTP/2) sem `http1_only`
+(preserva upgrade de WebSocket) e shutdown gracioso de 5 s. Cookie `Secure`
+por `request.url.scheme == "https"` OU `x-forwarded-proto: https`.
+Respostas `text/*` recebem `; charset=utf-8` como o Starlette. Detalhes e
+validação (136/136, seção `tls`) em `rust/MIGRACAO.md`.
 
-### 3d. FASE 4 — PARIDADE E ENTREGA
+### 3d. FASE 4 — PARIDADE E ENTREGA — PRÓXIMO PASSO
 - Testes pytest de tests/ do Python (portar ou cobrir no harness)
 - Benchmark (memória sob 10 clientes WS, latência)
 - deploy/install-rust.sh, unit systemd, migração de dados
@@ -88,19 +94,17 @@ evitar duplicar versões.
 8. Cancelamento cooperativo em FTP preserva o status "cancelled" (ver
    cancelavel/ftp_resultado em transfers.rs).
 
-## 5. PONTOS DE PARTIDA — 3e (TLS nativo)
+## 5. PONTOS DE PARTIDA — Fase 4 (paridade e entrega)
 
-1. Ler a inicialização em `rust/src/main.rs` (aviso de TLS nas linhas finais)
-   e as variáveis `PANEL_TLS_CERT`/`PANEL_TLS_KEY` do Python (`app/main.py`
-   ou `run.py`); os nomes e a semântica devem ser idênticos.
-2. Escolher axum-server com rustls ou montar `tokio-rustls` manualmente,
-   reutilizando a versão de rustls já puxada pelo suppaftp (evitar duas
-   versões no grafo).
-3. Subir HTTP quando não houver cert/key; com ambos, servir HTTPS e manter
-   o mesmo fallback/erro do Python quando só um estiver definido.
-4. Manter o frontend intacto; o cookie `Secure` já é decidido por
-   `x-forwarded-proto` (não muda).
-5. Paridade: iniciar os dois backends com um certificado de teste e comparar
-   status/corpo das rotas; validar também o handshake WS sobre TLS.
-6. Depois da 3e vem a Fase 4: portar/cobrir `tests/` do pytest, benchmark,
-   `deploy/install-rust.sh`, unit systemd e migração de dados.
+1. Comparar a suíte `tests/` do Python com os testes Rust: portar o que ainda
+   não tem equivalente (contratos de API e casos de borda) ou cobrir no
+   harness de paridade.
+2. Benchmark: memória RSS sob 10 clientes WS simultâneos e latência das
+   rotas principais (Python vs Rust), registrando ambiente e método.
+3. `deploy/install-rust.sh` + unit systemd, seguindo o deploy existente;
+   migração de dados (`/var/lib/painel`) sem perder histórico de energia,
+   preferências, montagens, jobs e usuários.
+4. Manter o frontend intacto e as mesmas variáveis de ambiente; validar o
+   serviço systemd com TLS real (`PANEL_TLS_CERT`/`PANEL_TLS_KEY`).
+5. Rodar `cargo test`, `cargo build --release` e a paridade completa antes de
+   cada commit de fase.

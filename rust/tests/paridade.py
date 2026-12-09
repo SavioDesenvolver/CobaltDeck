@@ -20,6 +20,7 @@ import math
 import os
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -537,6 +538,69 @@ def login(porta: int) -> str:
     return cookie
 
 
+def _tls_context():
+    """Contexto que aceita o certificado autoassinado do teste."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def req_tls(porta: int, path: str, cookie: str | None = None,
+            method: str = "GET", body: dict | None = None):
+    """Mesmo contrato de `req`, mas via HTTPS (certificado de teste)."""
+    import http.client
+
+    c = http.client.HTTPSConnection("127.0.0.1", porta, timeout=10, context=_tls_context())
+    headers = {}
+    data = None
+    if cookie:
+        headers["Cookie"] = cookie
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    try:
+        c.request(method, path, body=data, headers=headers)
+        resp = c.getresponse()
+        raw = resp.read()
+        status = resp.status
+        set_cookie = resp.getheader("Set-Cookie") or ""
+    finally:
+        c.close()
+    try:
+        return status, json.loads(raw.decode())
+    except Exception:
+        return status, raw
+
+
+def login_tls(porta: int) -> tuple[str, str]:
+    """Login via HTTPS; devolve (cookie, Set-Cookie completo)."""
+    import http.client
+
+    c = http.client.HTTPSConnection("127.0.0.1", porta, timeout=10, context=_tls_context())
+    try:
+        c.request("POST", "/api/login", json.dumps({"username": "dev", "password": "dev"}),
+                  {"Content-Type": "application/json"})
+        resp = c.getresponse()
+        resp.read()
+        set_cookie = resp.getheader("Set-Cookie") or ""
+    finally:
+        c.close()
+    return set_cookie.split(";")[0], set_cookie
+
+
+def _espera_https(porta: int, timeout: float = 60.0) -> bool:
+    fim = time.time() + timeout
+    while time.time() < fim:
+        try:
+            status, _ = req_tls(porta, "/")
+            if status:
+                return True
+        except (OSError, ssl.SSLError):
+            time.sleep(0.2)
+    return False
+
+
 def _espera_porta(porta: int, timeout: float = 60.0) -> bool:
     """Espera o backend aceitar TCP (subida fria do uvicorn pode passar de 3 s)."""
     fim = time.time() + timeout
@@ -570,6 +634,13 @@ def normaliza_profile(data: dict) -> list:
     return [r for r in data["rows"] if r["hour"] != hora_atual]
 
 
+def normaliza_pico(data: dict):
+    """Pico considerando só horas fechadas (a hora em curso integra ao vivo)."""
+    hora_atual = time.localtime().tm_hour
+    rows = [r for r in data.get("rows", []) if r.get("hour") != hora_atual]
+    return max(rows, key=lambda r: r.get("cost_avg", 0.0)) if rows else None
+
+
 def _ws_frame(sock, opcode: int, payload: bytes) -> None:
     """Envia um frame mascarado (cliente → servidor)."""
     mask = os.urandom(4)
@@ -584,9 +655,11 @@ def _ws_frame(sock, opcode: int, payload: bytes) -> None:
     sock.sendall(cab + mask + mascarado)
 
 
-def _ws_abrir(porta: int, cookie: str | None = None, timeout: float = 8.0):
+def _ws_abrir(porta: int, cookie: str | None = None, timeout: float = 8.0, tls: bool = False):
     """Handshake do /ws/terminal; devolve (socket, status HTTP)."""
     sock = socket.create_connection(("127.0.0.1", porta), timeout=timeout)
+    if tls:
+        sock = _tls_context().wrap_socket(sock, server_hostname="127.0.0.1")
     chave = base64.b64encode(os.urandom(16)).decode()
     linhas = [
         "GET /ws/terminal HTTP/1.1",
@@ -655,7 +728,7 @@ def _ws_ler_json(sock):
         # pong/binário ignorados
 
 
-def secao_terminal(porta: int, cookie: str) -> dict:
+def secao_terminal(porta: int, cookie: str, tls: bool = False) -> dict:
     """Contrato do /ws/terminal sem depender do shell real:
     - usuário inexistente (dev) → mesma mensagem `err` do Python;
     - sem sessão → handshake rejeitado com 403 (close antes do accept)."""
@@ -668,7 +741,7 @@ def secao_terminal(porta: int, cookie: str) -> dict:
         dev_existe = False
 
     r: dict = {"dev_existe": dev_existe}
-    sock, status = _ws_abrir(porta, cookie)
+    sock, status = _ws_abrir(porta, cookie, tls=tls)
     r["handshake_usuario"] = status
     msg = None
     if status == 101:
@@ -685,7 +758,7 @@ def secao_terminal(porta: int, cookie: str) -> dict:
     else:
         r["erro_usuario"] = msg
 
-    sock2, status2 = _ws_abrir(porta, None)
+    sock2, status2 = _ws_abrir(porta, None, tls=tls)
     sock2.close()
     r["sem_sessao"] = status2
     return r
@@ -758,6 +831,35 @@ def secao_media(porta: int, cookie: str, base: str) -> dict:
     }]
 
     r["clear"] = req(porta, "/api/media/jobs", cookie, "DELETE")
+    return r
+
+
+def _tls_headers(porta: int, path: str):
+    """GET via HTTPS devolvendo só (status, Content-Type)."""
+    import http.client
+
+    c = http.client.HTTPSConnection("127.0.0.1", porta, timeout=10, context=_tls_context())
+    try:
+        c.request("GET", path)
+        resp = c.getresponse()
+        resp.read()
+        return resp.status, resp.getheader("Content-Type")
+    finally:
+        c.close()
+
+
+def secao_tls(porta: int) -> dict:
+    """Com PANEL_TLS_CERT/KEY válidos: HTTPS e WSS nos dois backends."""
+    r: dict = {}
+    r["me_sem_sessao"] = req_tls(porta, "/api/me")
+    cookie, set_cookie = login_tls(porta)
+    # O Python marca `secure` porque request.url.scheme == "https"; o Rust usa
+    # o mesmo critério para a flag `tls` do servidor.
+    r["cookie_secure"] = "secure" in set_cookie.lower()
+    r["cookie_nome_ok"] = cookie.startswith("painel_session=") and len(cookie) > len("painel_session=")
+    r["me"] = req_tls(porta, "/api/me", cookie)
+    r["index"] = list(_tls_headers(porta, "/"))
+    r["terminal"] = secao_terminal(porta, cookie, tls=True)
     return r
 
 
@@ -843,9 +945,9 @@ def main() -> int:
         py_p = normaliza_profile(req(PY_PORT, "/api/energy/profile?days=30", py_ck)[1])
         rs_p = normaliza_profile(req(RS_PORT, "/api/energy/profile?days=30", rs_ck)[1])
         checar("energy/profile idêntico", py_p == rs_p)
-        # pico coincide (dominado pelos dados semeados)
-        py_peak = req(PY_PORT, "/api/energy/profile?days=30", py_ck)[1]["peak"]
-        rs_peak = req(RS_PORT, "/api/energy/profile?days=30", rs_ck)[1]["peak"]
+        # pico coincide (dominado pelos dados semeados; ignora a hora em curso)
+        py_peak = normaliza_pico(req(PY_PORT, "/api/energy/profile?days=30", py_ck)[1])
+        rs_peak = normaliza_pico(req(RS_PORT, "/api/energy/profile?days=30", rs_ck)[1])
         checar("pico do perfil coincide", py_peak == rs_peak, f"{py_peak} vs {rs_peak}")
 
         # 6. summary: chaves e total idêntico (total inclui só dados semeados +
@@ -1057,6 +1159,70 @@ def main() -> int:
         req(RS_PORT, "/api/logout", rs_ck, "POST")
         py_out, rs_out = req(PY_PORT, "/api/me", py_ck), req(RS_PORT, "/api/me", rs_ck)
         checar("logout revoga sessão", py_out[0] == rs_out[0] == 401)
+
+        # 13. TLS nativo (Fase 3e): mesmas variáveis e mesmo contrato HTTPS/WSS
+        if not shutil.which("openssl"):
+            print("⏭  TLS: openssl ausente — seção ignorada")
+        else:
+            tls_dir = Path("/tmp/opencode/paridade-tls")
+            tls_dir.mkdir(parents=True, exist_ok=True)
+            cert, key = tls_dir / "cert.pem", tls_dir / "key.pem"
+            if not (cert.is_file() and key.is_file()):
+                subprocess.run(
+                    ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                     "-days", "1", "-subj", "/CN=127.0.0.1",
+                     "-addext", "subjectAltName=IP:127.0.0.1",
+                     "-keyout", str(key), "-out", str(cert)],
+                    check=True, capture_output=True,
+                )
+            py_tls_dir = Path("/tmp/opencode/paridade-py-tls")
+            rs_tls_dir = Path("/tmp/opencode/paridade-rust-tls")
+            for d in (py_tls_dir, rs_tls_dir):
+                shutil.rmtree(d, ignore_errors=True)
+                d.mkdir(parents=True)
+                seed_energy(d)
+                (d / "settings.json").write_text(json.dumps({
+                    "power_idle_w": 15.0, "power_max_w": 65.0, "resolve_dns": True,
+                    "beta_media_drives": False, "energy_price_per_kwh": 0.85,
+                    "energy_currency": "R$",
+                }))
+                (d / "users.json").write_text(json.dumps({"dev": {"accent": "#36d6c0"}}))
+
+            py_tls_port, rs_tls_port = _porta_livre(), _porta_livre()
+            while rs_tls_port == py_tls_port:
+                rs_tls_port = _porta_livre()
+            env_tls = {**env_comum, "PANEL_TLS_CERT": str(cert), "PANEL_TLS_KEY": str(key)}
+            py_t = subprocess.Popen(
+                [py_bin, str(RAIZ / "run.py")],
+                env={**env_tls, "PANEL_PORT": str(py_tls_port), "PANEL_DATA_DIR": str(py_tls_dir)},
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            rs_t = subprocess.Popen(
+                [str(RAIZ / "rust" / "target" / "release" / "cobaltdeck")],
+                env={**env_tls, "PANEL_PORT": str(rs_tls_port), "PANEL_DATA_DIR": str(rs_tls_dir)},
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                assert _espera_https(py_tls_port), "backend Python TLS não subiu"
+                assert _espera_https(rs_tls_port), "backend Rust TLS não subiu"
+                py_tls = secao_tls(py_tls_port)
+                rs_tls = secao_tls(rs_tls_port)
+                for campo in py_tls:
+                    checar(f"tls/{campo} idêntico", py_tls[campo] == rs_tls[campo],
+                           f"py={py_tls[campo]!r} rs={rs_tls[campo]!r}")
+                checar("tls: cookie marcado Secure nos dois",
+                       py_tls["cookie_secure"] is True and rs_tls["cookie_secure"] is True,
+                       f"py={py_tls['cookie_secure']} rs={rs_tls['cookie_secure']}")
+                checar("tls: HTTPS serve o frontend nos dois",
+                       py_tls["index"][0] == rs_tls["index"][0] == 200,
+                       f"py={py_tls['index']} rs={rs_tls['index']}")
+            finally:
+                for proc in (py_t, rs_t):
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
 
         print()
         if FALHAS:

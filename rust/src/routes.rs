@@ -40,6 +40,8 @@ pub struct AppState {
     pub media: Arc<crate::media::MediaManager>,
     pub updater: Arc<UpdateManager>,
     pub mounts: Arc<MountManager>,
+    /// Servindo HTTPS diretamente (equivale a `request.url.scheme == "https"`).
+    pub tls: bool,
     pub procs: Arc<Mutex<sysinfo::System>>,
 }
 
@@ -138,12 +140,14 @@ fn parse_login(body: &[u8]) -> Result<LoginBody, Response> {
     })
 }
 
-fn secure_cookie(headers: &HeaderMap) -> bool {
-    headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v == "https")
-        .unwrap_or(false)
+fn secure_cookie(state: &AppState, headers: &HeaderMap) -> bool {
+    // Python: `request.url.scheme == "https" or x-forwarded-proto == "https"`.
+    state.tls
+        || headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v == "https")
+            .unwrap_or(false)
 }
 
 async fn login(State(state): State<SharedState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
@@ -185,7 +189,7 @@ async fn login(State(state): State<SharedState>, headers: HeaderMap, body: axum:
         "{COOKIE}={token}; Max-Age={}; Path=/; HttpOnly; SameSite=Strict",
         SESSION_TTL.as_secs()
     );
-    if secure_cookie(&headers) {
+    if secure_cookie(&state, &headers) {
         cookie.push_str("; Secure");
     }
     let mut resp = ok_json(json!({ "user": username }));
