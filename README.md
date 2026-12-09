@@ -4,8 +4,8 @@
 
 **Painel de controle web para servidores Linux — estilo Cockpit, do seu jeito.**
 
+[![Rust](https://img.shields.io/badge/Rust-1.82%2B-000000?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://python.org)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688?style=flat-square&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
 [![Debian](https://img.shields.io/badge/Debian-13%20(Trixie)-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org)
 [![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
@@ -25,9 +25,9 @@
 
 CobaltDeck é um **painel de administração de servidor** que roda no navegador, desenvolvido do zero com tema azul escuro (Cobalt), inspirado no estilo do Cockpit do Ubuntu — mas construído do zero para ser mais leve, bonito e personalizável.
 
-Backend em **Python (FastAPI)**, frontend em **HTML/CSS/JS puro** (sem frameworks externos), responsivo para desktop e celular.
+Backend em **Rust (axum + tokio)**, frontend em **HTML/CSS/JS puro** (sem frameworks externos), responsivo para desktop e celular. O backend Python (FastAPI) permanece no repositório como **referência de paridade**: o harness compara os dois e qualquer divergência de contrato é tratada como bug.
 
-> **Migração para Rust em andamento**: o backend está sendo replicado em Rust (axum + tokio) na branch `rust`, com paridade de contratos validada por harness (76 checagens) e ~20 MB de RAM vs ~55 MB do Python. Estado e plano em `rust/MIGRACAO.md`. A atualização automática abaixo já é exclusiva do backend Rust.
+> **Migração concluída (branch `rust`)**: as fases 1–4 replicaram todo o backend em Rust com paridade validada de ponta a ponta — **139 checagens** Python ↔ Rust e **85 testes unitários** Rust. Ganhos medidos: `/api/processes` **156,5 → 3,8 ms** e RSS em repouso **53,4 → 14,5 MB** (benchmark em `rust/BENCHMARK.md`). Estado, decisões e validação em `rust/MIGRACAO.md`.
 
 ---
 
@@ -152,7 +152,7 @@ Shell completo no navegador:
 - Login com os **usuários reais do sistema** (Debian PAM)
 - Somente usuários dos grupos configurados em `PANEL_ALLOWED_GROUPS` (padrão: `sudo`, `root`)
 - 5 senhas erradas → IP bloqueado por 60 segundos
-- Cookie de sessão `HttpOnly` + `SameSite=Strict`
+- Cookie de sessão `HttpOnly` + `SameSite=Strict` (+ `Secure` quando servido por HTTPS)
 - HTTPS com certificado autoassinado (gerado automaticamente na instalação)
 - Headers de segurança HTTP: `X-Frame-Options`, `CSP`, `X-Content-Type-Options`
 
@@ -163,19 +163,27 @@ Shell completo no navegador:
 ### Requisitos
 
 - Debian 13 (Trixie) — ou derivado
-- Python 3.11+
 - `sudo` / acesso root
+- Para compilar no servidor: Rust (rustup) — **ou** use um binário já compilado com `--no-build`
 
 ### Instalar (ou atualizar) em 1 comando
 
 Recebeu o `.zip`? Extraia e rode:
 
 ```bash
-unzip painel.zip -d painel && cd painel && sudo bash deploy/install.sh
+unzip painel.zip -d painel && cd painel && sudo bash deploy/install-rust.sh
 ```
 
 > O instalador é **idempotente**: funciona tanto para instalação do zero quanto para atualizar uma versão antiga.  
-> Suas configurações, certificados, montagens e cores de usuário são preservados.
+> Suas configurações, certificados, montagens e cores de usuário são preservados (backup automático em `/var/backups/painel-pre-rust-*.tar.gz`).
+
+Se já houver um binário compilado em `rust/target/release/cobaltdeck` (por exemplo, baixado de uma release), pule a compilação:
+
+```bash
+unzip painel.zip -d painel && cd painel && sudo bash deploy/install-rust.sh --no-build
+```
+
+> A instalação em Python continua disponível via `deploy/install.sh` (mantida como referência de paridade). Os dois compartilham o mesmo `/var/lib/painel`.
 
 Depois acesse:
 
@@ -187,11 +195,13 @@ https://IP-DO-SERVIDOR:9443
 
 ### O que o instalador faz
 
-1. Instala dependências do sistema (`python3-venv`, `smartmontools`, `mdadm`, `cifs-utils`, `openssl`, etc.)
-2. Copia o código para `/opt/painel` e cria o virtualenv Python
-3. Gera certificado TLS autoassinado em `/etc/painel/tls/` (apenas se não existir)
-4. Cria `/etc/painel/painel.env` com as configurações padrão (apenas se não existir)
-5. Instala e inicia o serviço `painel.service` via systemd
+1. Instala dependências de runtime (`libpam0g`, `smartmontools`, `mdadm`, `cifs-utils`, `openssl`, `ipmitool`, `mt-st`, `xorriso`, `eject`, etc.) — **sem Python**
+2. Compila o backend Rust (`cargo build --release`) ou usa o binário pronto com `--no-build`
+3. Copia o binário e o `static/` (frontend intacto) para `/opt/painel`
+4. Para o serviço antigo e faz backup de `/var/lib/painel` antes da troca
+5. Gera certificado TLS autoassinado em `/etc/painel/tls/` (apenas se não existir)
+6. Cria `/etc/painel/painel.env` com as configurações padrão (apenas se não existir)
+7. Instala e inicia o serviço `painel.service` via systemd (agora apontando para o binário Rust)
 
 ---
 
@@ -202,7 +212,7 @@ https://IP-DO-SERVIDOR:9443
 sudo systemctl restart painel
 
 # Atualizar com novo zip
-unzip painel.zip -d painel && cd painel && sudo bash deploy/install.sh
+unzip painel.zip -d painel && cd painel && sudo bash deploy/install-rust.sh
 ```
 
 ---
@@ -250,6 +260,29 @@ sudo apt install ipmitool
 
 ## 🛠️ Desenvolvimento local
 
+### Backend Rust (principal)
+
+```bash
+cd rust
+
+# Rode em modo dev (sem PAM — login fixo para testes)
+PANEL_DEV_AUTH=usuario:senha PANEL_PORT=9443 PANEL_HOST=127.0.0.1 \
+  PANEL_STATIC_DIR=../static cargo run --release
+
+# Testes unitários
+cargo test
+
+# Paridade contra o backend Python (precisa do venv)
+PANEL_PYTHON=/tmp/opencode/cobaltdeck-venv/bin/python \
+  python3 tests/paridade.py
+
+# Benchmark comparativo
+PANEL_PYTHON=/tmp/opencode/cobaltdeck-venv/bin/python \
+  python3 tests/benchmark.py
+```
+
+### Backend Python (referência de paridade)
+
 ```bash
 # Instale as dependências
 pip install -r requirements.txt pytest httpx
@@ -270,32 +303,54 @@ python -m pytest -v
 
 ```
 painel/
-├── app/
-│   ├── main.py          # FastAPI: rotas HTTP e WebSocket
-│   ├── auth.py          # Autenticação PAM + sessões + rate-limit
-│   ├── config.py        # Settings e preferências de usuário
-│   ├── files.py         # Gerenciador de arquivos (browse, upload, download, delete)
-│   ├── mounts.py        # Montagem SMB e FTP/FTPS
-│   ├── media.py         # Suporte beta a fitas LTO e CD/DVD em background
-│   ├── transfers.py     # Transferências em background no servidor
-│   ├── energy.py        # Contador de energia: integração horária, custos e agregações
-│   ├── terminal.py      # WebSocket PTY (shell no navegador)
+├── rust/                  # BACKEND PRINCIPAL (Rust)
+│   ├── src/
+│   │   ├── main.rs        # axum/tokio: HTTP/HTTPS, TLS e middlewares
+│   │   ├── routes.rs      # Rotas HTTP + WebSocket
+│   │   ├── auth.rs        # PAM, sessões e rate-limit
+│   │   ├── settings.rs    # Settings e preferências de usuário
+│   │   ├── files.rs       # Gerenciador de arquivos
+│   │   ├── mounts.rs      # Montagem SMB/FTP e caminhos ftp://
+│   │   ├── media.rs       # Fitas LTO e CD/DVD (beta)
+│   │   ├── transfers.rs   # Transferências em segundo plano
+│   │   ├── energy.rs      # Contador de energia/custos
+│   │   ├── terminal.rs    # PTY por WebSocket
+│   │   ├── disks.rs ipmi.rs netproc.rs procs.rs metrics.rs ws.rs
+│   │   └── update.rs      # Atualização automática pelo GitHub
+│   ├── tests/
+│   │   ├── paridade.py    # Harness Python ↔ Rust (139 checagens)
+│   │   ├── benchmark.py   # Latência/RSS comparativos
+│   │   └── COBERTURA-TESTES.md
+│   ├── BENCHMARK.md
+│   └── MIGRACAO.md        # Documento-mestre da migração
+├── app/                   # Backend Python (REFERÊNCIA de paridade)
+│   ├── main.py            # FastAPI: rotas HTTP e WebSocket
+│   ├── auth.py            # Autenticação PAM + sessões + rate-limit
+│   ├── config.py          # Settings e preferências de usuário
+│   ├── files.py           # Gerenciador de arquivos (browse, upload, download, delete)
+│   ├── mounts.py          # Montagem SMB e FTP/FTPS
+│   ├── media.py           # Suporte beta a fitas LTO e CD/DVD em background
+│   ├── transfers.py       # Transferências em background no servidor
+│   ├── energy.py          # Contador de energia: integração horária, custos e agregações
+│   ├── terminal.py        # WebSocket PTY (shell no navegador)
 │   └── collectors/
-│       ├── system.py    # CPU, RAM, rede, watts, info do SO
-│       ├── disks.py     # Inventário de discos, RAID, ZFS, Btrfs, LVM
-│       ├── ipmi.py      # Sensores IPMI (energia, tensões, RPM) e controle PWM
-│       ├── procs.py     # Tabela de processos por CPU/RAM
-│       └── netproc.py   # Processos por rede com destinos
+│       ├── system.py      # CPU, RAM, rede, watts, info do SO
+│       ├── disks.py       # Inventário de discos, RAID, ZFS, Btrfs, LVM
+│       ├── ipmi.py        # Sensores IPMI (energia, tensões, RPM) e controle PWM
+│       ├── procs.py       # Tabela de processos por CPU/RAM
+│       └── netproc.py     # Processos por rede com destinos
 ├── static/
-│   ├── index.html       # SPA (Single Page App)
-│   ├── css/style.css    # Temas: dark cobalt, light, black + cor customizável
+│   ├── index.html         # SPA (Single Page App) — inalterado na migração
+│   ├── css/style.css      # Temas: dark cobalt, light, black + cor customizável
 │   └── js/
-│       ├── app.js       # Toda a lógica do frontend (gráficos, WS, etc.)
-│       └── theme.js     # Troca de temas e cor do usuário
+│       ├── app.js         # Toda a lógica do frontend (gráficos, WS, etc.)
+│       └── theme.js       # Troca de temas e cor do usuário
 ├── deploy/
-│   ├── install.sh       # Instalador idempotente para Debian 13
-│   └── painel.service   # Unit do systemd
-├── tests/
+│   ├── install-rust.sh    # Instalador principal (backend Rust)
+│   ├── painel-rust.service # Unit systemd do binário Rust
+│   ├── install.sh         # Instalador Python (referência)
+│   └── painel.service     # Unit systemd do Python
+├── tests/                 # Suíte pytest de referência (Python)
 │   ├── test_api.py
 │   ├── test_disks.py
 │   ├── test_energy.py
@@ -311,14 +366,15 @@ painel/
 
 | Camada | Tecnologia |
 |--------|-----------|
-| Backend | Python 3.11+, FastAPI, Uvicorn, psutil, python-pam |
+| Backend | Rust 1.82+, axum, tokio, rustls, sysinfo |
 | Frontend | HTML5, CSS3, JavaScript (sem frameworks) |
-| Terminal | WebSocket + PTY (`pty` module) |
+| Terminal | WebSocket + PTY (`posix_openpt`/`fork`/`execve`) |
 | Autenticação | PAM (usuários reais do sistema) |
-| HTTPS | OpenSSL (certificado autoassinado) |
+| HTTPS | rustls (certificado autoassinado) |
 | Serviço | systemd |
 | Discos | mdadm, ZFS, Btrfs, LVM, smartmontools |
 | Rede SMB | cifs-utils |
+| Referência de paridade | Python 3.11+ (FastAPI/uvicorn) + harness `rust/tests/paridade.py` |
 
 ---
 
