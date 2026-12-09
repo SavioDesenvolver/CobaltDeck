@@ -37,6 +37,7 @@ pub struct AppState {
     pub disks: Arc<InventoryService>,
     pub netproc: Arc<NetworkProcessMonitor>,
     pub transfers: Arc<TransferManager>,
+    pub media: Arc<crate::media::MediaManager>,
     pub updater: Arc<UpdateManager>,
     pub mounts: Arc<MountManager>,
     pub procs: Arc<Mutex<sysinfo::System>>,
@@ -96,6 +97,18 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/files/copy", post(files_copy))
         .route("/api/transfers", get(get_transfers).post(post_transfers).delete(delete_transfers))
         .route("/api/transfers/{job_id}/cancel", post(post_transfer_cancel))
+        .route("/api/media/devices", get(media_devices))
+        .route("/api/media/jobs", get(media_jobs_list).delete(media_jobs_clear))
+        .route("/api/media/jobs/{job_id}", get(media_job_detail))
+        .route("/api/media/jobs/{job_id}/cancel", post(media_job_cancel))
+        .route("/api/media/lto/control", post(media_lto_control))
+        .route("/api/media/lto/list", post(media_lto_list))
+        .route("/api/media/lto/read", post(media_lto_read))
+        .route("/api/media/lto/write", post(media_lto_write))
+        .route("/api/media/optical/control", post(media_optical_control))
+        .route("/api/media/optical/read_iso", post(media_optical_read_iso))
+        .route("/api/media/optical/write_iso", post(media_optical_write_iso))
+        .route("/api/media/optical/write_files", post(media_optical_write_files))
         .route("/api/update/status", get(crate::update::update_status))
         .route("/api/update/check", post(crate::update::update_check))
         .route("/api/update/apply", post(crate::update::update_apply))
@@ -924,6 +937,398 @@ async fn get_disks(State(state): State<SharedState>, headers: HeaderMap) -> Resp
         .await
         .unwrap_or_else(|_| state.disks.get());
     ok_json(inv)
+}
+
+// --------------------------------------------------------------------------
+// Mídias removíveis: fitas LTO e CD/DVD (recurso beta)
+// --------------------------------------------------------------------------
+/// `Depends(require_beta_media)`: sessão válida + recurso habilitado nas
+/// configurações; caso contrário, 403 com a mesma mensagem do Python.
+fn require_beta_media(state: &AppState, headers: &HeaderMap) -> Result<String, Response> {
+    let user = require_user(state, headers)?;
+    let beta = state
+        .settings
+        .get()
+        .get("beta_media_drives")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !beta {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "O suporte beta a fitas LTO e CD/DVD está desativado em Configurações.",
+        ));
+    }
+    Ok(user)
+}
+
+/// `_run_media_job` (422 para ValueError; 400 para FileNotFound/Exists/Runtime).
+fn media_error(exc: crate::media::MediaError) -> Response {
+    use crate::media::MediaError;
+    match exc {
+        MediaError::Value(msg) => api_error(StatusCode::UNPROCESSABLE_ENTITY, &msg),
+        MediaError::NotFound(msg) | MediaError::Exists(msg) | MediaError::Runtime(msg) => {
+            api_error(StatusCode::BAD_REQUEST, &msg)
+        }
+        MediaError::Cancelled => api_error(StatusCode::BAD_REQUEST, "Cancelada pelo usuário."),
+    }
+}
+
+fn media_json(body: &[u8]) -> Result<Value, Response> {
+    serde_json::from_slice(body)
+        .map_err(|_| api_error(StatusCode::UNPROCESSABLE_ENTITY, "JSON inválido."))
+}
+
+fn media_body_string(v: &Value, key: &str) -> String {
+    v.get(key).and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+fn media_body_bool(v: &Value, key: &str, default: bool) -> bool {
+    v.get(key).and_then(Value::as_bool).unwrap_or(default)
+}
+
+fn media_body_list(v: &Value, key: &str) -> Vec<String> {
+    v.get(key)
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| m.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn media_falha_interna() -> crate::media::MediaError {
+    crate::media::MediaError::Runtime("falha interna".into())
+}
+
+async fn media_devices(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_beta_media(&state, &headers) {
+        return resp;
+    }
+    let inv = tokio::task::spawn_blocking(crate::media::list_media_inventory)
+        .await
+        .unwrap_or_else(|_| json!({ "lto": [], "optical": [], "tools": {}, "mock": false }));
+    ok_json(inv)
+}
+
+async fn media_jobs_list(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_beta_media(&state, &headers) {
+        return resp;
+    }
+    ok_json(json!({ "jobs": state.media.list_jobs() }))
+}
+
+async fn media_jobs_clear(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_beta_media(&state, &headers) {
+        return resp;
+    }
+    ok_json(state.media.clear_finished())
+}
+
+async fn media_job_detail(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    axum::extract::Path(job_id): axum::extract::Path<String>,
+) -> Response {
+    if let Err(resp) = require_beta_media(&state, &headers) {
+        return resp;
+    }
+    match state.media.get_job(&job_id) {
+        Ok(job) => ok_json(json!({ "job": job })),
+        Err(crate::media::MediaError::NotFound(msg)) => api_error(StatusCode::NOT_FOUND, &msg),
+        Err(exc) => media_error(exc),
+    }
+}
+
+async fn media_job_cancel(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    axum::extract::Path(job_id): axum::extract::Path<String>,
+) -> Response {
+    if let Err(resp) = require_beta_media(&state, &headers) {
+        return resp;
+    }
+    match state.media.cancel(&job_id) {
+        Ok(job) => ok_json(json!({ "job": job })),
+        Err(crate::media::MediaError::NotFound(msg)) => api_error(StatusCode::NOT_FOUND, &msg),
+        Err(exc) => media_error(exc),
+    }
+}
+
+async fn media_lto_control(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let user = match require_beta_media(&state, &headers) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let v = match media_json(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let device = media_body_string(&v, "device");
+    let action = media_body_string(&v, "action");
+
+    if action == "status" {
+        let out = tokio::task::spawn_blocking(move || crate::media::lto_quick_status(&device))
+            .await
+            .unwrap_or_else(|_| Err(media_falha_interna()));
+        return match out {
+            Ok(status) => ok_json(status),
+            Err(exc) => media_error(exc),
+        };
+    }
+
+    let action = if action == "eject" { "offline".to_string() } else { action };
+    let media = state.media.clone();
+    let out = tokio::task::spawn_blocking(move || media.enqueue_lto_control(&device, &action, &user))
+        .await
+        .unwrap_or_else(|_| Err(media_falha_interna()));
+    match out {
+        Ok(job) => ok_json(json!({ "job": job })),
+        Err(exc) => media_error(exc),
+    }
+}
+
+async fn media_lto_list(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let user = match require_beta_media(&state, &headers) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let v = match media_json(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let device = media_body_string(&v, "device");
+    let rewind_first = media_body_bool(&v, "rewind_first", true);
+    let block_factor = v.get("block_factor").cloned();
+    let media = state.media.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        media.enqueue_lto_list(&device, rewind_first, block_factor.as_ref(), &user)
+    })
+    .await
+    .unwrap_or_else(|_| Err(media_falha_interna()));
+    match out {
+        Ok(job) => ok_json(json!({ "job": job })),
+        Err(exc) => media_error(exc),
+    }
+}
+
+async fn media_lto_read(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let user = match require_beta_media(&state, &headers) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let v = match media_json(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let device = media_body_string(&v, "device");
+    let dst_dir = media_body_string(&v, "dst_dir");
+    let rewind_first = media_body_bool(&v, "rewind_first", true);
+    let members = media_body_list(&v, "members");
+    let block_factor = v.get("block_factor").cloned();
+    let media = state.media.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        media.enqueue_lto_read(
+            &device,
+            &dst_dir,
+            rewind_first,
+            members,
+            block_factor.as_ref(),
+            &user,
+        )
+    })
+    .await
+    .unwrap_or_else(|_| Err(media_falha_interna()));
+    match out {
+        Ok(job) => ok_json(json!({ "job": job })),
+        Err(exc) => media_error(exc),
+    }
+}
+
+async fn media_lto_write(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let user = match require_beta_media(&state, &headers) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let v = match media_json(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let device = media_body_string(&v, "device");
+    let sources = media_body_list(&v, "sources");
+    let mode = v
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("append")
+        .to_string();
+    let block_factor = v.get("block_factor").cloned();
+    let media = state.media.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        media.enqueue_lto_write(&device, sources, &mode, block_factor.as_ref(), &user)
+    })
+    .await
+    .unwrap_or_else(|_| Err(media_falha_interna()));
+    match out {
+        Ok(job) => ok_json(json!({ "job": job })),
+        Err(exc) => media_error(exc),
+    }
+}
+
+async fn media_optical_control(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let user = match require_beta_media(&state, &headers) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let v = match media_json(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let device = media_body_string(&v, "device");
+    let action = media_body_string(&v, "action");
+
+    if action == "blank_fast" || action == "blank_all" {
+        let mode = if action == "blank_fast" { "fast" } else { "all" };
+        let media = state.media.clone();
+        let out = tokio::task::spawn_blocking(move || media.enqueue_optical_blank(&device, mode, &user))
+            .await
+            .unwrap_or_else(|_| Err(media_falha_interna()));
+        return match out {
+            Ok(job) => ok_json(json!({ "job": job })),
+            Err(exc) => media_error(exc),
+        };
+    }
+
+    let out = tokio::task::spawn_blocking(move || crate::media::optical_control(&device, &action))
+        .await
+        .unwrap_or_else(|_| Err(media_falha_interna()));
+    match out {
+        Ok(resultado) => ok_json(resultado),
+        Err(exc) => media_error(exc),
+    }
+}
+
+async fn media_optical_read_iso(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let user = match require_beta_media(&state, &headers) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let v = match media_json(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let device = media_body_string(&v, "device");
+    let dst_dir = media_body_string(&v, "dst_dir");
+    let filename = v
+        .get("filename")
+        .and_then(Value::as_str)
+        .unwrap_or("disco.iso")
+        .to_string();
+    let media = state.media.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        media.enqueue_optical_read_iso(&device, &dst_dir, &filename, &user)
+    })
+    .await
+    .unwrap_or_else(|_| Err(media_falha_interna()));
+    match out {
+        Ok(job) => ok_json(json!({ "job": job })),
+        Err(exc) => media_error(exc),
+    }
+}
+
+async fn media_optical_write_iso(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let user = match require_beta_media(&state, &headers) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let v = match media_json(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let device = media_body_string(&v, "device");
+    let iso_path = media_body_string(&v, "iso_path");
+    let eject_after = media_body_bool(&v, "eject_after", true);
+    let speed = v.get("speed").cloned();
+    let media = state.media.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        media.enqueue_optical_write_iso(&device, &iso_path, speed.as_ref(), eject_after, &user)
+    })
+    .await
+    .unwrap_or_else(|_| Err(media_falha_interna()));
+    match out {
+        Ok(job) => ok_json(json!({ "job": job })),
+        Err(exc) => media_error(exc),
+    }
+}
+
+async fn media_optical_write_files(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let user = match require_beta_media(&state, &headers) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let v = match media_json(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let device = media_body_string(&v, "device");
+    let sources = media_body_list(&v, "sources");
+    let volume_label = v
+        .get("volume_label")
+        .and_then(Value::as_str)
+        .unwrap_or("COBALTDECK")
+        .to_string();
+    let multisession = media_body_bool(&v, "multisession", false);
+    let eject_after = media_body_bool(&v, "eject_after", true);
+    let speed = v.get("speed").cloned();
+    let media = state.media.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        media.enqueue_optical_write_files(
+            &device,
+            sources,
+            &volume_label,
+            multisession,
+            speed.as_ref(),
+            eject_after,
+            &user,
+        )
+    })
+    .await
+    .unwrap_or_else(|_| Err(media_falha_interna()));
+    match out {
+        Ok(job) => ok_json(json!({ "job": job })),
+        Err(exc) => media_error(exc),
+    }
 }
 
 async fn ws_metrics(

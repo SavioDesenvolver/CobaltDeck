@@ -11,6 +11,7 @@ mod disks;
 mod energy;
 mod files;
 mod ipmi;
+mod media;
 mod metrics;
 mod mounts;
 mod netproc;
@@ -139,6 +140,7 @@ async fn main() {
     let netproc = Arc::new(netproc::NetworkProcessMonitor::new());
     let mounts = Arc::new(mounts::MountManager::new(&data, &mount_root()));
     let transfers = Arc::new(transfers::TransferManager::new(&data, mounts.clone()));
+    let media = Arc::new(media::MediaManager::new(&data));
     let updater = Arc::new(update::UpdateManager::new(&data));
 
     let state: routes::SharedState = Arc::new(routes::AppState {
@@ -152,6 +154,7 @@ async fn main() {
         disks: disks_svc.clone(),
         netproc,
         transfers,
+        media,
         updater,
         mounts,
         procs: sampler.procs.clone(),

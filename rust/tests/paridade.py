@@ -691,6 +691,76 @@ def secao_terminal(porta: int, cookie: str) -> dict:
     return r
 
 
+def secao_media(porta: int, cookie: str, base: str) -> dict:
+    """Recurso beta LTO/CD-DVD: gate, inventário com fixture e erros de
+    validação determinísticos (sem exigir hardware)."""
+    r: dict = {}
+    # Gate desligado nas configurações semeadas: 403 com a mesma mensagem.
+    r["gate_devices"] = req(porta, "/api/media/devices", cookie)
+    r["gate_jobs"] = req(porta, "/api/media/jobs", cookie)
+    req(porta, "/api/settings", cookie, "POST", {"beta_media_drives": True})
+    r["devices"] = req(porta, "/api/media/devices", cookie)
+    r["jobs_vazio"] = req(porta, "/api/media/jobs", cookie)
+    r["detail_404"] = req(porta, "/api/media/jobs/naoexiste", cookie)
+    r["cancel_404"] = req(porta, "/api/media/jobs/naoexiste/cancel", cookie, "POST")
+
+    os.makedirs(base, exist_ok=True)
+    casos = [
+        ("lto_status_device_invalido", "/api/media/lto/control",
+         {"device": "/dev/sda", "action": "status"}),
+        ("lto_status_dispositivo", "/api/media/lto/control",
+         {"device": "/dev/nst0", "action": "status"}),
+        ("lto_acao_invalida", "/api/media/lto/control",
+         {"device": "/dev/nst0", "action": "xpto"}),
+        ("lto_list_device_invalido", "/api/media/lto/list", {"device": "/dev/sda"}),
+        ("lto_list_block_zero", "/api/media/lto/list",
+         {"device": "/dev/nst0", "block_factor": 0}),
+        ("lto_list_block_bool", "/api/media/lto/list",
+         {"device": "/dev/nst0", "block_factor": True}),
+        ("lto_read_dst_inexistente", "/api/media/lto/read",
+         {"device": "/dev/nst0", "dst_dir": "/nao/existe/cobaltdeck"}),
+        ("lto_read_member_inseguro", "/api/media/lto/read",
+         {"device": "/dev/nst0", "dst_dir": base, "members": ["../fora"]}),
+        ("lto_write_modo_invalido", "/api/media/lto/write",
+         {"device": "/dev/nst0", "sources": [], "mode": "xpto"}),
+        ("lto_write_sem_fontes", "/api/media/lto/write",
+         {"device": "/dev/nst0", "sources": []}),
+        ("optical_device_invalido", "/api/media/optical/control",
+         {"device": "/dev/nvme0n1", "action": "eject"}),
+        ("optical_acao_invalida", "/api/media/optical/control",
+         {"device": "/dev/sr0", "action": "xpto"}),
+        ("read_iso_device_invalido", "/api/media/optical/read_iso",
+         {"device": "/dev/sda", "dst_dir": base}),
+        ("read_iso_nome_invalido", "/api/media/optical/read_iso",
+         {"device": "/dev/sr0", "dst_dir": base, "filename": "a/b.iso"}),
+        ("write_iso_device_invalido", "/api/media/optical/write_iso",
+         {"device": "/dev/sda", "iso_path": "/x.iso"}),
+        ("write_iso_speed_invalida", "/api/media/optical/write_iso",
+         {"device": "/dev/sr0", "iso_path": "/x.iso", "speed": 0}),
+        ("write_iso_arquivo_ausente", "/api/media/optical/write_iso",
+         {"device": "/dev/sr0", "iso_path": f"{base}/nao.iso"}),
+        ("write_files_sem_fontes", "/api/media/optical/write_files",
+         {"device": "/dev/sr0", "sources": []}),
+        ("write_files_speed_invalida", "/api/media/optical/write_files",
+         {"device": "/dev/sr0", "sources": [], "speed": 65}),
+    ]
+    for nome, caminho, corpo in casos:
+        r[nome] = req(porta, caminho, cookie, "POST", corpo)
+
+    # `block_factor: true` é aceito e cria um job real: o snapshot é volátil
+    # (id, carimbos, status queued→running e logs do worker). Comparamos só o
+    # contrato estável do enfileiramento — em especial `block_factor: 1`,
+    # resultado da coerção lax do Pydantic (`true→1`).
+    st_bool, corpo_bool = r["lto_list_block_bool"]
+    job_bool = corpo_bool.get("job", {}) if isinstance(corpo_bool, dict) else {}
+    r["lto_list_block_bool"] = [st_bool, {
+        k: job_bool.get(k) for k in ("kind", "device", "label", "user", "params")
+    }]
+
+    r["clear"] = req(porta, "/api/media/jobs", cookie, "DELETE")
+    return r
+
+
 def main() -> int:
     py_dir = Path("/tmp/opencode/paridade-py")
     rs_dir = Path("/tmp/opencode/paridade-rust")
@@ -708,10 +778,23 @@ def main() -> int:
     fixture.write_text(json.dumps(MOCK_IPMI))
     disks_fixture = Path("/tmp/opencode/paridade-mock-disks.json")
     disks_fixture.write_text(json.dumps(MOCK_DISKS))
+    media_fixture = Path("/tmp/opencode/paridade-mock-media.json")
+    media_fixture.write_text(json.dumps({
+        "tools": {"mt": True, "tar": True, "xorriso": True, "growisofs": False,
+                  "wodim": False, "genisoimage": True, "eject": True,
+                  "mount": True, "umount": True},
+        "lto": [{"id": "st0", "device": "/dev/nst0", "model": "IBM ULT3580-HH7",
+                 "status": {"online": True, "bot": True}}],
+        "optical": [{"id": "sr0", "device": "/dev/sr0", "model": "HL-DT-ST DVDRAM",
+                     "capabilities": ["CD-R", "DVD-R"],
+                     "media": {"media_present": True, "media_type": "DVD-R",
+                               "media_state": "blank"}}],
+    }, ensure_ascii=False))
 
     env_comum = {
         **os.environ, "PANEL_DEV_AUTH": "dev:dev", "PANEL_HOST": "127.0.0.1",
         "PANEL_MOCK_IPMI": str(fixture), "PANEL_MOCK_DISKS": str(disks_fixture),
+        "PANEL_MOCK_MEDIA": str(media_fixture),
     }
     py_bin = os.environ.get("PANEL_PYTHON", "/tmp/opencode/cobaltdeck-venv/bin/python")
     py = subprocess.Popen(
@@ -929,6 +1012,29 @@ def main() -> int:
         checar("terminal: sem sessão rejeitado com 403 nos dois",
                py_term["sem_sessao"] == rs_term["sem_sessao"] == 403,
                f"py={py_term['sem_sessao']} rs={rs_term['sem_sessao']}")
+
+        # 10h. Mídias LTO/CD-DVD (beta): gate, inventário fixture e validações
+        media_base = "/tmp/opencode/paridade-media"
+        shutil.rmtree(media_base, ignore_errors=True)
+        os.makedirs(media_base)
+        py_media = secao_media(PY_PORT, py_ck, media_base)
+        shutil.rmtree(media_base, ignore_errors=True)
+        os.makedirs(media_base)
+        rs_media = secao_media(RS_PORT, rs_ck, media_base)
+        for campo in py_media:
+            checar(f"media/{campo} idêntico", py_media[campo] == rs_media[campo],
+                   f"\n  py={json.dumps(py_media[campo], ensure_ascii=False, default=str)[:400]}"
+                   f"\n  rs={json.dumps(rs_media[campo], ensure_ascii=False, default=str)[:400]}")
+        checar("media: gate desligado devolve 403 nos dois",
+               py_media["gate_devices"][0] == rs_media["gate_devices"][0] == 403
+               and py_media["gate_jobs"][0] == rs_media["gate_jobs"][0] == 403,
+               f"py={py_media['gate_devices'][0]}/{py_media['gate_jobs'][0]} "
+               f"rs={rs_media['gate_devices'][0]}/{rs_media['gate_jobs'][0]}")
+        checar("media: inventário mock idêntico e marcado",
+               py_media["devices"][0] == rs_media["devices"][0] == 200
+               and py_media["devices"][1].get("mock") is True
+               and rs_media["devices"][1].get("mock") is True,
+               f"py={py_media['devices'][0]} rs={rs_media['devices'][0]}")
 
         # 11. rate-limit POR ÚLTIMO: 5 erros → 429 trava 127.0.0.1 nos dois
         import re as _re

@@ -110,7 +110,16 @@ Medido nesta máquina (mesma carga, amostrador a 1 s + processos):
       Handshake sem sessão/origem errada → 403, igual ao
       `websocket.close(4401)` antes do `accept()` do Starlette (aplicado
       também ao `/ws/metrics`, que antes devolvia 401).
-- [ ] Mídias LTO/CD-DVD (beta)
+- [x] **3d — Mídias LTO/CD-DVD (beta)** (`media.rs` + rotas `/api/media/*`):
+      parsers de `mt status`, `/proc/sys/dev/cdrom/info`, udev e listagem
+      `tar -tv`; descoberta de fitas (`/sys/class/scsi_tape`) e ópticos
+      (`lsblk` + udev), com fixture `PANEL_MOCK_MEDIA`; controles síncronos
+      (montar/desmontar/ejetar/fechar bandeja e status LTO) e
+      `MediaManager` com 2 workers, um lock por dispositivo, persistência em
+      `media_jobs.json` (jobs `queued`/`running` viram erro no reinício,
+      últimos 60; lista limitada a 30; logs 60×300), cancelamento por
+      SIGTERM e os mesmos 422/400/404. Gate beta `beta_media_drives` → 403
+      com a mensagem exata do Python.
 - [ ] TLS nativo (rustls)
 
 ### Validação da Fase 3b(1) (05/12/2026)
@@ -188,6 +197,35 @@ Medido nesta máquina (mesma carga, amostrador a 1 s + processos):
   escrita/redimensionamento × fechamento do mestre, para não escrever num fd
   já fechado e reutilizado por outra thread depois do EOF.
 
+### Validação da Fase 3d (09/12/2026)
+
+- **cargo test**: 85/85 — 10 novos testes de mídias: validação de
+  dispositivos, parsers (`mt`/cdrom/udev/tar), membros de fita e limites de
+  bloco/velocidade com a coerção lax do Pydantic, rótulo de volume seguro,
+  escape de nome com hífen no `tar`, flags seguras de extração, cópia de
+  ISO exclusiva (`xb`: não sobrescreve e remove o parcial em erro) e a
+  drenagem paralela de stdout/stderr (saída maior que o buffer do pipe não
+  trava até o timeout).
+- **Paridade Python ↔ Rust**: **128/128 checagens**. Nova seção `media`
+  habilita o beta nos dois backends e compara: gate 403, inventário com
+  `PANEL_MOCK_MEDIA` idêntico, lista vazia, 404 de job/cancelamento e 19
+  validações determinísticas (dispositivo/ação inválidos, fator de bloco
+  0/bool, destino inexistente, membro inseguro, modo/sem fontes, nome de ISO
+  inválido, velocidade fora da faixa, ISO ausente), além do
+  `DELETE /api/media/jobs`. O caso `block_factor: true` revelou que o
+  Pydantic converte `true→1` antes da validação — a coerção lax (bool, `"8"`,
+  `8.0`) foi replicada; `8.7`, `"8.5"` e `"1e3"` continuam 422. Como esse
+  caso enfileira um job real, o harness compara só o contrato estável do
+  enfileiramento (`kind`/`device`/`label`/`user`/`params`), ignorando
+  id/carimbos/status/logs voláteis.
+- **Frontend**: a aba Mídias (inventário, montar/ejetar, leitura/gravação de
+  fita, ISO e arquivos em CD/DVD, fila com progresso/cancelamento) passa a
+  funcionar sobre o backend Rust sem mudanças em `static/`.
+- **Limitação consciente**: sem hardware/fixtures de processo, o harness não
+  executa jobs reais de fita/CD; comandos e fluxo são cobertos pelos testes
+  unitários (inclusive a cópia de ISO) e o worker usa exatamente as mesmas
+  linhas de comando do Python.
+
 ### Fase 4 — paridade e entrega
 
 - [ ] Paridade de testes com `tests/` do Python
@@ -220,7 +258,7 @@ PANEL_DEV_AUTH=usuario:senha PANEL_PORT=9443 PANEL_HOST=127.0.0.1 \
 Testes: `cargo test` da suíte atual e paridade contra o backend Python com
 `python3 rust/tests/paridade.py` (exige o venv do Python em `PANEL_PYTHON`,
 padrão `/tmp/opencode/cobaltdeck-venv/bin/python`). A contagem de checagens
-cresce a cada fase — hoje são 100 (95 anteriores + 5 de terminal).
+cresce a cada fase — hoje são 128 (100 anteriores + 28 de mídias).
 
 ## Resultado da validação da Fase 1 (03/12/2026)
 

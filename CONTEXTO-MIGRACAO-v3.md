@@ -1,29 +1,30 @@
 # CONTEXTO DE TRABALHO — COBALTDECK: MIGRAÇÃO PYTHON → RUST (v3)
 
-Atualizado em 08/12/2026 (pós-Fase 3c) · substitui a v2 · passe este arquivo
+Atualizado em 09/12/2026 (pós-Fase 3d) · substitui a v2 · passe este arquivo
 para a IA que vai continuar (junto com `rust/MIGRACAO.md`, o documento-mestre).
 
-## 1. ESTADO ATUAL (08/12/2026)
+## 1. ESTADO ATUAL (09/12/2026)
 
 Branch local `rust` (NÃO publicada). Commits (do mais recente):
-- (mais recente) `feat(rust): Fase 3c — terminal PTY por WebSocket` + este docs
+- (mais recente) `feat(rust): Fase 3d — mídias LTO/CD-DVD (beta)` + este docs
+- `feat(rust): Fase 3c — terminal PTY por WebSocket`
 - `7e741e5` docs: contexto v3 — estado pós-3b(2)
 - `4909998` feat(rust): Fase 3b(2) — montagens SMB/FTP e caminhos ftp://
 - `425ec44` fix(rust): verificação minuciosa — races, timeouts, limpeza
 - `86ae366` feat(rust): atualização automática pelo GitHub (NOVO recurso)
 - (antes: Fase 3b(1) transferências locais, 3a arquivos, 2a/2b coletores, 1 núcleo)
 
-**Fases concluídas**: 1, 2a, 2b, 3a, 3b(1), 3b(2), **3c** + auto-update.
-**Validação corrente**: cargo test **75/75**, paridade **100/100** (inclui
-FTP, terminal com cliente WebSocket em stdlib e energia determinística),
-build release/dev sem warnings.
+**Fases concluídas**: 1, 2a, 2b, 3a, 3b(1), 3b(2), 3c, **3d** + auto-update.
+**Validação corrente**: cargo test **85/85**, paridade **128/128** (inclui
+FTP, terminal com cliente WebSocket em stdlib, energia determinística e
+mídias LTO/CD-DVD), build release/dev sem warnings.
 
 O que já funciona sobre o backend Rust (frontend intacto): login/PAM, visão
 geral WS, energia, discos/IPMI, rede por processo, arquivos LOCAIS e
 **ftp://** (list/mkdir/rename/delete/upload/download/view), montagens
 SMB/FTP (criar/remontar/remover), transferências em 2º plano local↔local e
-envolvendo **FTP**, **terminal PTY por WebSocket** e atualização automática
-pelo GitHub.
+envolvendo **FTP**, **terminal PTY por WebSocket**, **mídias LTO/CD-DVD
+(beta)** e atualização automática pelo GitHub.
 
 ## 2. AMBIENTE
 
@@ -54,14 +55,19 @@ origem errada → **403** (como o `close(4401)` antes do `accept()` do
 Starlette; alinhado também no `/ws/metrics`). Detalhes/validação em
 `rust/MIGRACAO.md`.
 
-### 3b. FASE 3d — MÍDIAS LTO/CD-DVD (beta) — PRÓXIMO PASSO
-Port de `app/media.py` (1170 linhas) → rotas /api/media/*. Bloqueada por
-settings.beta_media_drives (require_beta_media em app/main.py — 403/422).
-Parsers de mt/st/udev/cdrom, MediaManager de jobs com locks por dispositivo.
+### 3b. FASE 3d — MÍDIAS LTO/CD-DVD (beta) — CONCLUÍDA (09/12/2026)
+`rust/src/media.rs` + rotas `/api/media/*`: parsers (`mt status`, cdrom,
+udev, `tar -tv`), descoberta de fitas/ópticos com fixture
+`PANEL_MOCK_MEDIA`, controles síncronos e `MediaManager` (2 workers, lock
+por dispositivo, `media_jobs.json`, cancelamento SIGTERM, logs/limites) e
+gate `beta_media_drives` (403/422/400/404 exatos). Detalhes/validação em
+`rust/MIGRACAO.md`.
 
-### 3c. FASE 3e — TLS NATIVO (rustls) no servidor HTTP
+### 3c. FASE 3e — TLS NATIVO (rustls) no servidor HTTP — PRÓXIMO PASSO
 Hoje avisa "TLS ainda não implementado"; usar axum-server/rustls com
-PANEL_TLS_CERT/PANEL_TLS_KEY.
+PANEL_TLS_CERT/PANEL_TLS_KEY (mesmas variáveis do Python). Alternativa: o
+Cargo já traz rustls/tokio-rustls como dependências transitivas (FTP), então
+evitar duplicar versões.
 
 ### 3d. FASE 4 — PARIDADE E ENTREGA
 - Testes pytest de tests/ do Python (portar ou cobrir no harness)
@@ -82,15 +88,19 @@ PANEL_TLS_CERT/PANEL_TLS_KEY.
 8. Cancelamento cooperativo em FTP preserva o status "cancelled" (ver
    cancelavel/ftp_resultado em transfers.rs).
 
-## 5. PONTOS DE PARTIDA — 3d (Mídias LTO/CD-DVD)
+## 5. PONTOS DE PARTIDA — 3e (TLS nativo)
 
-1. Ler `app/media.py` (1170 linhas) e as rotas `/api/media/*` em
-   `app/main.py`.
-2. Gate `settings.beta_media_drives` (`require_beta_media`): códigos e
-   mensagens exatos (403/422).
-3. Parsers `mt`/`st`/udev/cdrom e o `MediaManager` de jobs com lock por
-   dispositivo.
-4. O frontend já consome `/api/media/*`; replicar o contrato sem tocar em
-   `static/`.
-5. Paridade: comparar gate/erros sem hardware; para jobs, criar fixtures
-   como o servidor FTP de teste (ou pular com detecção de drive).
+1. Ler a inicialização em `rust/src/main.rs` (aviso de TLS nas linhas finais)
+   e as variáveis `PANEL_TLS_CERT`/`PANEL_TLS_KEY` do Python (`app/main.py`
+   ou `run.py`); os nomes e a semântica devem ser idênticos.
+2. Escolher axum-server com rustls ou montar `tokio-rustls` manualmente,
+   reutilizando a versão de rustls já puxada pelo suppaftp (evitar duas
+   versões no grafo).
+3. Subir HTTP quando não houver cert/key; com ambos, servir HTTPS e manter
+   o mesmo fallback/erro do Python quando só um estiver definido.
+4. Manter o frontend intacto; o cookie `Secure` já é decidido por
+   `x-forwarded-proto` (não muda).
+5. Paridade: iniciar os dois backends com um certificado de teste e comparar
+   status/corpo das rotas; validar também o handshake WS sobre TLS.
+6. Depois da 3e vem a Fase 4: portar/cobrir `tests/` do pytest, benchmark,
+   `deploy/install-rust.sh`, unit systemd e migração de dados.
