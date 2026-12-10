@@ -1195,16 +1195,29 @@ impl UpdateManager {
             eprintln!("PANEL_NO_RESTART definido — não reiniciando.");
             std::process::exit(0);
         }
-        // systemd: deixa o gerenciador reiniciar a unidade.
+        // systemd: agenda o restart e só então encerra. Com `--no-block` o
+        // systemctl retorna assim que o job é enfileirado; sem esperar por ele,
+        // o systemd desativa a unidade e mata o próprio systemctl antes do
+        // pedido chegar — o painel ficava parado depois de atualizar.
         if let Some(unit) = detectar_unidade_systemd() {
             eprintln!("Reiniciando a unidade systemd '{unit}'…");
-            let _ = std::process::Command::new("systemctl")
-                .args(["restart", &unit])
+            let agendado = std::process::Command::new("systemctl")
+                .args(["restart", "--no-block", &unit])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .spawn();
-            std::process::exit(0);
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if agendado {
+                // Folga para o systemd iniciar o job antes de sairmos.
+                std::thread::sleep(Duration::from_millis(500));
+                std::process::exit(0);
+            }
+            // Sem agendamento: sai com erro para o `Restart=on-failure` da
+            // unidade subir o binário novo mesmo assim.
+            eprintln!("aviso: não foi possível agendar o restart via systemd.");
+            std::process::exit(1);
         }
         // Processo novo herda ambiente/args; o bind tem retry (PANEL_BIND_RETRY).
         let exe = self.restart_exe_path().unwrap_or_else(|| {
