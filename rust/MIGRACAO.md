@@ -357,7 +357,8 @@ Novas seções no harness: `ui` (estáticos completos), `ui_refs`, `processos`
     `StaticFiles` sem `html=True` devolve 404 para diretório).
 - O `Allow` do axum é injetado pelo `MethodRouter` **depois** do handler; uma
   camada externa de middleware ajusta o cabeçalho final.
-- **Paridade Python ↔ Rust**: **161/161 checagens** — 22 novas cobrem a matriz
+- **Paridade Python ↔ Rust**: **275/275 checagens** — as 22 de roteamento
+  cobrem a matriz
   de métodos (GET/HEAD/POST/PUT/DELETE/PATCH/OPTIONS) em rota inexistente, em
   rota só de escrita, em estáticos existentes/ausentes e nos WebSockets via
   HTTP, além de content-type/corpo/`Allow`.
