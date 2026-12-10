@@ -4,7 +4,7 @@
 
 **Painel de controle web para servidores Linux — estilo Cockpit, do seu jeito.**
 
-[![Rust](https://img.shields.io/badge/Rust-1.82%2B-000000?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/Rust-1.88%2B-000000?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://python.org)
 [![Debian](https://img.shields.io/badge/Debian-13%20(Trixie)-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org)
 [![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
@@ -27,7 +27,7 @@ CobaltDeck é um **painel de administração de servidor** que roda no navegador
 
 Backend em **Rust (axum + tokio)**, frontend em **HTML/CSS/JS puro** (sem frameworks externos), responsivo para desktop e celular. O backend Python (FastAPI) permanece no repositório como **referência de paridade**: o harness compara os dois e qualquer divergência de contrato é tratada como bug.
 
-> **Migração concluída (branch `rust`)**: as fases 1–4 replicaram todo o backend em Rust com paridade validada de ponta a ponta — **275 checagens** Python ↔ Rust e **85 testes unitários** Rust. Ganhos medidos: `/api/processes` **≈175 → ≈8,6 ms** (≈20×) e RSS em repouso **53,2 → 14,6 MB** (benchmark em `rust/BENCHMARK.md`). Estado, decisões e validação em `rust/MIGRACAO.md`.
+> **Migração concluída (backend principal)**: as fases 1–4 replicaram todo o backend em Rust com paridade validada de ponta a ponta — **275 checagens** Python ↔ Rust e **85 testes unitários** Rust. Ganhos medidos: `/api/processes` **≈175 → ≈8,6 ms** (≈20×) e RSS em repouso **53,2 → 14,6 MB** (benchmark em `rust/BENCHMARK.md`). Estado, decisões e validação em `rust/MIGRACAO.md`.
 
 ---
 
@@ -175,7 +175,14 @@ Shell completo no navegador:
 
 ### Instalar (ou atualizar) em 1 comando
 
-Recebeu o `.zip`? Extraia e rode:
+A branch `main` já vem com o backend Rust. Clonando direto do GitHub (recomendado):
+
+```bash
+git clone https://github.com/SavioDesenvolver/CobaltDeck.git painel
+cd painel && sudo bash deploy/install-rust.sh
+```
+
+Recebeu um `.zip`? Extraia e rode o mesmo instalador:
 
 ```bash
 unzip painel.zip -d painel && cd painel && sudo bash deploy/install-rust.sh
@@ -226,7 +233,10 @@ https://IP-DO-SERVIDOR:9443
 # Apenas reiniciar o serviço
 sudo systemctl restart painel
 
-# Atualizar com novo zip
+# Atualizar a partir do clone do GitHub (no diretório do clone)
+cd /caminho/do/clone && git pull && sudo bash deploy/install-rust.sh
+
+# Ou atualizar com novo zip
 unzip painel.zip -d painel && cd painel && sudo bash deploy/install-rust.sh
 ```
 
@@ -381,7 +391,7 @@ painel/
 
 | Camada | Tecnologia |
 |--------|-----------|
-| Backend | Rust 1.82+, axum, tokio, rustls, sysinfo |
+| Backend | Rust 1.88+, axum, tokio, rustls, sysinfo |
 | Frontend | HTML5, CSS3, JavaScript (sem frameworks) |
 | Terminal | WebSocket + PTY (`posix_openpt`/`fork`/`execve`) |
 | Autenticação | PAM (usuários reais do sistema) |
