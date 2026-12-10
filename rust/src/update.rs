@@ -14,12 +14,18 @@
 //! systemd, ou processo novo em background (com `PANEL_BIND_RETRY`) e saída
 //! graceful do processo antigo.
 //!
-//! Variáveis: PANEL_UPDATE_REPO, PANEL_UPDATE_BRANCH, PANEL_GITHUB_TOKEN,
-//! PANEL_CARGO, PANEL_SYSTEMD_UNIT, PANEL_NO_RESTART (testes), PANEL_BIND_RETRY.
+//! A origem (repositório/branch) e a periodicidade são editáveis em
+//! `GET/POST /api/update/config` e persistidas em `DATA_DIR/update.json`; o
+//! loop automático consulta o GitHub e, se configurado, instala sozinho.
+//!
+//! Variáveis (padrões iniciais): PANEL_UPDATE_REPO, PANEL_UPDATE_BRANCH,
+//! PANEL_UPDATE_INTERVAL, PANEL_UPDATE_AUTO_APPLY, PANEL_BUILD_VERSION,
+//! PANEL_GITHUB_TOKEN, PANEL_CARGO, PANEL_SYSTEMD_UNIT, PANEL_NO_RESTART
+//! (testes), PANEL_BIND_RETRY.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -34,9 +40,22 @@ const DEFAULT_REPO: &str = "SavioDesenvolver/CobaltDeck";
 const DEFAULT_GITHUB_API: &str = "https://api.github.com";
 const DEFAULT_GITHUB_CODELOAD: &str = "https://codeload.github.com";
 const USER_AGENT: &str = "cobaltdeck-updater";
+/// Intervalo padrão da verificação automática: 6 horas.
+pub const DEFAULT_AUTO_CHECK_SECS: u64 = 6 * 60 * 60;
+/// Menor intervalo aceito (5 min) para não martelar a API do GitHub.
+pub const MIN_AUTO_CHECK_SECS: u64 = 300;
+/// Maior intervalo aceito (7 dias).
+pub const MAX_AUTO_CHECK_SECS: u64 = 7 * 24 * 60 * 60;
 
+/// Versão embutida no binário. Releases publicadas pelo workflow definem
+/// PANEL_BUILD_VERSION com a tag (ex.: `v2.1.0`); no build local cai para a
+/// versão do Cargo.toml. Sem isso, um binário de release continuaria se
+/// oferecendo como "atualização" para sempre.
 pub fn current_version() -> String {
-    env!("CARGO_PKG_VERSION").to_string()
+    option_env!("PANEL_BUILD_VERSION")
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+        .to_string()
 }
 
 pub fn current_sha() -> String {
@@ -161,14 +180,109 @@ struct LastCheck {
     error: Option<String>,
 }
 
+/// Configuração editável pelo painel e persistida em `update.json`.
+#[derive(Clone)]
+struct UpdateConfig {
+    repo: String,
+    /// Vazio = automática (branch do build → default do GitHub → `main`).
+    branch: String,
+    /// 0 = verificação automática desligada.
+    auto_check_secs: u64,
+    auto_apply: bool,
+}
+
+fn default_config() -> UpdateConfig {
+    let repo = std::env::var("PANEL_UPDATE_REPO")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_REPO.into());
+    let branch = std::env::var("PANEL_UPDATE_BRANCH")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_default();
+    let auto_check_secs = std::env::var("PANEL_UPDATE_INTERVAL")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_AUTO_CHECK_SECS);
+    let auto_apply = std::env::var("PANEL_UPDATE_AUTO_APPLY")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false);
+    UpdateConfig {
+        repo: normalize_repo(&repo).unwrap_or_else(|_| DEFAULT_REPO.into()),
+        branch: normalize_branch(&branch).unwrap_or_default(),
+        auto_check_secs: normalize_interval(auto_check_secs).unwrap_or(DEFAULT_AUTO_CHECK_SECS),
+        auto_apply,
+    }
+}
+
+/// Aceita `dono/repo`, `github.com/dono/repo` e a URL completa do GitHub.
+fn normalize_repo(raw: &str) -> Result<String, String> {
+    let mut s = raw.trim().trim_end_matches('/').to_string();
+    for prefix in ["https://github.com/", "http://github.com/", "github.com/"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.to_string();
+            break;
+        }
+    }
+    if let Some(rest) = s.strip_suffix(".git") {
+        s = rest.to_string();
+    }
+    let parts = s.split('/').collect::<Vec<_>>();
+    let valido = parts.len() == 2
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        });
+    if !valido {
+        return Err("Repositório inválido: use o formato dono/repositório (ex.: SavioDesenvolver/CobaltDeck).".into());
+    }
+    Ok(s)
+}
+
+fn normalize_branch(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(String::new());
+    }
+    let invalido = s.len() > 200
+        || s.chars().any(|c| c.is_whitespace() || matches!(c, '\\' | '?' | '#' | '~' | '^' | ':'))
+        || s.contains("..")
+        || s.starts_with('/')
+        || s.ends_with('/')
+        || s.ends_with(".lock");
+    if invalido {
+        return Err("Branch inválida: use apenas letras, números, '.', '_', '-' e '/'.".into());
+    }
+    Ok(s.to_string())
+}
+
+fn normalize_interval(raw: u64) -> Result<u64, String> {
+    if raw == 0 {
+        return Ok(0);
+    }
+    if !(MIN_AUTO_CHECK_SECS..=MAX_AUTO_CHECK_SECS).contains(&raw) {
+        return Err(format!(
+            "Intervalo inválido: use 0 (desligado) ou de {} a {} horas.",
+            MIN_AUTO_CHECK_SECS / 3600,
+            MAX_AUTO_CHECK_SECS / 3600
+        ));
+    }
+    Ok(raw)
+}
+
 pub struct UpdateManager {
     data_dir: PathBuf,
-    repo: String,
-    branch: String,
     api_base: String,
     codeload_base: String,
     inner: Mutex<Inner>,
     restart_flag: AtomicBool,
+    /// Impede duas verificações simultâneas (manual + automática).
+    checking: AtomicBool,
+    /// Alvo que a instalação automática já tentou; evita repetir um job que
+    /// falhou em loop até aparecer uma versão nova.
+    auto_attempted: Mutex<Option<String>>,
     /// Caminho do binário NOVO para o reinício. Precisa ser capturado ANTES da
     /// troca: depois do rename, `current_exe()` do processo antigo resolve para
     /// o `.bak` (o kernel mostra o caminho atual do inode em execução).
@@ -176,6 +290,7 @@ pub struct UpdateManager {
 }
 
 struct Inner {
+    config: UpdateConfig,
     last_check: Option<LastCheck>,
     job: Option<Job>,
 }
@@ -189,18 +304,8 @@ fn now_secs() -> i64 {
 
 impl UpdateManager {
     pub fn new(data_dir: &Path) -> Self {
-        let repo = std::env::var("PANEL_UPDATE_REPO").unwrap_or_else(|_| DEFAULT_REPO.into());
-        let branch = std::env::var("PANEL_UPDATE_BRANCH")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                let built = current_branch();
-                if built == "desconhecido" { "main".to_string() } else { built }
-            });
         let mgr = Self {
             data_dir: data_dir.to_path_buf(),
-            repo,
-            branch,
             api_base: std::env::var("PANEL_UPDATE_API_BASE")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
@@ -209,8 +314,14 @@ impl UpdateManager {
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| DEFAULT_GITHUB_CODELOAD.into()),
-            inner: Mutex::new(Inner { last_check: None, job: None }),
+            inner: Mutex::new(Inner {
+                config: default_config(),
+                last_check: None,
+                job: None,
+            }),
             restart_flag: AtomicBool::new(false),
+            checking: AtomicBool::new(false),
+            auto_attempted: Mutex::new(None),
             restart_exe: Mutex::new(None),
         };
         mgr.load_persisted();
@@ -224,6 +335,32 @@ impl UpdateManager {
         };
         let Ok(v) = serde_json::from_str::<Value>(&text) else {
             return;
+        };
+        // Configuração salva pelo painel: sobrepõe os padrões/variáveis de
+        // ambiente campo a campo. Valores inválidos no arquivo são ignorados.
+        let config = {
+            let mut cfg = default_config();
+            if let Some(saved) = v.get("config") {
+                if let Some(repo) = saved["repo"].as_str() {
+                    if let Ok(repo) = normalize_repo(repo) {
+                        cfg.repo = repo;
+                    }
+                }
+                if let Some(branch) = saved["branch"].as_str() {
+                    if let Ok(branch) = normalize_branch(branch) {
+                        cfg.branch = branch;
+                    }
+                }
+                if let Some(secs) = saved["auto_check_secs"].as_u64() {
+                    if let Ok(secs) = normalize_interval(secs) {
+                        cfg.auto_check_secs = secs;
+                    }
+                }
+                if let Some(auto) = saved["auto_apply"].as_bool() {
+                    cfg.auto_apply = auto;
+                }
+            }
+            cfg
         };
         let last_check = v.get("last_check").and_then(|c| {
             let mut lc = LastCheck {
@@ -285,12 +422,19 @@ impl UpdateManager {
             })
         });
         let mut inner = self.inner.lock().unwrap();
+        inner.config = config;
         inner.last_check = last_check;
         inner.job = job;
     }
 
     fn persist(&self, inner: &Inner) {
         let value = json!({
+            "config": {
+                "repo": inner.config.repo,
+                "branch": inner.config.branch,
+                "auto_check_secs": inner.config.auto_check_secs,
+                "auto_apply": inner.config.auto_apply,
+            },
             "last_check": inner.last_check.as_ref().map(|c| json!({
                 "at": c.at,
                 "latest": c.latest,
@@ -315,6 +459,16 @@ impl UpdateManager {
     /// Resumo do estado para `GET /api/update/status`.
     pub fn status(&self) -> Value {
         let inner = self.inner.lock().unwrap();
+        self.snapshot(&inner)
+    }
+
+    fn snapshot(&self, inner: &Inner) -> Value {
+        let cfg = &inner.config;
+        let resolvida = inner
+            .last_check
+            .as_ref()
+            .and_then(|c| c.latest.as_ref())
+            .and_then(|l| l["branch"].as_str());
         json!({
             "current": {
                 "version": current_version(),
@@ -322,26 +476,193 @@ impl UpdateManager {
                 "branch": current_branch(),
             },
             "source": {
-                "repo": self.repo,
-                "branch": self.branch,
+                "repo": cfg.repo,
+                "branch": cfg.branch,
+                "auto": cfg.branch.is_empty(),
+                "resolved_branch": resolvida,
             },
-            "last_check": inner.last_check.as_ref().map(|c| json!({
-                "at": c.at,
-                "latest": c.latest,
-                "update_available": c.update_available,
-                "error": c.error,
-            })),
-            "job": inner.job.as_ref().map(|j| json!({
-                "status": j.status.as_str(),
-                "started_at": j.started_at,
-                "finished_at": j.finished_at,
-                "target": j.target,
-                "steps": j.steps,
-                "downloaded": j.downloaded,
-                "total": j.total,
-                "error": j.error,
-            })),
+            "config": {
+                "repo": cfg.repo,
+                "branch": cfg.branch,
+                "auto_check_secs": cfg.auto_check_secs,
+                "auto_apply": cfg.auto_apply,
+                "next_check": self.next_check_at(inner),
+                "min_check_secs": MIN_AUTO_CHECK_SECS,
+                "max_check_secs": MAX_AUTO_CHECK_SECS,
+            },
+            "last_check": inner.last_check.as_ref().map(last_check_json),
+            "job": inner.job.as_ref().map(job_json),
         })
+    }
+
+    fn next_check_at(&self, inner: &Inner) -> Value {
+        let secs = inner.config.auto_check_secs;
+        if secs == 0 {
+            return Value::Null;
+        }
+        let ultima = inner.last_check.as_ref().map(|c| c.at).unwrap_or(0);
+        if ultima == 0 {
+            // Nunca verificou: a próxima consulta é iminente.
+            return json!(now_secs());
+        }
+        json!(ultima.saturating_add(secs as i64))
+    }
+
+    /// `GET /api/update/config`.
+    pub fn config_json(&self) -> Value {
+        let inner = self.inner.lock().unwrap();
+        json!({
+            "config": {
+                "repo": inner.config.repo,
+                "branch": inner.config.branch,
+                "auto_check_secs": inner.config.auto_check_secs,
+                "auto_apply": inner.config.auto_apply,
+                "next_check": self.next_check_at(&inner),
+                "min_check_secs": MIN_AUTO_CHECK_SECS,
+                "max_check_secs": MAX_AUTO_CHECK_SECS,
+            },
+        })
+    }
+
+    /// `POST /api/update/config`: valida e persiste a configuração.
+    pub fn set_config(&self, body: &Value) -> Result<Value, String> {
+        let mut inner = self.inner.lock().unwrap();
+        let mut cfg = inner.config.clone();
+        if let Some(repo) = body.get("repo").and_then(Value::as_str) {
+            cfg.repo = normalize_repo(repo)?;
+        }
+        if let Some(branch) = body.get("branch").and_then(Value::as_str) {
+            cfg.branch = normalize_branch(branch)?;
+        }
+        if let Some(secs) = body.get("auto_check_secs") {
+            let secs = secs
+                .as_u64()
+                .ok_or("Intervalo inválido: informe um número de segundos.".to_string())?;
+            cfg.auto_check_secs = normalize_interval(secs)?;
+        }
+        if let Some(auto) = body.get("auto_apply") {
+            cfg.auto_apply = auto
+                .as_bool()
+                .ok_or("auto_apply deve ser verdadeiro ou falso.".to_string())?;
+        }
+        let mudou_repo = cfg.repo != inner.config.repo || cfg.branch != inner.config.branch;
+        inner.config = cfg;
+        // Trocar a origem invalida a última checagem (era de outro repositório).
+        if mudou_repo {
+            inner.last_check = None;
+        }
+        self.persist(&inner);
+        drop(inner);
+        *self.auto_attempted.lock().unwrap() = None;
+        Ok(self.status())
+    }
+
+    /// Dispara o loop automático (verificação periódica e, se configurado,
+    /// instalação). Roda até o processo ser encerrado por um reinício.
+    pub async fn run_automation(self: Arc<Self>) {
+        let mut avisou = false;
+        loop {
+            let (secs, auto_apply) = {
+                let inner = self.inner.lock().unwrap();
+                (inner.config.auto_check_secs, inner.config.auto_apply)
+            };
+            if secs == 0 {
+                if !avisou {
+                    eprintln!("atualização automática: desligada (configure em Configurações → Atualizações)");
+                    avisou = true;
+                }
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                continue;
+            }
+            let agora = now_secs();
+            let ultima = self
+                .inner
+                .lock()
+                .unwrap()
+                .last_check
+                .as_ref()
+                .map(|c| c.at)
+                .unwrap_or(0);
+            if ultima == 0 {
+                // Primeira execução: espera 1 min para o servidor assentar.
+                let marcador = self.data_dir.join(".update-primeiro-check");
+                if !marcador.exists() {
+                    let _ = std::fs::write(&marcador, b"ok");
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    continue;
+                }
+            }
+            let vencimento = ultima.saturating_add(secs as i64);
+            if agora < vencimento {
+                let espera = (vencimento - agora).clamp(1, 60) as u64;
+                tokio::time::sleep(Duration::from_secs(espera)).await;
+                continue;
+            }
+            match self.check().await {
+                Ok(_) => {
+                    if auto_apply {
+                        self.maybe_auto_apply();
+                    }
+                }
+                Err(msg) => {
+                    if !msg.contains("em andamento") {
+                        eprintln!("atualização automática: {msg}");
+                        self.record_check_error(&msg);
+                    }
+                }
+            }
+            // Evita um loop apertado se a checagem falhou antes de gravar o at.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    }
+
+    fn maybe_auto_apply(self: &Arc<Self>) {
+        let target = {
+            let inner = self.inner.lock().unwrap();
+            let Some(check) = inner.last_check.as_ref() else { return };
+            if !check.update_available {
+                return;
+            }
+            if inner
+                .job
+                .as_ref()
+                .map(|j| j.status == JobStatus::Running)
+                .unwrap_or(false)
+            {
+                return;
+            }
+            check
+                .latest
+                .as_ref()
+                .and_then(|l| l["version"].as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        if target.is_empty() {
+            return;
+        }
+        {
+            let mut tentado = self.auto_attempted.lock().unwrap();
+            if tentado.as_deref() == Some(target.as_str()) {
+                return;
+            }
+            *tentado = Some(target.clone());
+        }
+        eprintln!("atualização automática: instalando {target}…");
+        if let Err((_, msg)) = self.start_apply(false) {
+            eprintln!("atualização automática: não foi possível iniciar ({msg})");
+        }
+    }
+
+    fn record_check_error(&self, msg: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.last_check = Some(LastCheck {
+            at: now_secs(),
+            latest: None,
+            update_available: false,
+            error: Some(msg.to_string()),
+        });
+        self.persist(&inner);
     }
 
     fn http_client(&self, with_timeout: bool) -> reqwest::Client {
@@ -363,29 +684,47 @@ impl UpdateManager {
     }
 
     /// Consulta o GitHub (release pronta ou último commit da branch).
+    /// Uma verificação por vez: o loop automático e o botão do painel usam
+    /// este mesmo guarda.
     pub async fn check(&self) -> Result<Value, String> {
+        if self.checking.swap(true, Ordering::SeqCst) {
+            return Err("Já existe uma verificação em andamento.".into());
+        }
+        let resultado = self.check_inner().await;
+        self.checking.store(false, Ordering::SeqCst);
+        resultado
+    }
+
+    async fn check_inner(&self) -> Result<Value, String> {
+        let (repo, _) = self.source();
         let client = self.http_client(true);
-        let url = format!("{}/repos/{}/releases/latest", self.api_base, self.repo);
+        let url = format!("{}/repos/{}/releases/latest", self.api_base, repo);
         let req = self.github_headers(client.get(&url));
         match req.send().await {
             Ok(resp) if resp.status().as_u16() == 200 => {
                 let release: Value = resp.json().await.map_err(|e| format!("Resposta inválida do GitHub: {e}"))?;
-                self.finish_check_release(release).await
+                self.finish_check_release(&repo, release).await
             }
-            Ok(resp) if resp.status().as_u16() == 404 => self.check_source(&client).await,
+            Ok(resp) if resp.status().as_u16() == 404 => self.check_source(&client, &repo).await,
             Ok(resp) if resp.status().as_u16() == 403 => Err(String::from(
                 "Limite de consultas da API do GitHub atingido. Tente de novo mais tarde ou configure PANEL_GITHUB_TOKEN.",
             )),
             Ok(resp) => {
                 let status = resp.status().as_u16();
                 let corpo = resp.text().await.unwrap_or_default();
-                Err(format!("GitHub respondeu {status} em {url}: {}", &corpo[..corpo.len().min(200)]))
+                let corpo: String = corpo.chars().take(200).collect();
+                Err(format!("GitHub respondeu {status} em {url}: {corpo}"))
             }
             Err(e) => Err(format!("Falha ao acessar o GitHub: {e}")),
         }
     }
 
-    async fn finish_check_release(&self, release: Value) -> Result<Value, String> {
+    fn source(&self) -> (String, String) {
+        let inner = self.inner.lock().unwrap();
+        (inner.config.repo.clone(), inner.config.branch.clone())
+    }
+
+    async fn finish_check_release(&self, repo: &str, release: Value) -> Result<Value, String> {
         let tag = release["tag_name"].as_str().unwrap_or("").trim().to_string();
         if tag.is_empty() {
             return Err("Release sem tag.".into());
@@ -400,41 +739,48 @@ impl UpdateManager {
             "size": asset.and_then(|a| a["size"].as_u64()),
             "published_at": release["published_at"].as_str(),
             "notes": notes,
+            "repo": repo,
         });
         let current = current_version();
         let update_available = version_cmp(&tag, &current) == std::cmp::Ordering::Greater;
         let mut inner = self.inner.lock().unwrap();
-        inner.last_check = Some(LastCheck { at: now_secs(), latest: Some(latest.clone()), update_available, error: None });
+        inner.last_check = Some(LastCheck { at: now_secs(), latest: Some(latest), update_available, error: None });
         self.persist(&inner);
-        Ok(json!({
-            "current": { "version": current, "sha": current_sha(), "branch": current_branch() },
-            "source": { "repo": self.repo, "branch": self.branch },
-            "last_check": inner.last_check.as_ref().map(last_check_json),
-            "job": inner.job.as_ref().map(job_json),
-        }))
+        Ok(self.snapshot(&inner))
     }
 
-    async fn check_source(&self, client: &reqwest::Client) -> Result<Value, String> {
-        let url = format!("{}/repos/{}/commits/{}", self.api_base, self.repo, self.branch);
-        let req = self.github_headers(client.get(&url));
-        let resp = req.send().await.map_err(|e| format!("Falha ao acessar o GitHub: {e}"))?;
-        // 404 = rota/commit inexistente; 422 = "No commit found for SHA: <branch>"
-        // (branch local nunca publicada). Os dois significam o mesmo aqui.
-        if matches!(resp.status().as_u16(), 404 | 422) {
-            return Err(format!(
-                "Branch '{}' não encontrada em {}. Publique a branch ou configure PANEL_UPDATE_REPO.",
-                self.branch, self.repo
-            ));
-        }
-        if resp.status().as_u16() == 403 {
-            return Err(String::from(
-                "Limite de consultas da API do GitHub atingido. Tente de novo mais tarde ou configure PANEL_GITHUB_TOKEN.",
-            ));
-        }
-        if !resp.status().is_success() {
-            return Err(format!("GitHub respondeu {}.", resp.status().as_u16()));
-        }
-        let commit: Value = resp.json().await.map_err(|e| format!("Resposta inválida do GitHub: {e}"))?;
+    /// Último commit da branch. Em modo automático (branch vazia) tenta a
+    /// branch do build e, se ela não existir no remoto, cai para o
+    /// `default_branch` do repositório e por fim para `main`.
+    async fn check_source(&self, client: &reqwest::Client, repo: &str) -> Result<Value, String> {
+        let (_, configurada) = self.source();
+        let mut branch = if !configurada.is_empty() {
+            configurada.clone()
+        } else {
+            let built = current_branch();
+            if built != "desconhecido" { built } else { "main".to_string() }
+        };
+        let commit = match self.fetch_commit(client, repo, &branch).await {
+            Ok(commit) => commit,
+            Err((nao_encontrada, msg)) if nao_encontrada && configurada.is_empty() => {
+                let alternativa = match self.default_branch(client, repo).await {
+                    Some(def) if def != branch => def,
+                    _ if branch != "main" => "main".to_string(),
+                    _ => {
+                        return Err(format!(
+                            "{msg} Configure uma branch em Configurações → Atualizações ou publique uma release."
+                        ));
+                    }
+                };
+                branch = alternativa;
+                self.fetch_commit(client, repo, &branch).await.map_err(|(_, m)| m)?
+            }
+            Err((_, msg)) => {
+                return Err(format!(
+                    "{msg} Configure a branch em Configurações → Atualizações ou publique uma release."
+                ));
+            }
+        };
         let sha = commit["sha"].as_str().unwrap_or("").to_string();
         if sha.is_empty() {
             return Err("GitHub não devolveu o SHA do commit.".into());
@@ -448,18 +794,70 @@ impl UpdateManager {
             "kind": "source",
             "version": &sha[..7.min(sha.len())],
             "sha": sha,
+            "branch": branch,
             "published_at": commit["commit"]["committer"]["date"].as_str(),
             "notes": if message.is_empty() { None } else { Some(message) },
+            "repo": repo,
         });
         let mut inner = self.inner.lock().unwrap();
-        inner.last_check = Some(LastCheck { at: now_secs(), latest: Some(latest.clone()), update_available, error: None });
+        inner.last_check = Some(LastCheck { at: now_secs(), latest: Some(latest), update_available, error: None });
         self.persist(&inner);
-        Ok(json!({
-            "current": { "version": current_version(), "sha": built, "branch": current_branch() },
-            "source": { "repo": self.repo, "branch": self.branch },
-            "last_check": inner.last_check.as_ref().map(last_check_json),
-            "job": inner.job.as_ref().map(job_json),
-        }))
+        Ok(self.snapshot(&inner))
+    }
+
+    /// Busca um commit. `Err((true, _))` = branch/repo não encontrado.
+    async fn fetch_commit(
+        &self,
+        client: &reqwest::Client,
+        repo: &str,
+        branch: &str,
+    ) -> Result<Value, (bool, String)> {
+        let url = format!("{}/repos/{}/commits/{}", self.api_base, repo, branch);
+        let req = self.github_headers(client.get(&url));
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| (false, format!("Falha ao acessar o GitHub: {e}")))?;
+        match resp.status().as_u16() {
+            200 => resp
+                .json::<Value>()
+                .await
+                .map_err(|e| (false, format!("Resposta inválida do GitHub: {e}"))),
+            // 422 = "No commit found for SHA: <branch>" (branch local nunca
+            // publicada); 404 = rota/repositório/branch inexistente.
+            404 | 422 => Err((
+                true,
+                format!("Branch '{branch}' não encontrada em {repo}."),
+            )),
+            403 => Err((
+                false,
+                String::from(
+                    "Limite de consultas da API do GitHub atingido. Tente de novo mais tarde ou configure PANEL_GITHUB_TOKEN.",
+                ),
+            )),
+            code => {
+                let corpo = resp.text().await.unwrap_or_default();
+                let corpo: String = corpo.chars().take(160).collect();
+                Err((
+                    false,
+                    format!("GitHub respondeu {code} ao consultar a branch '{branch}': {corpo}"),
+                ))
+            }
+        }
+    }
+
+    async fn default_branch(&self, client: &reqwest::Client, repo: &str) -> Option<String> {
+        let url = format!("{}/repos/{}", self.api_base, repo);
+        let resp = self.github_headers(client.get(&url)).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let v: Value = resp.json().await.ok()?;
+        v["default_branch"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
     }
 
     /// Inicia o job de atualização (um por vez). Retorna o snapshot do job.
@@ -571,7 +969,10 @@ impl UpdateManager {
                 "A release publicada não tem um binário para esta plataforma (procure um asset cobaltdeck-*-linux-<arch>.tar.gz).",
             ));
         }
-        let url = format!("{}/repos/{}/releases/tags/{}", self.api_base, self.repo, latest["version"].as_str().unwrap_or(""));
+        // Usa o repositório de onde a checagem veio (pode ter mudado desde então).
+        let (repo, _) = self.source();
+        let repo = latest["repo"].as_str().unwrap_or(&repo);
+        let url = format!("{}/repos/{}/releases/tags/{}", self.api_base, repo, latest["version"].as_str().unwrap_or(""));
         let req = self.github_headers(client.get(&url));
         let resp = req.send().await.map_err(|e| format!("Falha ao acessar o GitHub: {e}"))?;
         if !resp.status().is_success() {
@@ -617,8 +1018,15 @@ impl UpdateManager {
     }
 
     async fn apply_source(&self, latest: &Value, stage: &Path) -> Result<(), String> {
-        let branch = &self.branch;
-        let url = format!("{}/{repo}/tar.gz/{branch}", self.codeload_base, repo = self.repo);
+        let (repo_cfg, branch_cfg) = self.source();
+        // A branch resolvida na checagem fica no `latest` (importante no modo
+        // automático, quando a branch do build não existe no remoto).
+        let branch = latest["branch"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&branch_cfg);
+        let repo = latest["repo"].as_str().unwrap_or(&repo_cfg);
+        let url = format!("{}/{repo}/tar.gz/{branch}", self.codeload_base);
         let tar_path = stage.join("fonte.tar.gz");
         self.step(&format!("Baixando o código-fonte da branch '{branch}'…"));
         self.download(&url, &tar_path, None).await?;
@@ -639,11 +1047,21 @@ impl UpdateManager {
             "O cargo não está instalado neste servidor — instale o Rust (rustup) ou publique uma release com o binário pronto.",
         ))?;
         self.step("Compilando com cargo (pode demorar alguns minutos)…");
-        let out = tokio::process::Command::new(&cargo)
-            .arg("build")
+        let mut cmd = tokio::process::Command::new(&cargo);
+        cmd.arg("build")
             .arg("--release")
             .current_dir(&proj)
-            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS");
+        // O tarball não tem `.git`: sem embutir o SHA/branch da checagem, o
+        // binário novo nasceria "desconhecido" e o modo fonte pararia de
+        // detectar atualizações depois da primeira instalação.
+        if let Some(sha) = latest["sha"].as_str().filter(|s| !s.is_empty()) {
+            cmd.env("PANEL_GIT_SHA", sha);
+        }
+        if let Some(branch) = latest["branch"].as_str().filter(|s| !s.is_empty()) {
+            cmd.env("PANEL_GIT_BRANCH", branch);
+        }
+        let out = cmd
             .output()
             .await
             .map_err(|e| format!("Falha ao executar o cargo: {e}"))?;
@@ -660,7 +1078,6 @@ impl UpdateManager {
         std::fs::copy(&bin, &new_bin).map_err(|e| format!("Falha ao preparar o binário: {e}"))?;
         let static_src = root.join("static");
         self.swap(&new_bin, static_src.exists().then_some(static_src.as_path()))?;
-        let _ = latest;
         Ok(())
     }
 
@@ -1025,15 +1442,42 @@ pub async fn update_check(State(state): State<SharedState>, headers: HeaderMap) 
     }
     match state.updater.check().await {
         Ok(v) => ok_json(v),
+        // Conflito (já existe uma checagem rodando) não é falha do GitHub e
+        // não deve apagar o resultado da última checagem.
+        Err(msg) if msg.contains("em andamento") => api_error(StatusCode::CONFLICT, &msg),
         Err(msg) => {
             // Registra o erro da checagem para o status também mostrá-lo.
-            {
-                let mut inner = state.updater.inner.lock().unwrap();
-                inner.last_check = Some(LastCheck { at: now_secs(), latest: None, update_available: false, error: Some(msg.clone()) });
-                state.updater.persist(&inner);
-            }
+            state.updater.record_check_error(&msg);
             api_error(StatusCode::BAD_GATEWAY, &msg)
         }
+    }
+}
+
+pub async fn update_config_get(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    if require_user(&state, &headers).is_err() {
+        return crate::routes::unauthorized();
+    }
+    ok_json(state.updater.config_json())
+}
+
+pub async fn update_config_post(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if require_user(&state, &headers).is_err() {
+        return crate::routes::unauthorized();
+    }
+    let value: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return api_error(StatusCode::BAD_REQUEST, "Corpo JSON inválido."),
+    };
+    match state.updater.set_config(&value) {
+        Ok(status) => {
+            let config = status["config"].clone();
+            ok_json(json!({ "config": config, "status": status }))
+        }
+        Err(msg) => api_error(StatusCode::BAD_REQUEST, &msg),
     }
 }
 
@@ -1269,6 +1713,86 @@ mod tests {
         assert!(!exe_dir.join(".static.antigo").exists());
         // O reinício precisa apontar para o binário NOVO, não para o .bak.
         assert_eq!(mgr.restart_exe_path(), Some(exe.clone()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn normaliza_repositorio_e_branch() {
+        assert_eq!(normalize_repo("SavioDesenvolver/CobaltDeck").unwrap(), "SavioDesenvolver/CobaltDeck");
+        assert_eq!(
+            normalize_repo("https://github.com/SavioDesenvolver/CobaltDeck.git").unwrap(),
+            "SavioDesenvolver/CobaltDeck"
+        );
+        assert_eq!(
+            normalize_repo("github.com/SavioDesenvolver/CobaltDeck/").unwrap(),
+            "SavioDesenvolver/CobaltDeck"
+        );
+        assert!(normalize_repo("sem-barra").is_err());
+        assert!(normalize_repo("dono/repo com espaço").is_err());
+        assert!(normalize_repo("dono/repo?x=1").is_err());
+
+        assert_eq!(normalize_branch("").unwrap(), "");
+        assert_eq!(normalize_branch(" rust ").unwrap(), "rust");
+        assert_eq!(normalize_branch("feature/auto-update").unwrap(), "feature/auto-update");
+        assert!(normalize_branch("branch com espaço").is_err());
+        assert!(normalize_branch("a..b").is_err());
+        assert!(normalize_branch("/comeca-com-barra").is_err());
+    }
+
+    #[test]
+    fn normaliza_intervalo_automatico() {
+        assert_eq!(normalize_interval(0).unwrap(), 0);
+        assert_eq!(normalize_interval(MIN_AUTO_CHECK_SECS).unwrap(), MIN_AUTO_CHECK_SECS);
+        assert_eq!(normalize_interval(DEFAULT_AUTO_CHECK_SECS).unwrap(), DEFAULT_AUTO_CHECK_SECS);
+        assert!(normalize_interval(60).is_err());
+        assert!(normalize_interval(MAX_AUTO_CHECK_SECS + 1).is_err());
+    }
+
+    #[test]
+    fn config_persistida_e_salva_no_update_json() {
+        let dir = std::env::temp_dir().join(format!("cobaltdeck-test-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = UpdateManager::new(&dir);
+        let st = mgr
+            .set_config(&json!({
+                "repo": "https://github.com/Outro/Repo.git",
+                "branch": "release",
+                "auto_check_secs": 7200,
+                "auto_apply": true,
+            }))
+            .unwrap();
+        assert_eq!(st["config"]["repo"], "Outro/Repo");
+        assert_eq!(st["config"]["branch"], "release");
+        assert_eq!(st["config"]["auto_check_secs"], 7200);
+        assert_eq!(st["config"]["auto_apply"], true);
+
+        // Recarrega do disco: a configuração do painel vence os padrões.
+        let mgr2 = UpdateManager::new(&dir);
+        let st2 = mgr2.status();
+        assert_eq!(st2["config"]["repo"], "Outro/Repo");
+        assert_eq!(st2["config"]["branch"], "release");
+        assert_eq!(st2["config"]["auto_check_secs"], 7200);
+        assert_eq!(st2["config"]["auto_apply"], true);
+        assert_eq!(st2["source"]["repo"], "Outro/Repo");
+        assert_eq!(st2["source"]["auto"], false);
+
+        // Config inválida não é aceita nem gravada.
+        assert!(mgr2.set_config(&json!({ "repo": "invalido" })).is_err());
+        assert!(mgr2.set_config(&json!({ "auto_check_secs": 1 })).is_err());
+        assert_eq!(mgr2.status()["config"]["repo"], "Outro/Repo");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn branch_automatica_vazia_e_indicada_no_status() {
+        let dir = std::env::temp_dir().join(format!("cobaltdeck-test-auto-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = UpdateManager::new(&dir);
+        let st = mgr.set_config(&json!({ "branch": "" })).unwrap();
+        assert_eq!(st["source"]["auto"], true);
+        assert_eq!(st["config"]["branch"], "");
+        // Próxima checagem existe quando o intervalo está ligado.
+        assert!(st["config"]["next_check"].as_i64().is_some());
         std::fs::remove_dir_all(&dir).ok();
     }
 

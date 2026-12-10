@@ -1047,9 +1047,23 @@
         <h2>Atualizações</h2>
         <p class="muted">A plataforma consulta o repositório do GitHub, baixa a versão nova e reinicia sozinha. Durante a atualização o painel fica fora do ar por alguns segundos.</p>
         <div class="update-version" id="s-update-info"><span class="muted">Consultando…</span></div>
+        <div class="fields update-config">
+          <label class="field">Repositório do GitHub
+            <input type="text" id="s-update-repo" placeholder="dono/repositório" spellcheck="false" autocomplete="off">
+          </label>
+          <label class="field">Branch
+            <input type="text" id="s-update-branch" placeholder="automática" spellcheck="false" autocomplete="off">
+          </label>
+          <label class="field">Verificar a cada (minutos; 0 = desligado)
+            <input type="number" id="s-update-interval" min="0" max="10080" step="1">
+          </label>
+        </div>
+        <label class="toggle-row update-autostart"><input type="checkbox" id="s-update-autoapply"> <span>Instalar atualizações automaticamente ao encontrar uma versão nova</span></label>
+        <p class="muted" id="s-update-next"></p>
         <div class="fields">
           <button type="button" class="btn ghost" id="s-update-check">Verificar atualizações</button>
           <button type="button" class="btn primary" id="s-update-apply" hidden>Atualizar agora</button>
+          <button type="button" class="btn ghost" id="s-update-save">Salvar atualizações</button>
         </div>
         <pre class="update-log" id="s-update-log" hidden></pre>
       </section>
@@ -1122,11 +1136,24 @@
       info: $('#s-update-info', root),
       check: $('#s-update-check', root),
       apply: $('#s-update-apply', root),
+      save: $('#s-update-save', root),
       log: $('#s-update-log', root),
+      repo: $('#s-update-repo', root),
+      branch: $('#s-update-branch', root),
+      interval: $('#s-update-interval', root),
+      autoapply: $('#s-update-autoapply', root),
+      next: $('#s-update-next', root),
       poll: null,
     };
     const fmtQuando = (secs) => {
       try { return new Date(secs * 1000).toLocaleString('pt-BR'); } catch { return '—'; }
+    };
+    const aplicarConfigUpdate = (st) => {
+      const cfg = (st && st.config) || {};
+      if (cfg.repo != null) upd.repo.value = cfg.repo;
+      if (cfg.branch != null) upd.branch.value = cfg.branch;
+      if (cfg.auto_check_secs != null) upd.interval.value = Math.round(cfg.auto_check_secs / 60);
+      upd.autoapply.checked = Boolean(cfg.auto_apply);
     };
     const renderUpdate = (st) => {
       const cur = st.current || {};
@@ -1145,6 +1172,8 @@
         }
       }
       let html = `<b>Versão atual</b> <span>${esc(cur.version || '—')}</span> ${tags.join(' ')}`;
+      const origemBranch = src.branch ? src.branch : 'automática';
+      html += `<div class="muted">Origem: ${esc(src.repo || '—')} · branch ${esc(origemBranch)}</div>`;
       if (last && last.latest && !last.error) {
         const l = last.latest;
         const quando = last.at ? ` · verificado em ${fmtQuando(last.at)}` : '';
@@ -1152,11 +1181,23 @@
           html += `<div class="muted">Release ${esc(l.version || '')} publicada no GitHub${quando}</div>`;
           if (l.notes) html += `<div class="muted">${esc(String(l.notes).slice(0, 400))}</div>`;
         } else {
-          html += `<div class="muted">Último commit da branch ${esc(src.branch || '')}: ${esc(l.notes || '')} (${esc(l.version || '')})${quando}</div>`;
+          const usada = l.branch || src.resolved_branch || origemBranch;
+          html += `<div class="muted">Último commit da branch ${esc(usada)}: ${esc(l.notes || '')} (${esc(l.version || '')})${quando}</div>`;
         }
       }
       if (last && last.error) html += `<div class="muted">${esc(last.error)}</div>`;
       upd.info.innerHTML = html;
+      const cfg = st.config || {};
+      if (!cfg.auto_check_secs) {
+        upd.next.textContent = 'Verificação automática desligada (0 minutos).';
+      } else if (cfg.next_check) {
+        const restante = cfg.next_check * 1000 - Date.now();
+        upd.next.textContent = restante > 0
+          ? `Próxima verificação automática: ${fmtQuando(cfg.next_check)}.`
+          : 'Próxima verificação automática: pendente — o servidor consulta em instantes.';
+      } else {
+        upd.next.textContent = '';
+      }
       upd.apply.hidden = !(last && last.update_available && (!job || job.status !== 'running'));
       if (job && job.status === 'running') {
         upd.log.hidden = false;
@@ -1193,6 +1234,29 @@
       }, 1500);
     };
     viewCleanup.push(() => clearInterval(upd.poll));
+    upd.save.addEventListener('click', async () => {
+      const minutos = Number(upd.interval.value || 0);
+      const secs = minutos > 0 ? Math.round(minutos * 60) : 0;
+      upd.save.disabled = true;
+      try {
+        const res = await api('/api/update/config', {
+          method: 'POST',
+          body: JSON.stringify({
+            repo: upd.repo.value.trim(),
+            branch: upd.branch.value.trim(),
+            auto_check_secs: secs,
+            auto_apply: upd.autoapply.checked,
+          }),
+        });
+        aplicarConfigUpdate(res.status);
+        renderUpdate(res.status);
+        toast('Configurações de atualização salvas');
+      } catch (e) {
+        toast(e.message, true);
+      } finally {
+        upd.save.disabled = false;
+      }
+    });
     upd.check.addEventListener('click', async () => {
       upd.check.disabled = true;
       upd.info.innerHTML = '<span class="muted">Verificando no GitHub…</span>';
@@ -1219,6 +1283,7 @@
     try {
       const st = await api('/api/update/status');
       upd.section.hidden = false;
+      aplicarConfigUpdate(st);
       renderUpdate(st);
       if (st.job && st.job.status === 'running') pollJob();
     } catch { /* backend Python: sem /api/update — seção permanece oculta */ }

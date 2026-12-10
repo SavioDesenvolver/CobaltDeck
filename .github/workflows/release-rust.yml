@@ -1,0 +1,62 @@
+name: release-rust
+
+# Publica o binário do backend Rust quando uma tag `v*` é empurrada.
+# O painel usa esse pacote em Configurações → Atualizações (asset
+# `cobaltdeck-<tag>-linux-x86_64.tar.gz` + sidecar `.sha256`).
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache do cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: release-rust-${{ github.ref_name }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: release-rust-
+
+      - name: Compilar
+        working-directory: rust
+        env:
+          # Embutido no binário (sem o prefixo "v") para o auto update saber
+          # que esta tag JÁ está instalada.
+          PANEL_BUILD_VERSION: ${{ github.ref_name }}
+        run: cargo build --release --locked
+
+      - name: Empacotar (binário + static/)
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          name="cobaltdeck-${tag}-linux-x86_64"
+          mkdir -p "dist/${name}"
+          cp rust/target/release/cobaltdeck "dist/${name}/cobaltdeck"
+          cp -r static "dist/${name}/static"
+          cp README.md "dist/${name}/README.md"
+          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+          ( cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256" )
+          ls -lh dist
+
+      - name: Publicar release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          generate_release_notes: true
+          fail_on_unmatched_files: true

@@ -45,8 +45,11 @@ if [[ $BUILD -eq 1 ]]; then
     echo "com um binário já compilado em rust/target/release/cobaltdeck." >&2
     exit 1
   fi
-  echo "Compilando o backend Rust (release)…"
-  ( cd "$SRC/rust" && cargo build --release )
+  # Build a partir de uma tag embute a própria tag como versão: sem isso o
+  # painel recém-instalado se ofereceria como atualização para sempre.
+  BUILD_VERSION="$(git -C "$SRC" describe --tags --exact-match 2>/dev/null || true)"
+  echo "Compilando o backend Rust (release${BUILD_VERSION:+ $BUILD_VERSION})…"
+  ( cd "$SRC/rust" && PANEL_BUILD_VERSION="$BUILD_VERSION" cargo build --release )
 fi
 if [[ ! -x "$BIN" ]]; then
   echo "Binário não encontrado: $BIN" >&2

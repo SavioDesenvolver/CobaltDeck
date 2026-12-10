@@ -312,6 +312,9 @@ main:has(.term-layout) { padding: 0; overflow: hidden; }
 .update-tag { display: inline-block; padding: 1px 9px; border-radius: 999px; font-size: 12px; border: 1px solid var(--line); color: var(--muted); }
 .update-tag.ok { border-color: var(--ok); color: var(--ok); }
 .update-tag.avail { border-color: var(--warn); color: var(--warn); }
+.update-config { margin-top: 14px; }
+.update-autostart { margin: 12px 0 4px; }
+#s-update-next:empty { display: none; }
 
 .table-wrap { overflow: auto; max-height: 46vh; border: 1px solid var(--line); border-radius: var(--r-md); }
 .tbl { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }

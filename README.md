@@ -117,12 +117,16 @@ O instalador inclui `ipmitool`, `mt-st`, `xorriso` e `eject`. Para atualizar uma
 
 Em **Configurações → Atualizações** o painel se atualiza sozinho a partir deste repositório:
 
-- **Verificar atualizações**: consulta o GitHub e compara com a versão instalada
+- **Repositório, branch, intervalo e instalação automática** configuráveis na própria tela (salvos no servidor, sem reiniciar). Branch vazia = automática (branch do build → `default_branch` do GitHub → `main`)
+- **Verificar atualizações**: consulta o GitHub e compara com a versão instalada; por padrão verifica a cada **6 horas**
 - **Atualizar agora**: baixa, confere o sha256, troca o binário (com backup) e **reinicia sozinha** — sob systemd via `systemctl restart painel`, ou relançando o processo com espera de porta
+- **Instalar automaticamente** (opcional): aplica assim que encontra uma versão nova
 - Duas fontes, na ordem: **release publicada** com o binário pronto (`cobaltdeck-*-linux-<arch>.tar.gz`) ou, na falta dela, o **código-fonte da branch** compilado no servidor (exige `cargo`)
 - O progresso aparece ao vivo (download, verificação, extração, troca) e o `static/` do frontend é atualizado junto em layout de produção
 
-Variáveis úteis: `PANEL_UPDATE_REPO` (padrão `SavioDesenvolver/CobaltDeck`), `PANEL_UPDATE_BRANCH`, `PANEL_GITHUB_TOKEN` (limites da API), `PANEL_SYSTEMD_UNIT` e `PANEL_NO_RESTART`. Detalhes em `rust/MIGRACAO.md`.
+Para publicar uma versão, empurre uma tag `v*` em um commit que contenha `rust/`: o workflow `.github/workflows/release-rust.yml` compila o backend Rust, empacota `cobaltdeck` + `static/` e cria a release com o `.sha256` que o painel consome. Enquanto a branch publicada (ou `main`) não tiver `rust/` e não houver release, a checagem funciona mas a instalação pelo modo fonte recusa com uma mensagem explicativa.
+
+Variáveis (padrões iniciais; o painel prevalece): `PANEL_UPDATE_REPO` (padrão `SavioDesenvolver/CobaltDeck`), `PANEL_UPDATE_BRANCH`, `PANEL_UPDATE_INTERVAL`, `PANEL_UPDATE_AUTO_APPLY`, `PANEL_GITHUB_TOKEN` (limites da API), `PANEL_SYSTEMD_UNIT` e `PANEL_NO_RESTART`. Detalhes em `rust/MIGRACAO.md`.
 
 ---
 

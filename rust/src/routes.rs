@@ -116,6 +116,10 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/update/status", get(crate::update::update_status))
         .route("/api/update/check", post(crate::update::update_check))
         .route("/api/update/apply", post(crate::update::update_apply))
+        .route(
+            "/api/update/config",
+            get(crate::update::update_config_get).post(crate::update::update_config_post),
+        )
         .route("/ws/metrics", get(ws_metrics))
         .route("/ws/terminal", get(ws_terminal))
         .with_state(state)

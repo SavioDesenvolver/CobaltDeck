@@ -433,18 +433,43 @@ roteamento/estáticos/corpos/UI).
 endpoints não existem no backend Python, e o frontend os esconde graciosamente
 quando respondem 404.
 
+### Configuração pelo painel
+
+Em **Configurações → Atualizações** dá para definir, sem reiniciar:
+
+- **Repositório do GitHub** (`dono/repo`; aceita URL completa e `.git`)
+- **Branch**: vazia = automática; preenchida = modo manual
+- **Verificar a cada (minutos)**: `0` desliga a verificação automática
+  (padrão 360 min = 6 h; mínimo 5 min)
+- **Instalar automaticamente**: aplica assim que encontra uma versão nova
+  (desligado por padrão)
+
+A configuração fica em `DATA_DIR/update.json` (chave `config`), separada do
+`settings.json` para não afetar a paridade com o Python. Trocar repositório ou
+branch invalida a última checagem; valores inválidos são recusados com 400.
+
 ### Fluxo
 
-1. `POST /api/update/check` — consulta o GitHub:
+1. `GET /api/update/status` — versão atual (versão/SHA/branch embutidos no
+   build), origem, configuração, próxima checagem, resultado da última
+   checagem e progresso do job (passos, bytes).
+2. `GET/POST /api/update/config` — lê/valida/salva repositório, branch,
+   intervalo e instalação automática.
+3. `POST /api/update/check` — consulta o GitHub (uma verificação por vez):
    - **Release pronta** (preferido): usa a última release com o asset
      `cobaltdeck-<tag>-linux-<arch>.tar.gz` (contendo o binário `cobaltdeck`
      e, opcionalmente, `static/`). Verifica o sidecar `<asset>.sha256` quando
      existir. Compara a tag com a versão do binário (semver: `2.0.0-rc1` <
      `2.0.0`; prefixo `v` aceito).
    - **Código-fonte** (sem releases): compara o SHA embutido no build
-     (`build.rs`) com o último commit da branch configurada; baixa o tarball
-     de `codeload.github.com` e compila com `cargo build --release`.
-2. `POST /api/update/apply` — job em segundo plano (um por vez): baixa,
+     (`build.rs`) com o último commit da branch; baixa o tarball de
+     `codeload.github.com` e compila com `cargo build --release`, embutindo o
+     SHA/branch da checagem no binário novo (o tarball não tem `.git`, então
+     sem isso o ciclo seguinte não teria como comparar).
+   - **Resolução da branch** (modo automático): branch do build → se ela não
+     existir no remoto, `default_branch` do GitHub → `main`. A branch usada
+     fica em `latest.branch` e o install aplica exatamente essa branch.
+4. `POST /api/update/apply` — job em segundo plano (um por vez): baixa,
    verifica, extrai, troca o binário **atomicamente** (backup `cobaltdeck.bak`
    no mesmo diretório), atualiza o `static/` ao lado do executável em layout
    de produção (preservado em desenvolvimento, dentro de `target/`) e reinicia:
@@ -452,37 +477,65 @@ quando respondem 404.
      ou detectada);
    - direto: processo novo em background com `PANEL_BIND_RETRY` e saída
      graceful do antigo (o novo espera a porta liberar).
-3. `GET /api/update/status` — versão atual (versão/SHA/branch embutidos no
-   build), resultado da última checagem e progresso do job (passos, bytes).
+
+### Loop automático
+
+`UpdateManager::run_automation` (iniciado no `main.rs`) consulta a config a
+cada ciclo e dorme até `last_check + auto_check_secs`; mudanças no painel valem
+sem reiniciar. Primeira execução espera 1 min. Se `auto_apply` estiver ligado e
+houver versão nova, inicia um único job; um alvo que já falhou não é repetido
+até aparecer uma versão diferente (evita loop de instalação quebrada).
+
+### Versão em releases
+
+`build.rs` embute `PANEL_BUILD_VERSION` (a tag, sem `v`) quando definido no
+build; sem ele usa a versão do `Cargo.toml`. O workflow
+`.github/workflows/release-rust.yml` compila em tags `v*`, empacota
+`cobaltdeck` + `static/` + README, gera `cobaltdeck-<tag>-linux-x86_64.tar.gz`
+e o `.sha256`, e publica a release. Sem isso, o binário recém-instalado
+continuaria se enxergando como desatualizado (loop de update).
 
 ### Estado e segurança
 
-- Estado persistido em `DATA_DIR/update.json`; job que estava "running" quando
-  o servidor reiniciou é marcado como interrompido (o de "done" recarrega
-  concluído).
+- Estado persistido em `DATA_DIR/update.json` (config + última checagem +
+  job); job que estava "running" quando o servidor reiniciou é marcado como
+  interrompido (o de "done" recarrega concluído).
 - O reinício usa o caminho do binário NOVO capturado antes da troca — depois
   do rename, `current_exe()` do processo antigo resolve para o `.bak`.
 - Todos os endpoints exigem sessão (`require_user`).
 
 ### Variáveis
 
+As variáveis definem os **padrões iniciais**; o que for salvo pelo painel em
+`update.json` prevalece.
+
 | Variável | Padrão | Função |
 |---|---|---|
 | `PANEL_UPDATE_REPO` | `SavioDesenvolver/CobaltDeck` | repositório de origem |
-| `PANEL_UPDATE_BRANCH` | branch do build (ou `main`) | branch para o modo fonte |
+| `PANEL_UPDATE_BRANCH` | automática (build → default → `main`) | branch para o modo fonte |
+| `PANEL_UPDATE_INTERVAL` | `21600` (6 h) | intervalo da checagem automática (segundos; 0 desliga) |
+| `PANEL_UPDATE_AUTO_APPLY` | desligado | `1`/`true` instala automaticamente |
+| `PANEL_BUILD_VERSION` | versão do `Cargo.toml` | versão embutida no binário (workflow usa a tag) |
 | `PANEL_GITHUB_TOKEN` | — | token Bearer (limites da API) |
-| `PANEL_UPDATE_API_BASE` | `https://api.github.com` | base da API (GEnterprise/testes) |
+| `PANEL_UPDATE_API_BASE` | `https://api.github.com` | base da API (GitHub Enterprise/testes) |
 | `PANEL_UPDATE_CODELOAD_BASE` | `https://codeload.github.com` | base dos tarballs |
 | `PANEL_CARGO` | — | caminho do cargo para o modo fonte |
 | `PANEL_SYSTEMD_UNIT` | detectado | unidade a reiniciar |
 | `PANEL_NO_RESTART` | — | definido: troca o binário mas não reinicia |
 | `PANEL_BIND_RETRY` | 1 | tentativas de bind (o filho usa 30) |
 
-### Validação (06/12/2026)
+### Validação (10/12/2026)
 
-- **cargo test**: 59/59 (8 testes novos do atualizador: semver, asset,
-  sha256, tarball, persistência, conflito de job, swap com backup/static e
-  preservação do static em dev).
+- **cargo test**: 89/89 (inclui normalização de repositório/branch/intervalo,
+  persistência da config e status do modo automático).
+- **Paridade Python ↔ Rust**: 275/275 — o `static/` novo é servido byte a byte
+  igual pelos dois backends, e as rotas `/api/update/*` continuam extras do
+  Rust (o Python responde 404 e a seção fica oculta).
+- **E2E do auto update** (API do GitHub simulada localmente): login → status →
+  config inválida recusada (400) → config salva e normalizada → check com
+  fallback de branch (`rust` 422 → `default_branch` `main`) → atualização
+  disponível → loop automático registrando a checagem → branch configurada
+  inexistente devolvendo 502 com mensagem acionável.
 - **E2E real contra o GitHub** (modo fonte): check com o commit real de
   `main` (`ee2ec6a`), download do tarball (355 KB) e erro correto — a branch
   sem `rust/Cargo.toml` recusa com a mensagem de orientação.

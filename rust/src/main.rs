@@ -241,15 +241,18 @@ async fn main() {
         netproc,
         transfers,
         media,
-        updater,
+        updater: updater.clone(),
         mounts,
         tls,
         procs: sampler.procs.clone(),
     });
 
-    // Tarefas de fundo: amostrador (1 s), contador de energia (5 s) e IPMI (2,5 s).
+    // Tarefas de fundo: amostrador (1 s), contador de energia (5 s), IPMI
+    // (2,5 s) e verificação automática de atualizações.
     tokio::spawn(metrics::run_sampler(sys, sampler.clone(), settings.clone()));
     tokio::spawn(energy_rec.clone().run(settings.clone()));
+    // Verificação periódica (e, se configurado, instalação) pelo GitHub.
+    tokio::spawn(updater.run_automation());
     if std::env::var("PANEL_MOCK_IPMI").is_ok() || (ipmi::which_ipmitool() && ipmi::has_ipmi_device()) {
         ipmi.start_loop();
     }
