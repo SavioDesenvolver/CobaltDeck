@@ -418,8 +418,13 @@ impl UpdateManager {
         let url = format!("{}/repos/{}/commits/{}", self.api_base, self.repo, self.branch);
         let req = self.github_headers(client.get(&url));
         let resp = req.send().await.map_err(|e| format!("Falha ao acessar o GitHub: {e}"))?;
-        if resp.status().as_u16() == 404 {
-            return Err(format!("Branch '{}' não encontrada em {}.", self.branch, self.repo));
+        // 404 = rota/commit inexistente; 422 = "No commit found for SHA: <branch>"
+        // (branch local nunca publicada). Os dois significam o mesmo aqui.
+        if matches!(resp.status().as_u16(), 404 | 422) {
+            return Err(format!(
+                "Branch '{}' não encontrada em {}. Publique a branch ou configure PANEL_UPDATE_REPO.",
+                self.branch, self.repo
+            ));
         }
         if resp.status().as_u16() == 403 {
             return Err(String::from(

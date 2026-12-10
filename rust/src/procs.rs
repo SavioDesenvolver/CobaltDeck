@@ -125,6 +125,23 @@ fn total_ram_bytes() -> f64 {
     total
 }
 
+/// Linha leve de processo: tudo que o sysinfo já tem em memória. `cmd` e o
+/// nome estendido exigem ler `/proc/<pid>/cmdline`, então são preenchidos
+/// DEPOIS da ordenação/truncagem — só as linhas visíveis são lidas (o psutil
+/// lê todos, o que explica os ~150 ms do Python).
+struct Linha {
+    pid: u32,
+    comm: String,
+    user: String,
+    cpu: f64,
+    cpu_core: f64,
+    rss: u64,
+    vms: u64,
+    mem_pct: f64,
+    threads: usize,
+    status: &'static str,
+}
+
 /// Linhas de `/api/processes?sort=cpu|mem&limit=N` — mesmas chaves do Python.
 pub fn rows(sys: &Arc<Mutex<System>>, sort: &str, limit: usize) -> Vec<Value> {
     let sys = sys.lock().unwrap();
@@ -142,23 +159,54 @@ pub fn rows(sys: &Arc<Mutex<System>>, sort: &str, limit: usize) -> Vec<Value> {
         }
     }
 
-    let mut out: Vec<Value> = sys
+    let mut linhas: Vec<Linha> = sys
         .processes()
         .values()
         .filter(|p| !tids.contains(&p.pid().as_u32()))
         .map(|p| {
             let raw_cpu = p.cpu_usage() as f64;
             let rss = p.memory();
-            let vms = p.virtual_memory();
             // `tasks()` não inclui a thread principal (mesmo TID do PID),
             // então somamos 1 para bater com `num_threads()` do psutil.
             let threads = p.tasks().map(|t| t.len()).unwrap_or(0) + 1;
-            let user = p.user_id().map(|u| user_name(**u)).unwrap_or_else(|| "?".to_string());
+            Linha {
+                pid: p.pid().as_u32(),
+                comm: p.name().to_string_lossy().into_owned(),
+                user: p.user_id().map(|u| user_name(**u)).unwrap_or_else(|| "?".to_string()),
+                // O Python ordena pelo valor JÁ arredondado da linha.
+                cpu: round1((raw_cpu / ncpu).min(100.0)),
+                cpu_core: round1(raw_cpu),
+                rss,
+                vms: p.virtual_memory(),
+                mem_pct: if ram_total > 0.0 { rss as f64 / ram_total * 100.0 } else { 0.0 },
+                threads,
+                status: status_name(p.status()),
+            }
+        })
+        .collect();
+    // Python ordena por (chave, rss) decrescente.
+    let por_mem = sort == "mem";
+    linhas.sort_by(|a, b| {
+        let (av, bv) = if por_mem {
+            (a.rss as f64, b.rss as f64)
+        } else {
+            (a.cpu, b.cpu)
+        };
+        bv.partial_cmp(&av)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.rss.cmp(&a.rss))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    linhas.truncate(limit);
+
+    linhas
+        .into_iter()
+        .map(|l| {
             // psutil (`Process.name`): o comm do kernel é truncado em 15
             // caracteres; se bate com o começo de cmdline[0], usa o basename
             // estendido (ex.: "systemd-journal" → "systemd-journald").
-            let cmdline = psutil_cmdline(p.pid().as_u32());
-            let mut name = p.name().to_string_lossy().into_owned();
+            let cmdline = psutil_cmdline(l.pid);
+            let mut name = l.comm;
             if name.chars().count() >= 15 {
                 if let Some(first) = cmdline.first() {
                     if let Some(base) = std::path::Path::new(first)
@@ -175,32 +223,20 @@ pub fn rows(sys: &Arc<Mutex<System>>, sort: &str, limit: usize) -> Vec<Value> {
             let cmd = truncate_chars(&cmdline.join(" "), 240);
             let cmd = if cmd.is_empty() { format!("[{name}]") } else { cmd };
             json!({
-                "pid": p.pid().as_u32(),
+                "pid": l.pid,
                 "name": name,
                 "cmd": cmd,
-                "user": user,
-                "cpu": round1((raw_cpu / ncpu).min(100.0)),
-                "cpu_core": round1(raw_cpu),
-                "rss": rss,
-                "vms": vms,
-                "mem_pct": round1(if ram_total > 0.0 { rss as f64 / ram_total * 100.0 } else { 0.0 }),
-                "threads": threads,
-                "status": status_name(p.status()),
+                "user": l.user,
+                "cpu": l.cpu,
+                "cpu_core": l.cpu_core,
+                "rss": l.rss,
+                "vms": l.vms,
+                "mem_pct": round1(l.mem_pct),
+                "threads": l.threads,
+                "status": l.status,
             })
         })
-        .collect();
-    // Python ordena por (chave, rss) decrescente.
-    let key = if sort == "mem" { "rss" } else { "cpu" };
-    out.sort_by(|a, b| {
-        let (av, bv) = (a[key].as_f64().unwrap_or(0.0), b[key].as_f64().unwrap_or(0.0));
-        let (ar, br) = (a["rss"].as_f64().unwrap_or(0.0), b["rss"].as_f64().unwrap_or(0.0));
-        bv.partial_cmp(&av)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| br.partial_cmp(&ar).unwrap_or(std::cmp::Ordering::Equal))
-            .then_with(|| a["pid"].as_u64().cmp(&b["pid"].as_u64()))
-    });
-    out.truncate(limit);
-    out
+        .collect()
 }
 
 fn round1(v: f64) -> f64 { (v * 10.0).round() / 10.0 }

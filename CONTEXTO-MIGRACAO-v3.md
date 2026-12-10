@@ -84,7 +84,7 @@ validação (136/136, seção `tls`) em `rust/MIGRACAO.md`.
   checagens de contrato HTTP (401/cabeçalhos) e de roteamento (404/405,
   estáticos e WS via HTTP) elevam a paridade a **275/275**.
 - Benchmark em `rust/tests/benchmark.py` + resultados em `rust/BENCHMARK.md`
-  (`/api/processes` 156,5 → 3,8 ms; RSS 53,4 → 14,5 MB; 10 WS).
+  (`/api/processes` ≈175 → ≈9 ms; RSS 53,2 → 14,6 MB; 10 WS).
 - `deploy/install-rust.sh` (build ou `--no-build`, deps de runtime sem
   Python, backup dos dados, certificado/env iguais) instala
   `deploy/painel-rust.service` como `painel.service`; `/var/lib/painel` é

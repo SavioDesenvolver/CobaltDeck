@@ -1671,7 +1671,8 @@ def main() -> int:
                       "sample", "sem_sessao"):
             checar(f"ws/metrics/{campo} idêntico", py_wsm.get(campo) == rs_wsm.get(campo),
                    f"py={json.dumps(py_wsm.get(campo), ensure_ascii=False)[:400]} "
-                   f"rs={json.dumps(rs_wsm.get(campo), ensure_ascii=False)[:400]}")
+                   f"rs={json.dumps(rs_wsm.get(campo), ensure_ascii=False)[:400]}"
+                   f" (exceções: py={py_wsm.get('excecao')} rs={rs_wsm.get('excecao')})")
         checar("ws/metrics: handshake 101 e sem sessão 403",
                py_wsm["handshake"] == rs_wsm["handshake"] == 101
                and py_wsm["sem_sessao"] == rs_wsm["sem_sessao"] == 403,

@@ -167,14 +167,14 @@ fn python_json_scan(doc: &[u8]) -> Result<(), (String, usize)> {
                             None => return Err(("Unterminated string starting at".into(), inicio)),
                             Some(b'u') => {
                                 let hex = esc + 1;
-                                if self.b.get(hex..hex + 4).map_or(true, |s| {
-                                    !s.iter().all(|c| c.is_ascii_hexdigit())
+                                if !self.b.get(hex..hex + 4).is_some_and(|s| {
+                                    s.iter().all(|c| c.is_ascii_hexdigit())
                                 }) {
                                     return Err(("Invalid \\uXXXX escape".into(), esc));
                                 }
                                 self.i = hex + 4;
                             }
-                            Some(c) if matches!(c, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
+                            Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
                                 self.i = esc + 1;
                             }
                             // CPython aponta para a própria barra invertida.

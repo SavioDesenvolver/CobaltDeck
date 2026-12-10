@@ -260,8 +260,8 @@ Medido nesta máquina (mesma carga, amostrador a 1 s + processos):
       incluindo `Cache-Control: no-store`).
 - [x] **Benchmark comparativo**: `rust/tests/benchmark.py` mede latência
       (mediana/p95), RSS em repouso e com 10 clientes WS. Resultados em
-      `rust/BENCHMARK.md` (ex.: `/api/processes` 156,5 ms → 3,8 ms; RSS
-      53,4 MB → 14,5 MB).
+      `rust/BENCHMARK.md` (ex.: `/api/processes` ≈175 ms → ≈9 ms; RSS
+      53,2 MB → 14,6 MB).
 - [x] **Deploy/instalação**: `deploy/install-rust.sh` (build ou binário pronto,
       dependências de runtime sem Python, certificado e `painel.env` iguais)
       instala `deploy/painel-rust.service` como o mesmo unit `painel.service`
@@ -281,8 +281,9 @@ Medido nesta máquina (mesma carga, amostrador a 1 s + processos):
   cabeçalhos de segurança do `/` (CSP/nosniff/DENY/referrer) idênticos; e
   `/api/system` idêntico incluindo `Cache-Control: no-store` e `Content-Type`.
 - **Benchmark**: `rust/tests/benchmark.py` (latência mediana/p95, RSS em
-  repouso e com 10 WS). Destaques: `/api/processes` **156,5 → 3,8 ms**,
-  `/api/system` **3,2 → 1,6 ms**, `/` **6,8 → 2,1 ms**; RSS **53,4 → 14,5 MB**.
+  repouso e com 10 WS). Destaques: `/api/processes` **≈175 → ≈9 ms** (≈20×;
+  a correção de paridade lê cmdline só das linhas visíveis), `/api/system`
+  **2,9 → 1,2 ms**, `/` **5,6 → 1,7 ms**; RSS **53,2 → 14,6 MB**.
   Números e método em `rust/BENCHMARK.md` (indicativos, dependem da VM).
 - **Cobertura dos testes pytest**: `rust/tests/COBERTURA-TESTES.md` mapeia
   cada arquivo/caso de `tests/` para testes unitários Rust ou checagens do
