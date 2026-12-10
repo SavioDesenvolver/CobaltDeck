@@ -120,7 +120,7 @@ Em **Configurações → Atualizações** o painel se atualiza sozinho a partir 
 - **Repositório, branch, intervalo e instalação automática** configuráveis na própria tela (salvos no servidor, sem reiniciar). Branch vazia = automática (branch do build → `default_branch` do GitHub → `main`)
 - **Verificar atualizações**: consulta o GitHub e compara com a versão instalada; por padrão verifica a cada **6 horas**
 - **Atualizar agora**: baixa, confere o sha256, troca o binário (com backup) e **reinicia sozinha** — sob systemd via `systemctl restart painel`, ou relançando o processo com espera de porta
-- **Instalar automaticamente** (opcional): aplica assim que encontra uma versão nova
+- **Instalar automaticamente** (ligado por padrão): aplica assim que encontra uma versão nova — dá para desligar na mesma tela se preferir aprovar manualmente
 - Duas fontes, na ordem: **release publicada** com o binário pronto (`cobaltdeck-*-linux-<arch>.tar.gz`) ou, na falta dela, o **código-fonte da branch** compilado no servidor (exige `cargo`)
 - O progresso aparece ao vivo (download, verificação, extração, troca) e o `static/` do frontend é atualizado junto em layout de produção
 

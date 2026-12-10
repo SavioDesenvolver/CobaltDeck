@@ -204,10 +204,13 @@ fn default_config() -> UpdateConfig {
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_AUTO_CHECK_SECS);
+    // Instalação nova já sai aplicando atualizações sozinha; quem preferir
+    // aprovar manualmente desliga o toggle no painel ou usa
+    // PANEL_UPDATE_AUTO_APPLY=0.
     let auto_apply = std::env::var("PANEL_UPDATE_AUTO_APPLY")
         .ok()
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-        .unwrap_or(false);
+        .unwrap_or(true);
     UpdateConfig {
         repo: normalize_repo(&repo).unwrap_or_else(|_| DEFAULT_REPO.into()),
         branch: normalize_branch(&branch).unwrap_or_default(),
@@ -1793,6 +1796,19 @@ mod tests {
         assert!(mgr2.set_config(&json!({ "repo": "invalido" })).is_err());
         assert!(mgr2.set_config(&json!({ "auto_check_secs": 1 })).is_err());
         assert_eq!(mgr2.status()["config"]["repo"], "Outro/Repo");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn auto_install_vem_ligado_por_padrao() {
+        let dir = std::env::temp_dir().join(format!("cobaltdeck-test-auto-default-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Instalação nova (sem update.json): já aplica atualizações sozinha.
+        let mgr = UpdateManager::new(&dir);
+        assert_eq!(mgr.status()["config"]["auto_apply"], true);
+        // O toggle do painel consegue desligar.
+        let st = mgr.set_config(&json!({ "auto_apply": false })).unwrap();
+        assert_eq!(st["config"]["auto_apply"], false);
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -450,7 +450,7 @@ Em **Configurações → Atualizações** dá para definir, sem reiniciar:
 - **Verificar a cada (minutos)**: `0` desliga a verificação automática
   (padrão 360 min = 6 h; mínimo 5 min)
 - **Instalar automaticamente**: aplica assim que encontra uma versão nova
-  (desligado por padrão)
+  (ligado por padrão; desligue para aprovar manualmente)
 
 A configuração fica em `DATA_DIR/update.json` (chave `config`), separada do
 `settings.json` para não afetar a paridade com o Python. Trocar repositório ou
@@ -490,8 +490,8 @@ branch invalida a última checagem; valores inválidos são recusados com 400.
 
 `UpdateManager::run_automation` (iniciado no `main.rs`) consulta a config a
 cada ciclo e dorme até `last_check + auto_check_secs`; mudanças no painel valem
-sem reiniciar. Primeira execução espera 1 min. Se `auto_apply` estiver ligado e
-houver versão nova, inicia um único job; um alvo que já falhou não é repetido
+sem reiniciar. Primeira execução espera 1 min. Com `auto_apply` ligado (padrão)
+e havendo versão nova, inicia um único job; um alvo que já falhou não é repetido
 até aparecer uma versão diferente (evita loop de instalação quebrada).
 
 ### Versão em releases
@@ -522,7 +522,7 @@ As variáveis definem os **padrões iniciais**; o que for salvo pelo painel em
 | `PANEL_UPDATE_REPO` | `SavioDesenvolver/CobaltDeck` | repositório de origem |
 | `PANEL_UPDATE_BRANCH` | automática (build → default → `main`) | branch para o modo fonte |
 | `PANEL_UPDATE_INTERVAL` | `21600` (6 h) | intervalo da checagem automática (segundos; 0 desliga) |
-| `PANEL_UPDATE_AUTO_APPLY` | desligado | `1`/`true` instala automaticamente |
+| `PANEL_UPDATE_AUTO_APPLY` | ligado | `0`/`false` desliga a instalação automática |
 | `PANEL_BUILD_VERSION` | versão do `Cargo.toml` | versão embutida no binário (workflow usa a tag) |
 | `PANEL_GITHUB_TOKEN` | — | token Bearer (limites da API) |
 | `PANEL_UPDATE_API_BASE` | `https://api.github.com` | base da API (GitHub Enterprise/testes) |
