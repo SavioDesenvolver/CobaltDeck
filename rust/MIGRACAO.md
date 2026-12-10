@@ -266,6 +266,10 @@ Medido nesta máquina (mesma carga, amostrador a 1 s + processos):
       dependências de runtime sem Python, certificado e `painel.env` iguais)
       instala `deploy/painel-rust.service` como o mesmo unit `painel.service`
       apontando para `/opt/painel/cobaltdeck` com `PANEL_STATIC_DIR`.
+      O instalador também garante o Rust: se não houver toolchain ≥ 1.88, baixa
+      a stable via rustup em `/opt/rust` (`--no-rust` desativa) e grava
+      `PANEL_CARGO`/`CARGO_HOME`/`RUSTUP_HOME` no `painel.env` para o auto
+      update compilar em segundo plano sob systemd.
 - [x] **Migração de dados**: `/var/lib/painel` é reutilizado sem conversão
       (`settings.json`, `users.json`, `energy_history.jsonl`,
       `energy_current.json`, `transfers.json`, `media_jobs.json`, `mounts.json`
@@ -290,8 +294,12 @@ Medido nesta máquina (mesma carga, amostrador a 1 s + processos):
   harness, incluindo os casos que no Python usam `monkeypatch`.
 - **Deploy**: `deploy/install-rust.sh` + `deploy/painel-rust.service`
   (instalado como `painel.service`) e migração sem conversão com backup
-  automático. O script foi validado com `bash -n`; a execução real de
-  `systemctl`/`apt` não roda neste ambiente de desenvolvimento.
+  automático. O instalador agora resolve o Rust sozinho: valida a versão
+  (≥ 1.88), instala a stable via rustup em `/opt/rust` quando preciso e grava
+  `PANEL_CARGO`/`CARGO_HOME`/`RUSTUP_HOME` no `painel.env`. O script passou por
+  `bash -n` e testes isolados das funções de seleção de cargo/versão e de
+  persistência do env; a execução real de `apt`/`rustup`/`systemctl` não roda
+  neste ambiente de desenvolvimento.
 - **Limitação consciente**: o benchmark é de uma VM compartilhada; sirva como
   ordem de grandeza, não como SLA.
 
@@ -519,7 +527,7 @@ As variáveis definem os **padrões iniciais**; o que for salvo pelo painel em
 | `PANEL_GITHUB_TOKEN` | — | token Bearer (limites da API) |
 | `PANEL_UPDATE_API_BASE` | `https://api.github.com` | base da API (GitHub Enterprise/testes) |
 | `PANEL_UPDATE_CODELOAD_BASE` | `https://codeload.github.com` | base dos tarballs |
-| `PANEL_CARGO` | — | caminho do cargo para o modo fonte |
+| `PANEL_CARGO` | — | caminho do cargo para o modo fonte (o instalador grava) |
 | `PANEL_SYSTEMD_UNIT` | detectado | unidade a reiniciar |
 | `PANEL_NO_RESTART` | — | definido: troca o binário mas não reinicia |
 | `PANEL_BIND_RETRY` | 1 | tentativas de bind (o filho usa 30) |

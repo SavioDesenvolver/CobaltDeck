@@ -168,7 +168,10 @@ Shell completo no navegador:
 
 - Debian 13 (Trixie) — ou derivado
 - `sudo` / acesso root
-- Para compilar no servidor: Rust (rustup) — **ou** use um binário já compilado com `--no-build`
+- Internet no servidor para baixar dependências e, se necessário, o Rust
+- **Rust não precisa ser instalado à mão**: o instalador baixa a toolchain
+  stable via rustup em `/opt/rust` quando não houver uma compatível (≥ 1.88).
+  Use `--no-rust` para proibir esse download ou `--no-build` com um binário pronto.
 
 ### Instalar (ou atualizar) em 1 comando
 
@@ -180,12 +183,19 @@ unzip painel.zip -d painel && cd painel && sudo bash deploy/install-rust.sh
 
 > O instalador é **idempotente**: funciona tanto para instalação do zero quanto para atualizar uma versão antiga.  
 > Suas configurações, certificados, montagens e cores de usuário são preservados (backup automático em `/var/backups/painel-pre-rust-*.tar.gz`).
+>
+> Na primeira vez ele instala o Rust sozinho (toolchain stable em `/opt/rust`),
+> grava `PANEL_CARGO`/`CARGO_HOME`/`RUSTUP_HOME` em `/etc/painel/painel.env` e
+> compila o backend. Nas próximas execuções reaproveita a mesma toolchain.
 
-Se já houver um binário compilado em `rust/target/release/cobaltdeck` (por exemplo, baixado de uma release), pule a compilação:
+Se já houver um binário compilado em `rust/target/release/cobaltdeck` (por exemplo, baixado de uma release), pule a compilação e o Rust:
 
 ```bash
 unzip painel.zip -d painel && cd painel && sudo bash deploy/install-rust.sh --no-build
 ```
+
+> Sem `--no-build`, usar `--no-rust` evita qualquer download de Rust; nesse caso
+> é preciso já ter uma toolchain ≥ 1.88 instalada.
 
 > A instalação em Python continua disponível via `deploy/install.sh` (mantida como referência de paridade). Os dois compartilham o mesmo `/var/lib/painel`.
 
@@ -200,12 +210,13 @@ https://IP-DO-SERVIDOR:9443
 ### O que o instalador faz
 
 1. Instala dependências de runtime (`libpam0g`, `smartmontools`, `mdadm`, `cifs-utils`, `openssl`, `ipmitool`, `mt-st`, `xorriso`, `eject`, etc.) — **sem Python**
-2. Compila o backend Rust (`cargo build --release`) ou usa o binário pronto com `--no-build`
-3. Copia o binário e o `static/` (frontend intacto) para `/opt/painel`
-4. Para o serviço antigo e faz backup de `/var/lib/painel` antes da troca
-5. Gera certificado TLS autoassinado em `/etc/painel/tls/` (apenas se não existir)
-6. Cria `/etc/painel/painel.env` com as configurações padrão (apenas se não existir)
-7. Instala e inicia o serviço `painel.service` via systemd (agora apontando para o binário Rust)
+2. Garante o Rust ≥ 1.88: usa uma toolchain existente ou instala a stable via rustup em `/opt/rust` (`--no-rust` desativa o download)
+3. Compila o backend Rust com `cargo build --release --locked` ou usa o binário pronto com `--no-build`
+4. Copia o binário e o `static/` (frontend intacto) para `/opt/painel`
+5. Para o serviço antigo e faz backup de `/var/lib/painel` antes da troca
+6. Gera certificado TLS autoassinado em `/etc/painel/tls/` (apenas se não existir)
+7. Cria/atualiza `/etc/painel/painel.env` e grava `PANEL_CARGO`, `CARGO_HOME` e `RUSTUP_HOME` para o auto update compilar em segundo plano
+8. Instala e inicia o serviço `painel.service` via systemd (agora apontando para o binário Rust)
 
 ---
 
