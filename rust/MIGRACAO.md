@@ -27,7 +27,9 @@ Medido nesta máquina (mesma carga, amostrador a 1 s + processos):
 - [x] Amostrador 1 s: CPU por núcleo, RAM/swap, rede por interface física
       (taxa/s), I/O de disco via `/proc/diskstats`, temperaturas, load, watt
       com cascata **IPMI → RAPL → hwmon → bateria → estimativa** (leitor IPMI
-      em tarefa própria a cada 5 s)
+      em tarefa própria a cada 5 s). Falhas transitórias e amostras curtas do
+      RAPL reaproveitam a última medida; a estimativa pela CPU só é usada
+      quando não há sensor real presente.
 - [x] Contador de energia completo (port de `app/energy.py`): baldes horários
       JSONL + current.json, tarifa por balde, poda de 2 anos, agregações
       dia/semana/mês/ano, perfil por hora do dia, testes de paridade (5 testes)
@@ -559,3 +561,151 @@ As variáveis definem os **padrões iniciais**; o que for salvo pelo painel em
   (3) reinício executava o `.bak` (current_exe pós-rename) — caminho novo
   capturado antes da troca; (4) job "done" recarregava como "failed" e os
   passos saíam fora de ordem.
+
+---
+
+## Data Center Mode — Fase 1 (10/12/2026)
+
+Fundação opcional multi-Node, implementada sem alterar os contratos do modo
+single-server. Decisões e roadmap completos em `docs/DATA-CENTER.md`.
+
+- `src/infra/model.rs`: schema versionado, validações, status derivado e Node
+  local sintético.
+- `src/infra/store.rs`: `infrastructure.json` atômico, recuperação de arquivo
+  corrompido com cópia de segurança, CRUD e auditoria JSONL.
+- `src/infra/routes.rs`: `/api/v1/infrastructure/*`, autenticação e limite de
+  corpo de 256 KiB, isolados das rotas de paridade.
+- `static/js/infrastructure.js` e `static/css/infrastructure.css`: toggle em
+  Configurações, navegação condicional, overview, lista/detalhe e CRUD de Nodes.
+- Data Center OFF por padrão. Desligar ou reiniciar preserva Nodes e configuração.
+- Agent, workloads, console e power management continuam explicitamente fora
+  desta fase; nenhuma operação é simulada.
+
+### Validação da Fase 1
+
+- `cargo test`: **99/99** (90 anteriores + 9 testes de infraestrutura).
+- Paridade Python ↔ Rust: **275/275**, incluindo os novos estáticos servidos
+  byte a byte pelos dois backends.
+- `cargo build --release`: concluído.
+- E2E HTTP em instalação isolada: 401 sem sessão, default OFF, Node local
+  online, ativação, cadastro 201, validações 400, edição/desabilitação,
+  overview, preservação ao desativar, proteção do Node local, remoção 200/404
+  e endpoints antigos 200.
+- Reinício real do processo com `infrastructure.json` contendo Node remoto:
+  configuração OFF e cadastro preservados.
+
+---
+
+## Data Center Mode — Fase 2: Agent push HTTPS (11/12/2026)
+
+Segundo binário do mesmo crate, sem porta de entrada nos Nodes e sem alterar o
+modo single-server.
+
+- `src/infra/protocol.rs`: contrato tipado Master ↔ Agent, validação de
+  snapshots (versão, finitos, limites de arrays/discos) e enrollment.
+- `src/infra/store.rs`: enrollments de uso único com TTL de 15 min e apenas
+  `token_hash`; token permanente vinculado ao Node e também só como hash;
+  ingest com intervalo mínimo por Node, rate limit por origem, ring de 360
+  métricas, status derivado, `test-connection`, capacidades e overview.
+- `src/infra/routes.rs`: `/agent/master` (fingerprint TLS), `/agent/enroll`,
+  `/agent/ingest`, `/{id}/enrollment`, `/{id}/test-connection`,
+  `/{id}/capabilities` e `/{id}/metrics`.
+- `src/lib.rs` + `src/agent/*` + `src/bin/cobaltdeck-agent.rs`: coleta real com
+  `sysinfo`, cliente HTTPS, enrollment, push, backoff e `--once`.
+- Segredos no Node: token cifrado com ChaCha20-Poly1305 em `agent.json` (0600)
+  e chave de 32 bytes separada em `agent.key` (0600). No Master, só hashes.
+- TLS: validação de hostname/certificado/fingerprint SHA-256; o Agent usa TLS
+  nativo (OpenSSL) para aceitar o autoassinado `CA:TRUE` do instalador, enquanto
+  o backend e o updater permanecem em `rustls`. Não há
+  `danger_accept_invalid_certs`.
+- `deploy/install-agent.sh` e `deploy/cobaltdeck-agent.service`: usuário de
+  serviço sem privilégios, `NoNewPrivileges`, `ProtectSystem=strict`,
+  `PrivateTmp`, `RestrictAddressFamilies`; token só por ambiente/`read -s`.
+- Release passa a publicar `cobaltdeck` + `cobaltdeck-agent` + `static/`.
+
+### Validação da Fase 2
+
+- `cargo test`: **115/115** (107 do servidor + 8 da biblioteca do Agent).
+- Paridade Python ↔ Rust: **277/277** (os novos estáticos também são
+  comparados byte a byte).
+- `cargo build --release --locked`: concluído com os dois binários.
+- E2E real em HTTPS autoassinado: enrollment aceito, primeiro push 200,
+  segundo push usando o token cifrado, replay do enrollment recusado (401),
+  token em Node errado recusado (403), fingerprint incorreto recusado antes de
+  qualquer requisição e segredos ausentes de `infrastructure.json`/`agent.json`.
+- Verificado que `agent.key` e `agent.json` ficam com modo `0600`.
+
+---
+
+## Data Center Mode — Fases 3–8: conectores, energia, exportação e papéis (12/12/2026)
+
+Conclui o recurso multi-Node sem alterar o modo single-server. Arquitetura e
+limitações completas em `docs/DATA-CENTER.md`.
+
+- `src/infra/model.rs`: schema de conexões (Docker, Proxmox, libvirt, IPMI,
+  Redfish, WoL), validação de socket absoluto/URL HTTPS/URI allowlist/MAC,
+  `public_json()` sem segredos, papéis no `StoreFile` e campos de exportação.
+- `src/infra/secrets.rs`: ChaCha20-Poly1305 com chave de 32 bytes em
+  `DATA_DIR/infrastructure.key` (0600), fora do JSON.
+- `src/infra/docker.rs`: cliente HTTP próprio sobre socket Unix, inventário,
+  logs limitados, ações tipadas e proteção contra path injection.
+- `src/infra/proxmox.rs`: API HTTPS oficial, CA opcional, inventário de VMs/
+  LXC/storage/tarefas e ciclo de vida.
+- `src/infra/libvirt.rs`: `virsh` com argumentos fixos, URI allowlist, listagem,
+  storage e ciclo de vida local.
+- `src/infra/power.rs`: IPMI (`ipmitool` com senha por ambiente), Redfish e
+  Wake-on-LAN com magic packet/SecureOn.
+- `src/infra/export.rs`: bundle JSON, CSV e Prometheus.
+- `src/infra/store.rs`: conexões cifradas, inventário/workloads, fila de
+  operações, resultados do Agent, eventos persistentes, export jobs,
+  agendamento, papéis e autorização auxiliar.
+- `src/infra/routes.rs`: autorização `viewer`/`operator`/`admin` no backend,
+  rotas de conexões, workloads, operações, logs, console, energia, eventos,
+  auditoria, exportação e papéis.
+- `src/agent/exec.rs` + `src/agent/client.rs`: coleta Docker e execução de
+  operações tipadas no Agent, com resultados no snapshot.
+- `src/main.rs`: tarefa que executa exportações agendadas a cada 30 s.
+- Frontend: abas Nodes/Eventos/Exportação/Acesso, detalhe com Resumo/Workloads/
+  Armazenamento/Energia/Conexões, formulários completos e gating por papel.
+- `static/css/infrastructure.css`: componentes das novas telas.
+
+### Decisões
+
+- Operações Docker em Nodes remotos são enfileiradas e entregues no próximo
+  push do Agent; o Master não abre socket Docker remoto.
+- Proxmox é chamado diretamente pelo Master via HTTPS. libvirt local usa
+  `virsh`; **libvirt remoto é recusado explicitamente** (sem SSH/socket remoto).
+- Consoles VNC/SPICE não são proxiados: a rota responde `available:false` com
+  motivo e registra auditoria. Nenhuma porta é exposta.
+- Energia sempre separada de OS/conectividade; ações destrutivas exigem
+  `confirm:true`.
+- Exportações podem ser baixadas ou enviadas por POST HTTPS; token Bearer
+  cifrado, nunca devolvido pela API.
+- Papéis: mapa vazio = todos admin (compatibilidade); mapa explícito exige ao
+  menos um admin e usuários não listados viram viewer.
+
+### Validação das Fases 3–8
+
+- `cargo test --lib`: **15/15**; `cargo test --bin cobaltdeck`: **137/137** —
+  **152 testes** no total.
+- Novos testes cobrem papéis, cifra de credenciais, validação de conexões,
+  export jobs, eventos/retenção, operações/confirmação, energia/estado separado
+  e recusa explícita de libvirt remoto.
+- Paridade Python ↔ Rust: **277/277** (rotas v1 seguem extras Rust-only e o
+  `static/` é comparado byte a byte).
+- `cargo build --release --locked`: concluído com `cobaltdeck` e
+  `cobaltdeck-agent`.
+- E2E em loopback: **43 verificações** passaram, incluindo config OFF/ON,
+  segredos ausentes da API/arquivo, Docker indisponível explícito, WOL/power,
+  Node remoto, enrollment, operação remota enfileirada, confirmação
+  obrigatória, logs/console indisponíveis, eventos/auditoria, exportação
+  JSON/CSV/Prometheus, jobs, token cifrado, frontend novo e bloqueio de viewer.
+- `node --check static/js/infrastructure.js`: sem erros.
+
+### Limitações
+
+- Consoles VNC/SPICE indisponíveis; libvirt remoto e logs de containers remotos
+  indisponíveis; métricas em ring de memória (360 pontos/Node).
+- IPMI/Redfish/WoL, Docker, Proxmox e libvirt reais não estavam disponíveis no
+  ambiente; a validação usou testes unitários, mocks e indisponibilidade
+  explícita, sem simular sucesso operacional.

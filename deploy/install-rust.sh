@@ -104,7 +104,7 @@ procurar_cargo() {
 }
 
 if [[ $BUILD -eq 1 ]]; then
-  apt-get install -y -qq build-essential pkg-config ca-certificates curl
+  apt-get install -y -qq build-essential pkg-config libssl-dev ca-certificates curl
 
   procurar_cargo || true
 

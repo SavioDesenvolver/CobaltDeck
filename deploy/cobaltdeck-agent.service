@@ -1,0 +1,32 @@
+[Unit]
+Description=CobaltDeck Agent (monitoramento por push HTTPS)
+Documentation=https://github.com/SavioDesenvolver/CobaltDeck
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=cobaltdeck-agent
+Group=cobaltdeck-agent
+ExecStart=/opt/painel/cobaltdeck-agent
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=20s
+
+# O Agent só lê métricas e escreve sua configuração/chave. Não recebe shell,
+# socket Docker, sudo nem porta de entrada.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/cobaltdeck-agent /etc/cobaltdeck-agent
+
+[Install]
+WantedBy=multi-user.target

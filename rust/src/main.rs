@@ -10,6 +10,7 @@ mod disks;
 mod energy;
 mod files;
 mod ipmi;
+mod infra;
 mod media;
 mod metrics;
 mod mounts;
@@ -52,9 +53,25 @@ fn data_dir() -> PathBuf {
 }
 
 fn static_dir() -> PathBuf {
-    std::env::var("PANEL_STATIC_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../static"))
+    if let Ok(dir) = std::env::var("PANEL_STATIC_DIR") {
+        return PathBuf::from(dir);
+    }
+    // Resolve o frontend sem depender do caminho de compilação (que pode estar
+    // congelado em cache de outra máquina): binário ao lado de `static/`,
+    // diretório atual e, por último, o layout de desenvolvimento do crate.
+    let candidates = [
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("static"))),
+        std::env::current_dir().ok().map(|dir| dir.join("static")),
+        Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../static")),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        if candidate.join("index.html").is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../static")
 }
 
 /// Raiz das montagens SMB (`PANEL_MOUNT_ROOT`, padrão /mnt/painel).
@@ -228,6 +245,8 @@ async fn main() {
     let transfers = Arc::new(transfers::TransferManager::new(&data, mounts.clone()));
     let media = Arc::new(media::MediaManager::new(&data));
     let updater = Arc::new(update::UpdateManager::new(&data));
+    // Data Center Mode nasce desligado; o arquivo é separado de settings.json.
+    let infra = Arc::new(infra::Infrastructure::load(&data));
 
     let state: routes::SharedState = Arc::new(routes::AppState {
         auth: auth::Auth::new(),
@@ -242,6 +261,7 @@ async fn main() {
         transfers,
         media,
         updater: updater.clone(),
+        infra,
         mounts,
         tls,
         procs: sampler.procs.clone(),
@@ -253,6 +273,17 @@ async fn main() {
     tokio::spawn(energy_rec.clone().run(settings.clone()));
     // Verificação periódica (e, se configurado, instalação) pelo GitHub.
     tokio::spawn(updater.run_automation());
+    // Exportações agendadas: a regra só executa quando habilitada e vencida.
+    {
+        let infra = state.infra.clone();
+        let system_info = state.system_info.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                infra.run_due_export_jobs(&system_info).await;
+            }
+        });
+    }
     if std::env::var("PANEL_MOCK_IPMI").is_ok() || (ipmi::which_ipmitool() && ipmi::has_ipmi_device()) {
         ipmi.start_loop();
     }

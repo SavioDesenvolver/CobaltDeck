@@ -743,8 +743,10 @@ def _ws_abrir(porta: int, cookie: str | None = None, timeout: float = 8.0,
         linhas.append(f"Cookie: {cookie}")
     sock.sendall(("\r\n".join(linhas) + "\r\n\r\n").encode())
     buf = b""
+    # Lê o handshake byte a byte: um recv(4096) pode consumir o primeiro frame
+    # WebSocket que o servidor enviou junto dos cabeçalhos (ex.: `hello`).
     while b"\r\n\r\n" not in buf:
-        dados = sock.recv(4096)
+        dados = sock.recv(1)
         if not dados:
             break
         buf += dados
@@ -1314,6 +1316,9 @@ def main() -> int:
         **os.environ, "PANEL_DEV_AUTH": "dev:dev", "PANEL_HOST": "127.0.0.1",
         "PANEL_MOCK_IPMI": str(fixture), "PANEL_MOCK_DISKS": str(disks_fixture),
         "PANEL_MOCK_MEDIA": str(media_fixture),
+        # Independe do cwd do processo: o binário de release pode ter sido
+        # compilado em outro caminho e o harness sempre valida este static/.
+        "PANEL_STATIC_DIR": str(RAIZ / "static"),
     }
     py_bin = os.environ.get("PANEL_PYTHON", "/tmp/opencode/cobaltdeck-venv/bin/python")
     py = subprocess.Popen(
@@ -1496,10 +1501,21 @@ def main() -> int:
         # estáveis no PRÓPRIO backend (threads nascem/morrem o tempo todo).
         py_a = secao_processos(PY_PORT, py_ck)
         rs_a = secao_processos(RS_PORT, rs_ck)
-        for nome, dados in (("py", py_a), ("rs", rs_a)):
+        # Segunda leitura para separar churn real (processo que saiu ou trocou
+        # de cmd entre as amostras) de divergência entre os backends. Sem isso,
+        # um `postgres: startup recovering` que muda de título gera falso erro.
+        py_b = secao_processos(PY_PORT, py_ck)
+        rs_b = secao_processos(RS_PORT, rs_ck)
+        for nome, dados, depois in (("py", py_a, py_b), ("rs", rs_a, rs_b)):
+            # PID que sumiu do /proc e também não aparece na segunda leitura é
+            # apenas um processo encerrado; thread listada como processo
+            # continuaria presente e sem /proc/<pid>.
+            persistentes = sorted(
+                p for p in dados["nao_sao_processos"] if p in depois["linhas"]
+            )
             checar(f"processos/{nome}: só PIDs de processo (sem threads)",
-                   dados["nao_sao_processos"] == [],
-                   f"pids sem /proc: {dados['nao_sao_processos'][:10]}")
+                   persistentes == [],
+                   f"pids sem /proc persistentes: {persistentes[:10]}")
             checar(f"processos/{nome}: cmd preenchido", dados["sem_cmd"] == [],
                    f"sem cmd: {dados['sem_cmd'][:10]}")
             checar(f"processos/{nome}: usuário resolvido", dados["sem_usuario"] == [],
@@ -1516,13 +1532,22 @@ def main() -> int:
                    f"fora do /proc: {dados['threads_fora_do_proc'][:6]} "
                    f"exatos={dados['threads_exatos_pct']:.0%}")
 
-        comuns = sorted(set(py_a["linhas"]) & set(rs_a["linhas"]))
+        comuns = sorted(
+            set(py_a["linhas"]) & set(rs_a["linhas"])
+            & set(py_b["linhas"]) & set(rs_b["linhas"])
+        )
         difs_campos = []
         for pid in comuns:
             a, b = py_a["linhas"][pid], rs_a["linhas"][pid]
-            # Kernel threads (cmd "[...]") trocam o comm em execução
-            # (kworker/2:0-events ↔ mm_percpu_wq): nome/cmd não são estáveis
-            # entre os dois snapshots e o psutil também não os estende.
+            a2, b2 = py_b["linhas"][pid], rs_b["linhas"][pid]
+            # Só compara campos estáveis no PRÓPRIO backend entre as duas
+            # amostras; kernel threads e `postgres: startup ...` mudam o cmd.
+            def estavel(x, y, campo):
+                return x.get(campo) == y.get(campo)
+
+            if not all(estavel(a, a2, c) and estavel(b, b2, c)
+                       for c in ("name", "cmd", "user")):
+                continue
             kernel = (a.get("cmd") or "").startswith("[") or (b.get("cmd") or "").startswith("[")
             if a.get("user") != b.get("user"):
                 difs_campos.append((pid, "user", a.get("user"), b.get("user")))

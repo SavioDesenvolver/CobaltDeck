@@ -41,6 +41,7 @@ pub struct AppState {
     pub transfers: Arc<TransferManager>,
     pub media: Arc<crate::media::MediaManager>,
     pub updater: Arc<UpdateManager>,
+    pub infra: Arc<crate::infra::Infrastructure>,
     pub mounts: Arc<MountManager>,
     /// Servindo HTTPS diretamente (equivale a `request.url.scheme == "https"`).
     pub tls: bool,
@@ -122,6 +123,8 @@ pub fn router(state: SharedState) -> Router {
         )
         .route("/ws/metrics", get(ws_metrics))
         .route("/ws/terminal", get(ws_terminal))
+        // Recursos novos do Data Center Mode; não alteram os contratos Python.
+        .merge(crate::infra::routes::router())
         .with_state(state)
 }
 

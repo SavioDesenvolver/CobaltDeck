@@ -75,18 +75,33 @@ def system_info() -> dict:
 # Consumo em watts (do sensor mais confiável para o menos confiável)
 # --------------------------------------------------------------------------
 class PowerReader:
-    """IPMI (máquina inteira) > RAPL > hwmon > bateria > estimativa pela carga da CPU."""
+    """IPMI (máquina inteira) > RAPL > hwmon > bateria > estimativa pela carga da CPU.
+
+    A estimativa é o último recurso: com sensor real presente, falhas
+    transitórias reaproveitam a última medida em vez de alternar o rótulo
+    para "Estimado pela carga da CPU".
+    """
+
+    IPMI_GRACE_S = 15.0
 
     def __init__(self, settings: Callable[[], dict]) -> None:
         self._settings = settings
         self._rapl: tuple[str, list[Path], dict[Path, int]] | None = None
         self._rapl_scanned = False
         self._rapl_last: tuple[dict[Path, int], float] | None = None
+        self._rapl_value: tuple[float, str] | None = None
         self._ipmi_value: float | None = None
+        self._ipmi_at = 0.0
         self._ipmi_started = False
+        self._last_good: tuple[float, str] | None = None
+        # Referência inicial do RAPL para o primeiro tick já poder calcular.
+        self._scan_rapl()
+        self._prime_rapl()
 
     # RAPL -----------------------------------------------------------------
     def _scan_rapl(self) -> None:
+        if self._rapl_scanned:
+            return
         self._rapl_scanned = True
         base = Path("/sys/class/powercap")
         if not base.is_dir():
@@ -113,6 +128,18 @@ class PowerReader:
                 ranges[zone] = 2**32
         self._rapl = (label, chosen, ranges)
 
+    def _prime_rapl(self) -> None:
+        if not self._rapl:
+            return
+        _, zones, _ = self._rapl
+        energy: dict[Path, int] = {}
+        for zone in zones:
+            try:
+                energy[zone] = int((zone / "energy_uj").read_text())
+            except (OSError, ValueError):
+                return
+        self._rapl_last = (energy, time.monotonic())
+
     def _read_rapl(self) -> tuple[float, str] | None:
         if not self._rapl_scanned:
             self._scan_rapl()
@@ -125,22 +152,27 @@ class PowerReader:
             try:
                 energy[zone] = int((zone / "energy_uj").read_text())
             except (OSError, ValueError):
-                return None
+                # Falha transitória: mantém a última taxa medida.
+                return self._rapl_value
         previous = self._rapl_last
-        self._rapl_last = (energy, now)
         if previous is None:
-            return None
+            self._rapl_last = (energy, now)
+            return self._rapl_value
         last_energy, last_time = previous
         elapsed = now - last_time
         if elapsed < 0.2:
-            return None
+            # Amostras muito próximas não geram taxa confiável; preserva a
+            # referência anterior e devolve a última taxa calculada.
+            return self._rapl_value
         delta = 0
         for zone, value in energy.items():
             diff = value - last_energy.get(zone, value)
             if diff < 0:
                 diff += ranges[zone]
             delta += diff
-        return delta / 1_000_000 / elapsed, label
+        self._rapl_last = (energy, now)
+        self._rapl_value = (delta / 1_000_000 / elapsed, label)
+        return self._rapl_value
 
     # IPMI -----------------------------------------------------------------
     def _ipmi_loop(self) -> None:
@@ -152,17 +184,29 @@ class PowerReader:
                     capture_output=True, text=True, timeout=5,
                 ).stdout
                 match = pattern.search(out)
-                self._ipmi_value = float(match.group(1)) if match else None
+                if match:
+                    # Só atualiza em leitura válida; falha transitória fica
+                    # coberta pela carência em _read_ipmi.
+                    self._ipmi_value = float(match.group(1))
+                    self._ipmi_at = time.monotonic()
             except (OSError, subprocess.SubprocessError):
-                self._ipmi_value = None
+                pass
             time.sleep(5)
+
+    @staticmethod
+    def _ipmi_available() -> bool:
+        if not shutil.which("ipmitool"):
+            return False
+        return any(Path("/dev").glob("ipmi*"))
 
     def _read_ipmi(self) -> tuple[float, str] | None:
         if not self._ipmi_started:
             self._ipmi_started = True
-            if shutil.which("ipmitool") and Path("/dev/ipmi0").exists():
+            if self._ipmi_available():
                 threading.Thread(target=self._ipmi_loop, daemon=True).start()
         if self._ipmi_value is None:
+            return None
+        if time.monotonic() - self._ipmi_at > self.IPMI_GRACE_S:
             return None
         return self._ipmi_value, "IPMI (máquina inteira)"
 
@@ -191,20 +235,71 @@ class PowerReader:
                 continue
         return None
 
-    # API ------------------------------------------------------------------
-    def read(self, cpu_percent: float) -> dict:
-        for reader in (self._read_ipmi, self._read_rapl, self._read_hwmon, self._read_battery):
-            try:
-                result = reader()
-            except Exception:  # noqa: BLE001 - sensor com defeito não derruba a coleta
-                result = None
+    # Seleção da fonte -------------------------------------------------------
+    def _sensor_present(self) -> bool:
+        """Existe algum sensor real de potência nesta máquina?"""
+        if not self._rapl_scanned:
+            self._scan_rapl()
+        if self._rapl:
+            return True
+        for hw in Path("/sys/class/hwmon").glob("hwmon*"):
+            for name in ("power1_average", "power1_input"):
+                if (hw / name).is_file():
+                    return True
+        return self._ipmi_available()
+
+    @staticmethod
+    def _select_power(
+        ipmi: tuple[float, str] | None,
+        rapl: tuple[float, str] | None,
+        hwmon: tuple[float, str] | None,
+        battery: tuple[float, str] | None,
+        last_good: tuple[float, str] | None,
+        sensors_present: bool,
+        cpu_percent: float,
+        idle: float,
+        peak: float,
+    ) -> dict:
+        if ipmi is not None:
+            watts, label = ipmi
+            return {"w": round(watts, 1), "label": label, "estimated": False}
+        for result in (rapl, hwmon, battery):
             if result is not None:
                 watts, label = result
                 return {"w": round(watts, 1), "label": label, "estimated": False}
-        cfg = self._settings()
-        idle, peak = cfg["power_idle_w"], cfg["power_max_w"]
+        if sensors_present:
+            if last_good is not None:
+                watts, label = last_good
+                return {"w": round(watts, 1), "label": label, "estimated": False}
+            return {"w": 0.0, "label": "Sensor de energia (inicializando)", "estimated": False}
         watts = idle + (peak - idle) * max(0.0, min(cpu_percent, 100.0)) / 100
         return {"w": round(watts, 1), "label": "Estimado pela carga da CPU", "estimated": True}
+
+    # API ------------------------------------------------------------------
+    def read(self, cpu_percent: float) -> dict:
+        # Lê todas as fontes a cada tick: mantém o RAPL aquecido para quando
+        # o IPMI falhar por um instante, sem trocar para estimativa.
+        def safe(reader: Callable[[], tuple[float, str] | None]) -> tuple[float, str] | None:
+            try:
+                return reader()
+            except Exception:  # noqa: BLE001 - sensor com defeito não derruba a coleta
+                return None
+
+        cfg = self._settings()
+        result = self._select_power(
+            safe(self._read_ipmi),
+            safe(self._read_rapl),
+            safe(self._read_hwmon),
+            safe(self._read_battery),
+            self._last_good,
+            self._sensor_present(),
+            cpu_percent,
+            cfg["power_idle_w"],
+            cfg["power_max_w"],
+        )
+        if not result["estimated"] and result["w"] > 0:
+            self._last_good = (result["w"], result["label"])
+        return result
 
 
 # --------------------------------------------------------------------------

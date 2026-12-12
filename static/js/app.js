@@ -67,7 +67,7 @@
   // ------------------------------------------------------------------------
   // Estado compartilhado
   // ------------------------------------------------------------------------
-  const store = { active: false, user: '', home: '/', sys: null, hist: [], last: null, accent: null, betaMedia: false };
+  const store = { active: false, user: '', home: '/', sys: null, hist: [], last: null, accent: null, betaMedia: false, infraEnabled: false };
   const hooks = { sample: [], hello: [] };
   let viewCleanup = [];
 
@@ -75,6 +75,13 @@
     store.betaMedia = Boolean(enabled);
     const navItem = $('#nav-media-item');
     if (navItem) navItem.hidden = !store.betaMedia;
+  }
+
+  // O item só aparece quando o backend Rust informa Data Center Mode ativo.
+  function setInfrastructure(enabled) {
+    store.infraEnabled = Boolean(enabled);
+    const navItem = $('#nav-infra-item');
+    if (navItem) navItem.hidden = !store.infraEnabled;
   }
 
   // ------------------------------------------------------------------------
@@ -1043,6 +1050,7 @@
         <p class="muted">Adiciona a aba <b>Mídias</b> abaixo de Arquivos para detectar unidades de fita LTO (<code>/dev/nst*</code>) e gravadores/leitores de CD/DVD (<code>/dev/sr*</code>), ler/extrair e gravar mídias em segundo plano.</p>
         <label class="toggle-row"><input type="checkbox" id="s-beta-media"> <span>Ativar suporte beta a leitor de fita LTO e CD/DVD</span></label>
       </section>
+      <section class="panel" id="s-infra-section" hidden></section>
       <section class="panel" id="s-update" hidden>
         <h2>Atualizações</h2>
         <p class="muted">A plataforma consulta o repositório do GitHub, baixa a versão nova e reinicia sozinha. Durante a atualização o painel fica fora do ar por alguns segundos.</p>
@@ -1068,6 +1076,8 @@
         <pre class="update-log" id="s-update-log" hidden></pre>
       </section>
       <button type="button" class="btn primary" id="s-save">Salvar configurações</button>`;
+    // Se a API v1 não existir (backend Python), o painel permanece oculto.
+    if (window.CDInfra?.mountSettings) window.CDInfra.mountSettings(root);
     $('#s-idle', root).value = settings.power_idle_w;
     $('#s-max', root).value = settings.power_max_w;
     $('#s-dns', root).checked = settings.resolve_dns;
@@ -3938,8 +3948,17 @@
   // ------------------------------------------------------------------------
   // Rotas
   // ------------------------------------------------------------------------
+  function viewInfrastructure(root, params) {
+    if (window.CDInfra?.render) {
+      window.CDInfra.render(root, params);
+    } else {
+      root.innerHTML = '<div class="note warn">Módulo de infraestrutura não carregado.</div>';
+    }
+  }
+
   const ROUTES = {
     overview: { title: 'Visão geral', render: viewOverview },
+    infrastructure: { title: 'Infraestrutura', render: viewInfrastructure },
     disks: { title: 'Discos', render: viewDisks },
     files: { title: 'Arquivos', render: viewFiles },
     media: { title: 'Fitas LTO e CD/DVD', render: viewMedia },
@@ -4030,6 +4049,7 @@
     viewCleanup = [];
     applyAccent(null);
     setBetaMedia(false);
+    setInfrastructure(false);
     $('#app').hidden = true;
     $('#login').hidden = false;
     $('#login-form [name=username]').focus();
@@ -4039,6 +4059,10 @@
     store.sys = await api('/api/system');
     try { applyAccent((await api('/api/preferences')).accent); } catch { applyAccent(null); }
     try { setBetaMedia((await api('/api/settings')).settings?.beta_media_drives); } catch { setBetaMedia(false); }
+    try {
+      const infra = await api('/api/v1/infrastructure/config');
+      setInfrastructure(Boolean(infra.config?.enabled));
+    } catch { setInfrastructure(false); } // backend Python: recurso indisponível
     store.active = true;
     store.last = null;
     $('#login').hidden = true;
@@ -4081,6 +4105,21 @@
   $$('[data-theme-btn]').forEach((b) => b.addEventListener('click', () => setTheme(b.dataset.themeBtn)));
   setTheme(currentTheme());
   initAccentQuick();
+
+  // Ponte mínima para módulos opcionais, sem expor o roteador ou os serviços
+  // internos. infrastructure.js só usa estas funções depois do login.
+  window.CD = {
+    api,
+    esc,
+    toast,
+    fmtBytes,
+    fmtUptime,
+    nf0,
+    nf1,
+    openModal,
+    closeModal,
+    setInfrastructure,
+  };
 
   (async () => {
     try {

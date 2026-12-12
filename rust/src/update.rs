@@ -670,6 +670,8 @@ impl UpdateManager {
 
     fn http_client(&self, with_timeout: bool) -> reqwest::Client {
         let mut builder = reqwest::Client::builder()
+            // O Agent habilita native-tls no crate; o updater preserva rustls.
+            .use_rustls_tls()
             .connect_timeout(Duration::from_secs(15))
             .user_agent(USER_AGENT);
         if with_timeout {

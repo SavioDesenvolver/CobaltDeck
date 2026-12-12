@@ -1,6 +1,6 @@
 name: release-rust
 
-# Publica o binário do backend Rust quando uma tag `v*` é empurrada.
+# Publica o backend Rust e o Agent opcional quando uma tag `v*` é empurrada.
 # O painel usa esse pacote em Configurações → Atualizações (asset
 # `cobaltdeck-<tag>-linux-x86_64.tar.gz` + sidecar `.sha256`).
 on:
@@ -21,6 +21,9 @@ jobs:
       - name: Toolchain Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Dependências de build (TLS nativo do Agent)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq pkg-config libssl-dev
+
       - name: Cache do cargo
         uses: actions/cache@v4
         with:
@@ -39,14 +42,17 @@ jobs:
           PANEL_BUILD_VERSION: ${{ github.ref_name }}
         run: cargo build --release --locked
 
-      - name: Empacotar (binário + static/)
+      - name: Empacotar (Master + Agent + static/)
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
           name="cobaltdeck-${tag}-linux-x86_64"
           mkdir -p "dist/${name}"
           cp rust/target/release/cobaltdeck "dist/${name}/cobaltdeck"
+          cp rust/target/release/cobaltdeck-agent "dist/${name}/cobaltdeck-agent"
           cp -r static "dist/${name}/static"
+          mkdir -p "dist/${name}/deploy"
+          cp deploy/install-agent.sh deploy/cobaltdeck-agent.service "dist/${name}/deploy/"
           cp README.md "dist/${name}/README.md"
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           ( cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256" )

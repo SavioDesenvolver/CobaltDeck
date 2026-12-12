@@ -27,7 +27,7 @@ CobaltDeck é um **painel de administração de servidor** que roda no navegador
 
 Backend em **Rust (axum + tokio)**, frontend em **HTML/CSS/JS puro** (sem frameworks externos), responsivo para desktop e celular. O backend Python (FastAPI) permanece no repositório como **referência de paridade**: o harness compara os dois e qualquer divergência de contrato é tratada como bug.
 
-> **Migração concluída (backend principal)**: as fases 1–4 replicaram todo o backend em Rust com paridade validada de ponta a ponta — **275 checagens** Python ↔ Rust e **85 testes unitários** Rust. Ganhos medidos: `/api/processes` **≈175 → ≈8,6 ms** (≈20×) e RSS em repouso **53,2 → 14,6 MB** (benchmark em `rust/BENCHMARK.md`). Estado, decisões e validação em `rust/MIGRACAO.md`.
+> **Migração concluída (backend principal)**: as fases 1–4 replicaram todo o backend em Rust com paridade validada de ponta a ponta — **277 checagens** Python ↔ Rust e **152 testes unitários** Rust (15 da biblioteca + 137 do binário). Ganhos medidos: `/api/processes` **≈175 → ≈8,6 ms** (≈20×) e RSS em repouso **53,2 → 14,6 MB** (benchmark em `rust/BENCHMARK.md`). Estado, decisões e validação em `rust/MIGRACAO.md`.
 
 ---
 
@@ -113,6 +113,40 @@ O instalador inclui `ipmitool`, `mt-st`, `xorriso` e `eject`. Para atualizar uma
 
 ---
 
+### 🏢 Data Center Mode — multi-Node com Agent *(Fases 1–8)*
+
+Recurso **opcional e desligado por padrão**, ativável em **Configurações → Data Center Mode**. Com o modo desligado, a experiência single-server permanece inalterada e nenhum Agent é necessário.
+
+- Item **Infraestrutura** na navegação somente quando o modo está ativo e o backend oferece a API v1
+- O Master monitora a si mesmo como Node `local`, reutilizando a coleta já existente
+- Cadastro, edição, habilitação/desabilitação e remoção de Nodes remotos, com validação e confirmação
+- Overview com estados `online`, `offline`, `degraded`, `unknown` e `disabled`; dados ausentes nunca são inventados
+- Configuração em `infrastructure.json`, eventos em `infrastructure_events.jsonl` e auditoria em `infrastructure_audit.jsonl`, separados de `settings.json`
+- Desativar o modo ou reiniciar o Master **preserva Nodes, configurações, credenciais, eventos e histórico**
+- Rotas novas sob `/api/v1/infrastructure/*`; no backend Python elas não existem e a seção fica oculta
+- **Agent Rust opcional por push HTTPS**, sem porta de entrada no Node, com coleta real de CPU, RAM, rede, filesystems e hardware
+- Enrollment de uso único com validade de 15 minutos; token permanente vinculado ao Node, apenas como hash no Master e cifrado em repouso no Agent
+- Certificado autoassinado validado por fingerprint SHA-256; nenhuma opção para desabilitar TLS por padrão
+- Ring limitado de métricas por Node, detecção de dados antigos/offline, reconexão com backoff, limites de payload e taxa
+- **Docker** local e remoto: inventário, logs limitados e ciclo de vida (`start`/`stop`/`restart`/`pause`/`unpause`) auditado; operações em Nodes remotos vão na fila tipada do Agent
+- **Proxmox VE** por API HTTPS (VMs/LXC, storage e ciclo de vida) e **libvirt local** via `virsh` com URI allowlist; libvirt remoto é explicitamente indisponível
+- **Energia** por IPMI, Redfish e Wake-on-LAN, com estado de energia separado de conectividade e confirmação obrigatória para ações destrutivas
+- **Exportação** JSON/CSV/Prometheus por download ou destino HTTPS, com regras persistentes, token cifrado e agendador de 30 s
+- **Papéis viewer/operator/admin** aplicados no backend; mapa vazio mantém o comportamento anterior (todos admin)
+- **Consoles VNC/SPICE** retornam indisponível com motivo explícito; nenhuma porta é aberta e nenhuma operação é simulada
+
+Limitações reais desta versão: consoles não implementados, libvirt remoto/logs de containers remotos indisponíveis, histórico de métricas em memória (360 pontos/Node) e validação de IPMI/Redfish/WoL/Docker/Proxmox feita com testes e mocks, não com hardware real. Arquitetura, API, papéis, testes e limitações em [`docs/DATA-CENTER.md`](docs/DATA-CENTER.md).
+
+#### Instalar o Agent em um Node
+
+1. Ative o Data Center Mode e cadastre o Node em **Infraestrutura**.
+2. Abra o Node e clique em **Conectar Agent**. O painel mostra o enrollment uma única vez e o fingerprint do Master.
+3. No servidor monitorado, com este repositório ou o pacote de release, execute o comando apresentado pelo painel. Ele usa `deploy/install-agent.sh`, pede o token por `read -s` (sem deixá-lo no histórico) e ativa `cobaltdeck-agent.service`.
+
+O Agent roda com usuário sem privilégios, usa HTTPS com validação de hostname/certificado e envia snapshots ao Master. O token permanente é cifrado com ChaCha20-Poly1305 em `agent.json` (0600); a chave fica separada em `/etc/cobaltdeck-agent/agent.key` (0600). No Master, `infrastructure.json` contém somente hashes.
+
+---
+
 ### 🔄 Atualizações (automáticas, pelo GitHub)
 
 Em **Configurações → Atualizações** o painel se atualiza sozinho a partir deste repositório:
@@ -124,7 +158,7 @@ Em **Configurações → Atualizações** o painel se atualiza sozinho a partir 
 - Duas fontes, na ordem: **release publicada** com o binário pronto (`cobaltdeck-*-linux-<arch>.tar.gz`) ou, na falta dela, o **código-fonte da branch** compilado no servidor (exige `cargo`)
 - O progresso aparece ao vivo (download, verificação, extração, troca) e o `static/` do frontend é atualizado junto em layout de produção
 
-Para publicar uma versão, empurre uma tag `v*` em um commit que contenha `rust/`: o workflow `.github/workflows/release-rust.yml` compila o backend Rust, empacota `cobaltdeck` + `static/` e cria a release com o `.sha256` que o painel consome. Enquanto a branch publicada (ou `main`) não tiver `rust/` e não houver release, a checagem funciona mas a instalação pelo modo fonte recusa com uma mensagem explicativa.
+Para publicar uma versão, empurre uma tag `v*` em um commit que contenha `rust/`: o workflow `.github/workflows/release-rust.yml` compila o backend Rust, empacota `cobaltdeck` + `cobaltdeck-agent` + `static/` e cria a release com o `.sha256` que o painel consome. Enquanto a branch publicada (ou `main`) não tiver `rust/` e não houver release, a checagem funciona mas a instalação pelo modo fonte recusa com uma mensagem explicativa.
 
 Variáveis (padrões iniciais; o painel prevalece): `PANEL_UPDATE_REPO` (padrão `SavioDesenvolver/CobaltDeck`), `PANEL_UPDATE_BRANCH`, `PANEL_UPDATE_INTERVAL`, `PANEL_UPDATE_AUTO_APPLY`, `PANEL_GITHUB_TOKEN` (limites da API), `PANEL_SYSTEMD_UNIT` e `PANEL_NO_RESTART`. Detalhes em `rust/MIGRACAO.md`.
 
@@ -272,9 +306,12 @@ O painel usa o melhor sensor disponível, nesta ordem:
 | 2 | **RAPL** (`/sys/class/powercap`) | CPU + RAM (Intel e AMD) |
 | 3 | **hwmon** | Sensores do kernel |
 | 4 | **Bateria** (`/sys/class/power_supply`) | Notebooks |
-| 5 | **Estimativa** | Baseada na carga da CPU × TDP configurado |
+| 5 | **Estimativa** | Baseada na carga da CPU × TDP configurado (somente sem sensor real) |
 
-A tela sempre indica se o valor é **medido** ou **estimado**.
+A tela sempre indica se o valor é **medido** ou **estimado**. Falhas
+transitórias de IPMI/RAPL reaproveitam a última medida válida; a estimativa só
+aparece quando **nenhum** sensor real está disponível, para o consumo não ficar
+alternando entre uma leitura real e "estimado pela carga da CPU".
 
 Para IPMI real (consumo da tomada):
 ```bash
@@ -341,9 +378,13 @@ painel/
 │   │   ├── energy.rs      # Contador de energia/custos
 │   │   ├── terminal.rs    # PTY por WebSocket
 │   │   ├── disks.rs ipmi.rs netproc.rs procs.rs metrics.rs ws.rs
+│   │   ├── infra/         # Data Center Mode: modelo, conectores, energia, export e API v1
+│   │   ├── agent/         # Coleta, cliente HTTPS e segredos do Agent
+│   │   ├── bin/cobaltdeck-agent.rs # Binário opcional do Agent
+│   │   ├── lib.rs         # Compartilhamento do protocolo com o Agent
 │   │   └── update.rs      # Atualização automática pelo GitHub
 │   ├── tests/
-│   │   ├── paridade.py    # Harness Python ↔ Rust (275 checagens)
+│   │   ├── paridade.py    # Harness Python ↔ Rust (277 checagens)
 │   │   ├── benchmark.py   # Latência/RSS comparativos
 │   │   └── COBERTURA-TESTES.md
 │   ├── BENCHMARK.md
@@ -365,13 +406,17 @@ painel/
 │       ├── procs.py       # Tabela de processos por CPU/RAM
 │       └── netproc.py     # Processos por rede com destinos
 ├── static/
-│   ├── index.html         # SPA (Single Page App) — inalterado na migração
+│   ├── index.html         # SPA (Single Page App)
 │   ├── css/style.css      # Temas: dark cobalt, light, black + cor customizável
+│   ├── css/infrastructure.css # Componentes do Data Center Mode
 │   └── js/
-│       ├── app.js         # Toda a lógica do frontend (gráficos, WS, etc.)
+│       ├── app.js         # Lógica principal do frontend (gráficos, WS, etc.)
+│       ├── infrastructure.js # UI opcional de Nodes e infraestrutura
 │       └── theme.js       # Troca de temas e cor do usuário
 ├── deploy/
 │   ├── install-rust.sh    # Instalador principal (backend Rust)
+│   ├── install-agent.sh   # Instalador opcional do Agent em Nodes
+│   ├── cobaltdeck-agent.service # Unit systemd sem privilégios do Agent
 │   ├── painel-rust.service # Unit systemd do binário Rust
 │   ├── install.sh         # Instalador Python (referência)
 │   └── painel.service     # Unit systemd do Python
