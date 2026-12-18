@@ -1015,10 +1015,12 @@ impl UpdateManager {
         let extract_dir = stage.join("extraido");
         extract_tar_gz(&tar_path, &extract_dir)?;
         let bin = find_binary(&extract_dir).ok_or("O pacote não contém o binário cobaltdeck.")?;
-        let static_src = extract_dir.join("static");
         let new_bin = stage.join("cobaltdeck.novo");
         std::fs::copy(&bin, &new_bin).map_err(|e| format!("Falha ao preparar o binário: {e}"))?;
-        self.swap(&new_bin, static_src.exists().then_some(static_src.as_path()))?;
+        // O tarball de release tem um diretório raiz (`cobaltdeck-<tag>-.../`):
+        // o `static/` fica ao lado do binário, não na raiz da extração.
+        let static_src = release_static_dir(&bin);
+        self.swap(&new_bin, static_src.as_deref())?;
         Ok(())
     }
 
@@ -1298,6 +1300,14 @@ fn find_single_root(dir: &Path) -> Option<PathBuf> {
     entries.into_iter().map(|e| e.path()).find(|p| p.is_dir())
 }
 
+/// Localiza o `static/` que acompanha o binário no pacote de release.
+/// Funciona tanto para o tarball com diretório raiz (`cobaltdeck-<tag>-.../`)
+/// quanto para um pacote plano (`cobaltdeck` + `static/` no mesmo nível).
+fn release_static_dir(bin: &Path) -> Option<PathBuf> {
+    let dir = bin.parent()?.join("static");
+    dir.is_dir().then_some(dir)
+}
+
 /// Procura o binário no pacote: prefere o nome exato `cobaltdeck`; aceita
 /// `cobaltdeck-*`; ignora sidecars (`.sha256`), backup (`.bak`) e auxiliares.
 fn find_binary(dir: &Path) -> Option<PathBuf> {
@@ -1447,16 +1457,37 @@ fn replace_dir_clean(src: &Path, dst: &Path) -> Result<(), String> {
 // Rotas (novas — sem contraparte no Python)
 // ---------------------------------------------------------------------------
 
+/// Gerenciar atualizações altera o binário em execução e a origem do código:
+/// exige `admin` quando o mapa de papéis do Data Center está explícito. Sem
+/// mapa (instalação single-server), todo usuário autenticado é admin.
+fn role_can_update(role: &str) -> bool {
+    role == "admin"
+}
+
+fn require_update_admin(state: &SharedState, headers: &HeaderMap) -> Result<String, Response> {
+    let user = match require_user(state, headers) {
+        Ok(user) => user,
+        Err(response) => return Err(response),
+    };
+    if !role_can_update(&state.infra.role_for(&user)) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "Seu papel não permite gerenciar atualizações.",
+        ));
+    }
+    Ok(user)
+}
+
 pub async fn update_status(State(state): State<SharedState>, headers: HeaderMap) -> Response {
-    if require_user(&state, &headers).is_err() {
-        return crate::routes::unauthorized();
+    if let Err(response) = require_update_admin(&state, &headers) {
+        return response;
     }
     ok_json(state.updater.status())
 }
 
 pub async fn update_check(State(state): State<SharedState>, headers: HeaderMap) -> Response {
-    if require_user(&state, &headers).is_err() {
-        return crate::routes::unauthorized();
+    if let Err(response) = require_update_admin(&state, &headers) {
+        return response;
     }
     match state.updater.check().await {
         Ok(v) => ok_json(v),
@@ -1472,8 +1503,8 @@ pub async fn update_check(State(state): State<SharedState>, headers: HeaderMap) 
 }
 
 pub async fn update_config_get(State(state): State<SharedState>, headers: HeaderMap) -> Response {
-    if require_user(&state, &headers).is_err() {
-        return crate::routes::unauthorized();
+    if let Err(response) = require_update_admin(&state, &headers) {
+        return response;
     }
     ok_json(state.updater.config_json())
 }
@@ -1483,8 +1514,8 @@ pub async fn update_config_post(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if require_user(&state, &headers).is_err() {
-        return crate::routes::unauthorized();
+    if let Err(response) = require_update_admin(&state, &headers) {
+        return response;
     }
     let value: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -1500,8 +1531,8 @@ pub async fn update_config_post(
 }
 
 pub async fn update_apply(State(state): State<SharedState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
-    if require_user(&state, &headers).is_err() {
-        return crate::routes::unauthorized();
+    if let Err(response) = require_update_admin(&state, &headers) {
+        return response;
     }
     let force = serde_json::from_slice::<Value>(&body)
         .map(|v| v["force"].as_bool().unwrap_or(false))
@@ -1590,6 +1621,54 @@ mod tests {
         assert_eq!(bin.file_name().unwrap(), "cobaltdeck");
         assert!(out.join("static/js/app.js").exists());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pacote_de_release_com_diretorio_raiz_atualiza_static() {
+        let dir = std::env::temp_dir().join(format!("cobaltdeck-test-rel-{}", std::process::id()));
+        let root_name = "cobaltdeck-v9.9.9-linux-x86_64";
+        let root = dir.join(root_name);
+        std::fs::create_dir_all(root.join("static/js")).unwrap();
+        std::fs::write(root.join("cobaltdeck"), b"binario").unwrap();
+        std::fs::write(root.join("cobaltdeck-agent"), b"agent").unwrap();
+        std::fs::write(root.join("README.md"), b"leiame").unwrap();
+        std::fs::write(root.join("static/js/app.js"), b"// js novo").unwrap();
+        // Empacota com diretório raiz, exatamente como o workflow de release.
+        let tar_path = dir.join("release.tar.gz");
+        {
+            let file = std::fs::File::create(&tar_path).unwrap();
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            builder.append_dir_all(root_name, &root).unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let out = dir.join("extraido");
+        extract_tar_gz(&tar_path, &out).unwrap();
+        let bin = find_binary(&out).unwrap();
+        assert_eq!(bin.file_name().unwrap(), "cobaltdeck");
+        let static_dir = release_static_dir(&bin).expect("static ao lado do binário no pacote");
+        assert!(static_dir.join("js/app.js").is_file());
+        assert!(std::fs::read_to_string(static_dir.join("js/app.js")).unwrap().contains("js novo"));
+        // Layout plano (sem diretório raiz) continua funcionando.
+        let plano = dir.join("plano");
+        std::fs::create_dir_all(plano.join("static")).unwrap();
+        std::fs::write(plano.join("cobaltdeck"), b"binario").unwrap();
+        std::fs::write(plano.join("static/app.js"), b"// plano").unwrap();
+        let bin_plano = find_binary(&plano).unwrap();
+        assert!(release_static_dir(&bin_plano).unwrap().join("app.js").is_file());
+        // Sem static no pacote: binário ainda é atualizado, sem erro.
+        let sem_static = dir.join("sem-static");
+        std::fs::create_dir_all(&sem_static).unwrap();
+        std::fs::write(sem_static.join("cobaltdeck"), b"binario").unwrap();
+        assert!(release_static_dir(&sem_static.join("cobaltdeck")).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn somente_admin_gerencia_atualizacoes() {
+        assert!(role_can_update("admin"));
+        assert!(!role_can_update("operator"));
+        assert!(!role_can_update("viewer"));
     }
 
     #[test]

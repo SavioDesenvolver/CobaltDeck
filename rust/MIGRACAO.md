@@ -686,8 +686,8 @@ limitações completas em `docs/DATA-CENTER.md`.
 
 ### Validação das Fases 3–8
 
-- `cargo test --lib`: **15/15**; `cargo test --bin cobaltdeck`: **137/137** —
-  **152 testes** no total.
+- `cargo test --lib`: **15/15**; `cargo test --bin cobaltdeck`: **139/139** —
+  **154 testes** no total.
 - Novos testes cobrem papéis, cifra de credenciais, validação de conexões,
   export jobs, eventos/retenção, operações/confirmação, energia/estado separado
   e recusa explícita de libvirt remoto.

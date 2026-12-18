@@ -363,7 +363,7 @@ privilégios. `deploy/cobaltdeck-agent.service` usa `NoNewPrivileges`,
 ```bash
 export PATH=/opt/rust/bin:$PATH CARGO_HOME=/opt/rust RUSTUP_HOME=/opt/rustup
 cargo test --manifest-path rust/Cargo.toml --lib          # 15
-cargo test --manifest-path rust/Cargo.toml --bin cobaltdeck # 137
+cargo test --manifest-path rust/Cargo.toml --bin cobaltdeck # 139
 cargo build --manifest-path rust/Cargo.toml --release --locked
 ```
 
@@ -465,4 +465,4 @@ Servidor de teste em `PANEL_PORT=19444` com `PANEL_DEV_AUTH=dev:dev` e
 - [x] Eventos persistentes com retenção e auditoria administrativa.
 - [x] Exportação JSON/CSV/Prometheus, jobs e agendamento.
 - [x] Papéis viewer/operator/admin aplicados no backend.
-- [x] 152 testes Rust, paridade 277/277, release e E2E em loopback.
+- [x] 154 testes Rust, paridade 277/277, release e E2E em loopback.

@@ -27,7 +27,7 @@ CobaltDeck é um **painel de administração de servidor** que roda no navegador
 
 Backend em **Rust (axum + tokio)**, frontend em **HTML/CSS/JS puro** (sem frameworks externos), responsivo para desktop e celular. O backend Python (FastAPI) permanece no repositório como **referência de paridade**: o harness compara os dois e qualquer divergência de contrato é tratada como bug.
 
-> **Migração concluída (backend principal)**: as fases 1–4 replicaram todo o backend em Rust com paridade validada de ponta a ponta — **277 checagens** Python ↔ Rust e **152 testes unitários** Rust (15 da biblioteca + 137 do binário). Ganhos medidos: `/api/processes` **≈175 → ≈8,6 ms** (≈20×) e RSS em repouso **53,2 → 14,6 MB** (benchmark em `rust/BENCHMARK.md`). Estado, decisões e validação em `rust/MIGRACAO.md`.
+> **Migração concluída (backend principal)**: as fases 1–4 replicaram todo o backend em Rust com paridade validada de ponta a ponta — **277 checagens** Python ↔ Rust e **154 testes unitários** Rust (15 da biblioteca + 139 do binário). Ganhos medidos: `/api/processes` **≈175 → ≈8,6 ms** (≈20×) e RSS em repouso **53,2 → 14,6 MB** (benchmark em `rust/BENCHMARK.md`). Estado, decisões e validação em `rust/MIGRACAO.md`.
 
 ---
 
