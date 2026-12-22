@@ -1055,7 +1055,7 @@ NODE_ID=@@NODE_ID@@
 FINGERPRINT=@@FINGERPRINT@@
 ENROLL_TOKEN=@@TOKEN@@
 AGENT_SRC=@@AGENT_SRC@@
-if [ ! -x "$AGENT_SRC" ]; then
+if [ ! -f "$AGENT_SRC" ]; then
   echo "O binário enviado do Agent não foi encontrado no servidor." >&2
   exit 1
 fi
@@ -1261,6 +1261,22 @@ mod tests {
         assert!(parse_request(&json!({ "address": "[::1]", "ssh_user": "root", "password": "x" })).is_ok());
         assert!(parse_request(&json!({ "address": "host.exemplo", "ssh_user": "root", "private_key": "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----" })).is_ok());
         assert!(parse_request(&json!({ "address": "host.exemplo", "ssh_user": "root", "private_key": "nao-e-chave" })).is_err());
+    }
+
+    #[test]
+    fn script_de_instalacao_aceita_binario_temporario_0600() {
+        let ctx = ProvisionContext {
+            data_dir: PathBuf::from("/tmp/data"),
+            master_url: "https://10.0.0.5:9443".into(),
+            fingerprint: "a".repeat(64),
+            agent_binary: PathBuf::from("/tmp/agent"),
+            ssh_bin: PathBuf::from("ssh"),
+        };
+        let script =
+            build_install_script(&ctx, "nd_teste", "token", "/tmp/.cobaltdeck-agent-abc");
+        assert!(script.contains("if [ ! -f \"$AGENT_SRC\" ]; then"));
+        assert!(!script.contains("if [ ! -x \"$AGENT_SRC\" ]; then"));
+        assert!(script.contains("install -m 755 \"$AGENT_SRC\" \"$DEST/cobaltdeck-agent\""));
     }
 
     #[test]
