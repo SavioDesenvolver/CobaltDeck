@@ -19,8 +19,9 @@ use sha2::{Digest, Sha256};
 
 use crate::routes::{api_error, ok_json, require_user, SharedState};
 
-use super::model::{now_secs, InfraError, LOCAL_NODE_ID};
+use super::model::{clean_name, now_secs, InfraError, ProvisionedNodeSpec, LOCAL_NODE_ID};
 use super::protocol::{AgentSnapshot, AGENT_PROTOCOL_VERSION, ENROLLMENT_TTL_SECS};
+use super::provision::{self, ProvisionContext, SshProvisioner};
 
 const MAX_BODY_BYTES: usize = 256 * 1024;
 
@@ -33,6 +34,7 @@ fn infra_error(error: InfraError) -> Response {
         InfraError::Conflict(_) => StatusCode::CONFLICT,
         InfraError::TooMany(_) => StatusCode::TOO_MANY_REQUESTS,
         InfraError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        InfraError::Upstream(_) => StatusCode::BAD_GATEWAY,
     };
     api_error(status, error.message())
 }
@@ -143,6 +145,200 @@ pub async fn node_create(
         Ok(node) => (StatusCode::CREATED, Json(json!({ "node": node }))).into_response(),
         Err(error) => infra_error(error),
     }
+}
+
+/// Provisiona um servidor remoto por SSH: instala e conecta o Agent e, quando
+/// já existe um CobaltDeck no servidor, importa os metadados não secretos.
+/// Credenciais SSH são usadas somente nesta requisição e nunca são persistidas.
+pub async fn node_provision(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let actor = match require_admin(&state, &headers) {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
+    let value = match parse_body(&body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let request = match provision::parse_request(&value) {
+        Ok(request) => request,
+        Err(message) => return api_error(StatusCode::BAD_REQUEST, &message),
+    };
+    let master_url = match provision::resolve_master_url(&headers, state.tls) {
+        Ok(url) => url,
+        Err(message) => return api_error(StatusCode::BAD_REQUEST, &message),
+    };
+    let fingerprint = match provision::master_fingerprint() {
+        Ok(value) => value,
+        Err(message) => return api_error(StatusCode::BAD_REQUEST, &message),
+    };
+    let agent_binary = match provision::find_agent_binary() {
+        Ok(path) => path,
+        Err(message) => return api_error(StatusCode::CONFLICT, &message),
+    };
+
+    if let Some(node_id) = &request.node_id {
+        match state.infra.node_enabled(node_id) {
+            Ok(true) => {}
+            Ok(false) => {
+                return api_error(
+                    StatusCode::CONFLICT,
+                    "Habilite o servidor antes de instalar o Agent.",
+                )
+            }
+            Err(error) => return infra_error(error),
+        }
+        if state.infra.address_in_use(&request.address, Some(node_id)) {
+            return api_error(
+                StatusCode::CONFLICT,
+                "Já existe outro servidor cadastrado com este endereço.",
+            );
+        }
+    } else if state.infra.address_in_use(&request.address, None) {
+        return api_error(
+            StatusCode::CONFLICT,
+            "Já existe um servidor cadastrado com este endereço.",
+        );
+    }
+
+    let ctx = ProvisionContext {
+        data_dir: state.infra.data_dir().to_path_buf(),
+        master_url,
+        fingerprint,
+        agent_binary,
+        ssh_bin: ProvisionContext::default_ssh_bin(),
+    };
+    let session = match SshProvisioner::new(ctx, request) {
+        Ok(session) => session,
+        Err(message) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, &message),
+    };
+    let probe = match session.probe().await {
+        Ok(probe) => probe,
+        Err(message) => return api_error(StatusCode::BAD_GATEWAY, &message),
+    };
+    if let Err(message) = probe.validate_environment() {
+        return api_error(StatusCode::BAD_REQUEST, &message);
+    }
+
+    let now = now_secs();
+    let address = session.request().address.clone();
+    let ssh_user = session.request().ssh_user.clone();
+    let ssh_port = session.request().ssh_port;
+    let name = session
+        .request()
+        .name
+        .clone()
+        .or_else(|| clean_name(&probe.hostname).ok())
+        .unwrap_or_else(|| address.clone());
+    let platform = session
+        .request()
+        .platform
+        .clone()
+        .unwrap_or_else(|| "linux".into());
+    let info = probe.panel_info(&ssh_user, ssh_port, &address, now);
+    let imported = probe.imported_nodes(&address);
+    let spec = ProvisionedNodeSpec {
+        name,
+        address: address.clone(),
+        platform,
+        info,
+        imported,
+    };
+    let created = match &session.request().node_id {
+        Some(node_id) => state
+            .infra
+            .update_provisioned_node(node_id, spec, &actor),
+        None => state.infra.create_provisioned_node(spec, &actor),
+    };
+    let node = match created {
+        Ok(node) => node,
+        Err(error) => return infra_error(error),
+    };
+    let Some(node_id) = node["id"].as_str().map(str::to_string) else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "O servidor foi salvo sem identificador.",
+        );
+    };
+
+    let enrollment = match state.infra.create_enrollment(&node_id, &actor) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = state
+                .infra
+                .mark_provision_error(&node_id, &error.message(), &actor);
+            return infra_error(error);
+        }
+    };
+    let Some(token) = enrollment["enrollment"]["token"].as_str() else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Não foi possível gerar o token de enrollment.",
+        );
+    };
+    if let Err(error) = session.install_agent(&node_id, token).await {
+        let _ = state
+            .infra
+            .mark_provision_error(&node_id, &error, &actor);
+        let node_after = state
+            .infra
+            .node_json_by_id(&node_id, &state.system_info)
+            .unwrap_or(Value::Null);
+        state.infra.record_event(
+            Some(&node_id),
+            "provision.failed",
+            "error",
+            &format!("Falha ao instalar o Agent em {address}: {error}"),
+            json!({ "error": error.chars().take(200).collect::<String>() }),
+        );
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "detail": error,
+                "node_id": node_id,
+                "node": node_after,
+            })),
+        )
+            .into_response();
+    }
+    let node = match state.infra.mark_agent_installed(&node_id, &actor) {
+        Ok(node) => node,
+        Err(error) => return infra_error(error),
+    };
+    let imported_count = node["provisioning"]["imported_nodes"]
+        .as_u64()
+        .unwrap_or(0);
+    state.infra.record_event(
+        Some(&node_id),
+        "node.provisioned",
+        "info",
+        if probe.panel_found {
+            "Servidor adicionado e Agent instalado; painel existente encontrado e dados importados."
+        } else {
+            "Servidor adicionado e Agent instalado automaticamente."
+        },
+        json!({
+            "hostname": probe.hostname,
+            "panel_found": probe.panel_found,
+            "imported_nodes": imported_count,
+        }),
+    );
+    ok_json(json!({
+        "node": node,
+        "probe": {
+            "hostname": probe.hostname,
+            "os": probe.os,
+            "arch": probe.arch,
+            "panel_found": probe.panel_found,
+            "panel_path": probe.panel_path,
+            "panel_service": probe.panel_service,
+            "panel_settings": probe.panel_settings.as_ref().and_then(provision::extract_panel_settings),
+            "warnings": probe.warnings,
+        },
+    }))
 }
 
 pub async fn node_get(
@@ -811,7 +1007,7 @@ pub async fn prometheus_export(
     response
 }
 
-fn certificate_fingerprint(pem: &[u8]) -> Result<String, String> {
+pub(super) fn certificate_fingerprint(pem: &[u8]) -> Result<String, String> {
     let text = std::str::from_utf8(pem).map_err(|_| "certificado PEM inválido".to_string())?;
     let encoded: String = text
         .lines()
@@ -857,6 +1053,10 @@ pub fn router() -> Router<SharedState> {
         .route(
             "/api/v1/infrastructure/nodes",
             get(nodes_list).post(node_create),
+        )
+        .route(
+            "/api/v1/infrastructure/nodes/provision",
+            axum::routing::post(node_provision),
         )
         .route(
             "/api/v1/infrastructure/nodes/{node_id}",

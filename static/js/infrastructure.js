@@ -72,6 +72,27 @@
     return `Há ${CD().fmtUptime(age)}`;
   }
 
+  function provisioningSummary(node) {
+    const p = node.provisioning;
+    if (!p) return '';
+    const parts = [];
+    if (p.method === 'ssh') parts.push('Instalado por SSH');
+    else if (p.method === 'imported') parts.push('Importado de outro painel');
+    if (p.ssh_user) parts.push(`SSH ${p.ssh_user}${p.ssh_port ? `:${p.ssh_port}` : ''}`);
+    if (p.agent_installed) parts.push('Agent instalado');
+    if (p.panel_found) parts.push(`Painel existente${p.panel_path ? ` em ${p.panel_path}` : ''}`);
+    if (p.imported_nodes) parts.push(`${Number(p.imported_nodes)} servidor(es) importado(s)`);
+    return parts.join(' · ');
+  }
+
+  function provisioningOrigin(node) {
+    const p = node.provisioning;
+    if (!p || node.kind === 'master') return '';
+    if (p.method === 'imported') return '<span class="infra-cap">importado</span>';
+    if (p.method === 'ssh') return '<span class="infra-cap">via SSH</span>';
+    return '';
+  }
+
   function capabilities(node) {
     if (!node.capabilities?.length) return '<span class="muted">Ainda não detectadas</span>';
     return node.capabilities.map((cap) => `<span class="infra-cap">${esc(cap)}</span>`).join(' ');
@@ -135,10 +156,10 @@
   function renderDisabled(root) {
     root.innerHTML = `
       <section class="panel">
-        <h2>Data Center Mode está desativado</h2>
-        <p class="muted">O CobaltDeck continua funcionando normalmente como painel deste servidor. Nenhum Agent ou Node remoto é necessário.</p>
-        <p class="muted">Ao ativar, a área Infrastructure permite cadastrar servidores e consolidar o monitoramento. Desativar depois não apaga os cadastros.</p>
-        <div><button type="button" class="btn primary" id="infra-enable">Ativar Data Center Mode</button></div>
+        <h2>Gerenciamento de servidores está desativado</h2>
+        <p class="muted">O CobaltDeck continua funcionando normalmente como painel deste servidor. Nenhum Agent ou servidor remoto é necessário.</p>
+        <p class="muted">Ao ativar, você pode adicionar outros servidores informando apenas o acesso SSH: o painel instala o Agent e importa os dados de um CobaltDeck que já exista neles. Desativar depois não apaga os cadastros.</p>
+        <div><button type="button" class="btn primary" id="infra-enable">Ativar gerenciamento de servidores</button></div>
       </section>`;
     $('#infra-enable', root).addEventListener('click', async (event) => {
       const button = event.currentTarget;
@@ -149,7 +170,7 @@
           body: JSON.stringify({ enabled: true }),
         });
         CD().setInfrastructure(true);
-        CD().toast('Data Center Mode ativado.');
+        CD().toast('Gerenciamento de servidores ativado.');
         await reload();
       } catch (error) {
         button.disabled = false;
@@ -169,14 +190,17 @@
       .filter(([key, value]) => key !== 'console' && value)
       .map(([key]) => `<span class="infra-cap">${esc(key)}</span>`)
       .join(' ');
+    const failed = node.provisioning?.last_error
+      ? '<span class="infra-cap infra-cap-bad" title="Última tentativa de instalação falhou">falha na instalação</span>'
+      : '';
     return `<tr>
-      <td><div class="infra-node-name"><b>${esc(node.name)}</b>${version}</div><code>${id}</code></td>
+      <td><div class="infra-node-name"><b>${esc(node.name)}</b>${version}${provisioningOrigin(node)}${failed}</div><code>${id}</code></td>
       <td>${node.kind === 'master' ? '<span class="muted">Este Master</span>' : esc(node.address || '—')}</td>
       <td>${esc(node.platform || '—')}</td>
       <td>${statusBadge(node.status)}</td>
       <td><div class="infra-caps">${capabilities(node)}${connectors ? `<span class="infra-caps-sep"></span>${connectors}` : ''}</div></td>
       <td>${esc(lastContact(node))}</td>
-      <td><button type="button" class="btn ghost infra-open" data-open-node="${id}">Abrir</button></td>
+      <td><div class="infra-row-actions"><button type="button" class="btn ghost infra-open" data-open-node="${id}">Abrir</button></div></td>
     </tr>`;
   }
 
@@ -203,11 +227,11 @@
           <h2>${esc(node.name)}</h2>
           <p class="muted">${esc(node.address || 'Este Master')} · <code>${esc(node.id)}</code></p>
         </div>
-        <div class="infra-detail-status">${statusBadge(node.status)}${isLocal ? '<span class="infra-cap">Node local</span>' : ''}</div>
+        <div class="infra-detail-status">${statusBadge(node.status)}${isLocal ? '<span class="infra-cap">Servidor local (Master)</span>' : ''}</div>
       </div>
-      <nav class="infra-tabs infra-tabs-inner" aria-label="Seções do Node">
+      <nav class="infra-tabs infra-tabs-inner" aria-label="Seções do servidor">
         ${tabButton('Resumo', 'overview', activeParams.get('ntab') || 'overview', 'data-node-tab')}
-        ${tabButton('Workloads', 'workloads', activeParams.get('ntab') || 'overview', 'data-node-tab')}
+        ${tabButton('Cargas', 'workloads', activeParams.get('ntab') || 'overview', 'data-node-tab')}
         ${tabButton('Armazenamento', 'storage', activeParams.get('ntab') || 'overview', 'data-node-tab')}
         ${tabButton('Energia', 'power', activeParams.get('ntab') || 'overview', 'data-node-tab')}
         ${tabButton('Conexões', 'connections', activeParams.get('ntab') || 'overview', 'data-node-tab')}
@@ -217,13 +241,22 @@
 
   function overviewTab(node, local) {
     const isLocal = node.kind === 'master';
+    const p = node.provisioning || {};
     const agentText = isLocal
-      ? 'As métricas deste Node são coletadas pelo próprio Master. Nenhum Agent é necessário.'
+      ? 'As métricas deste servidor são coletadas pelo próprio Master. Nenhum Agent é necessário.'
       : node.agent?.last_seen
         ? `Agent ${esc(node.agent.version || 'versão não informada')}; último contato em ${esc(fmtDate(node.agent.last_seen))}.`
-        : 'Nenhum Agent conectado ainda. Gere um enrollment de uso único; o Agent fará push HTTPS ao Master, sem abrir porta de entrada no Node.';
+        : 'Nenhum Agent conectado ainda. Use “Instalar Agent automaticamente” informando o acesso SSH, ou gere um enrollment manual. O Agent faz push HTTPS ao Master, sem abrir porta de entrada no servidor.';
+    const provisioningInfo = !isLocal && node.provisioning ? `
+      <div class="infra-provision-box">
+        <h3>Instalação e dados importados</h3>
+        <p class="muted">${esc(provisioningSummary(node) || 'Sem detalhes de instalação.')}</p>
+        ${p.last_error ? `<p class="note warn">Última tentativa falhou: ${esc(p.last_error)}</p>` : ''}
+        ${p.panel_found ? `<p class="note ok-note">Painel CobaltDeck encontrado neste servidor${p.panel_path ? ` em <code>${esc(p.panel_path)}</code>` : ''}${p.panel_service ? ` (serviço ${esc(p.panel_service)})` : ''}. Os dados existentes foram preservados.</p>` : ''}
+        ${p.panel_settings ? `<p class="muted">Resumo de configurações lidas do painel existente: ${Object.entries(p.panel_settings).map(([key, value]) => `<code>${esc(key)}</code>=${esc(value)}`).join(', ')}</p>` : ''}
+      </div>` : '';
     return `
-      <div class="panel-head-row"><h3>Resumo do Node</h3>${statusBadge(node.status)}</div>
+      <div class="panel-head-row"><h3>Resumo do servidor</h3>${statusBadge(node.status)}</div>
       <dl class="infra-details">
         <div><dt>Identificador</dt><dd><code>${esc(node.id)}</code></dd></div>
         <div><dt>Endereço</dt><dd>${esc(node.address || 'Este Master')}</dd></div>
@@ -233,15 +266,17 @@
         <div><dt>Atualizado em</dt><dd>${esc(fmtDate(node.updated_at))}</dd></div>
       </dl>
       ${metricsHtml(node, local)}
+      ${provisioningInfo}
       <div><h3>Capacidades</h3><div class="infra-caps">${capabilities(node)}</div></div>
       <p class="note">${agentText}</p>
-      <p class="note">Workloads, energia e consoles aparecem somente quando o conector correspondente estiver habilitado e respondendo neste Node.</p>
+      <p class="note">Cargas, energia e consoles aparecem somente quando o conector correspondente estiver habilitado e respondendo neste servidor.</p>
       <div class="infra-actions">
-        ${can('admin') ? `<button type="button" class="btn ghost" data-edit-node="${esc(node.id)}">Editar</button>
+        ${can('admin') ? `<button type="button" class="btn ghost" data-edit-node="${esc(node.id)}">Editar cadastro</button>
         ${isLocal ? '' : `<button type="button" class="btn ghost" data-toggle-node="${esc(node.id)}">${node.enabled ? 'Desabilitar' : 'Habilitar'}</button>
-        <button type="button" class="btn infra-danger" data-delete-node="${esc(node.id)}">Remover Node</button>`}` : ''}
+        <button type="button" class="btn infra-danger" data-delete-node="${esc(node.id)}">Remover servidor</button>`}` : ''}
         ${can('admin') ? `<button type="button" class="btn ghost" data-test-node="${esc(node.id)}">Verificar contato</button>` : ''}
-        ${!isLocal && can('admin') ? `<button type="button" class="btn primary" data-enroll-node="${esc(node.id)}">${node.agent?.last_seen ? 'Renovar credencial do Agent' : 'Conectar Agent'}</button>` : ''}
+        ${!isLocal && can('admin') ? `<button type="button" class="btn primary" data-provision-node="${esc(node.id)}">${node.agent?.last_seen ? 'Reinstalar Agent automaticamente' : 'Instalar Agent automaticamente'}</button>
+        <button type="button" class="btn ghost" data-enroll-node="${esc(node.id)}">Enrollment manual</button>` : ''}
         ${isLocal && can('admin') ? `<button type="button" class="btn primary" data-edit-connections="${esc(node.id)}">Configurar conexões</button>` : ''}
       </div>`;
   }
@@ -293,7 +328,7 @@
       .join(' ');
     const remoteLibvirt = runtime === 'libvirt' && currentNodeId !== 'local';
     const actionCell = remoteLibvirt
-      ? '<span class="muted" title="O Master não abre SSH nem socket libvirt remoto. Use Proxmox via API ou o Node local.">libvirt remoto indisponível</span>'
+      ? '<span class="muted" title="O Master não abre SSH nem socket libvirt remoto. Use Proxmox via API ou o servidor local.">libvirt remoto indisponível</span>'
       : can('operator')
         ? actions
         : '<span class="muted">Somente leitura</span>';
@@ -308,13 +343,13 @@
       <td>${statusBadge(String(item.state || item.status || '').toLowerCase().includes('running') ? 'online' : 'unknown')} <span class="muted">${esc(item.state || item.status || '—')}</span></td>
       <td>${item.cpu_pct == null ? '—' : `${CD().nf1.format(item.cpu_pct)}%`}</td>
       <td>${item.mem_used == null ? '—' : `${CD().fmtBytes(item.mem_used)}${item.mem_limit ? ` / ${CD().fmtBytes(item.mem_limit)}` : ''}`}</td>
-      <td class="infra-row-actions">${actionCell} ${consoleButton}</td>
+      <td><div class="infra-row-actions">${actionCell} ${consoleButton}</div></td>
     </tr>`;
   }
 
   function connectorNotice(name, entry) {
     if (!entry) {
-      return `<p class="note">Conector <b>${esc(name)}</b> não está habilitado neste Node.</p>`;
+      return `<p class="note">Conector <b>${esc(name)}</b> não está habilitado neste servidor.</p>`;
     }
     if (entry.available === false) {
       return `<p class="note warn"><b>${esc(name)}</b> indisponível: ${esc(entry.error || 'sem detalhe informado')}</p>`;
@@ -338,9 +373,9 @@
       <div class="panel-head-row"><h3>Máquinas virtuais</h3><span class="muted">${(data.vms || []).length} encontradas</span></div>
       ${vmRows ? `<div class="infra-table-wrap"><table class="infra-table"><thead><tr><th>Nome</th><th>Tipo/imagem</th><th>Host</th><th>Estado</th><th>CPU</th><th>RAM</th><th>Ações</th></tr></thead><tbody>${vmRows}</tbody></table></div>` : '<p class="note">Nenhuma VM reportada pelos conectores habilitados.</p>'}
       <div class="panel-head-row"><h3>Containers</h3><span class="muted">${(data.containers || []).length} encontrados</span></div>
-      ${containerRows ? `<div class="infra-table-wrap"><table class="infra-table"><thead><tr><th>Nome</th><th>Tipo/imagem</th><th>Host</th><th>Estado</th><th>CPU</th><th>RAM</th><th>Ações</th></tr></thead><tbody>${containerRows}</tbody></table></div>` : '<p class="note">Nenhum container reportado. Em Nodes remotos, o Agent precisa estar instalado com acesso ao Docker local.</p>'}
+      ${containerRows ? `<div class="infra-table-wrap"><table class="infra-table"><thead><tr><th>Nome</th><th>Tipo/imagem</th><th>Host</th><th>Estado</th><th>CPU</th><th>RAM</th><th>Ações</th></tr></thead><tbody>${containerRows}</tbody></table></div>` : '<p class="note">Nenhum container reportado. Em servidores remotos, o Agent precisa estar instalado com acesso ao Docker local.</p>'}
       ${operations.length ? `<h3>Últimas operações</h3><div class="infra-events">${operations.map((item) => `<div class="infra-event"><span>${item.ok ? '✓' : '✕'}</span><div><b>${esc(item.id)}</b><p>${esc(item.detail || '')}</p><small>${esc(fmtDate(item.finished_at))}</small></div></div>`).join('')}</div>` : ''}
-      <p class="note">Ações são executadas pelo Master quando o conector é local. Em Nodes remotos, a operação entra numa fila tipada entregue no próximo contato do Agent; o resultado aparece acima. Nenhuma porta Docker, SSH ou VNC é exposta.</p>`;
+      <p class="note">Ações são executadas pelo Master quando o conector é local. Em servidores remotos, a operação entra numa fila tipada entregue no próximo contato do Agent; o resultado aparece acima. Nenhuma porta Docker, SSH ou VNC é exposta.</p>`;
   }
 
   function storageTab(data) {
@@ -383,9 +418,9 @@
         <div><span>Método</span><b>${esc(data.method || 'none')}</b></div>
       </div>
       <p class="note">${esc(data.detail || '')}</p>
-      <p class="muted">O estado de energia é sempre exibido separado do estado de rede/OS. Um Node pode estar ligado e sem Agent, ou desligado e ainda respondendo ao BMC.</p>
+      <p class="muted">O estado de energia é sempre exibido separado do estado de rede/OS. Um servidor pode estar ligado e sem Agent, ou desligado e ainda respondendo ao BMC.</p>
       ${wol.enabled ? `<p class="note">Wake-on-LAN: MAC <code>${esc(wol.mac || '—')}</code>, broadcast <code>${esc(wol.broadcast || '—')}</code>${wol.configured ? ' · senha SecureOn configurada' : ''}.</p>` : ''}
-      <div class="infra-actions">${actions || '<span class="muted">Nenhuma ação de energia disponível para este Node ou para o seu papel.</span>'}</div>
+      <div class="infra-actions">${actions || '<span class="muted">Nenhuma ação de energia disponível para este servidor ou para o seu papel.</span>'}</div>
       <p class="note">Ações destrutivas exigem confirmação explícita. O envio de Wake-on-LAN não garante que o servidor ligue: depende de BIOS, NIC e configuração de rede.</p>`;
   }
 
@@ -457,7 +492,7 @@
         ${events.length ? `<div class="infra-events">${events.map((event) => `<div class="infra-event">
           <div>${severityBadge(event.severity)}</div>
           <div><div class="infra-event-head"><b>${esc(event.message || event.kind)}</b><small>${esc(fmtDate(event.at))}</small></div>
-          <p class="muted">${esc(event.kind)}${event.node_id ? ` · Node <code>${esc(event.node_id)}</code>` : ''}</p></div>
+          <p class="muted">${esc(event.kind)}${event.node_id ? ` · Servidor <code>${esc(event.node_id)}</code>` : ''}</p></div>
         </div>`).join('')}</div>` : '<p class="note">Nenhum evento dentro da janela de retenção.</p>'}`;
     } catch (error) {
       if (document.contains(container)) container.innerHTML = `<div class="note warn">${esc(error.message)}</div>`;
@@ -560,12 +595,12 @@
       <td>${esc(interval)}</td>
       <td>${esc(last)}</td>
       <td>${job.enabled ? '<span class="infra-status ok"><i></i>Ativa</span>' : '<span class="infra-status unknown"><i></i>Inativa</span>'}</td>
-      <td class="infra-row-actions">
+      <td><div class="infra-row-actions">
         ${can('operator') ? `<button type="button" class="btn ghost infra-mini" data-export-run="${esc(job.id)}">Executar</button>` : ''}
         ${can('admin') ? `<button type="button" class="btn ghost infra-mini" data-export-edit="${esc(job.id)}">Editar</button>
         <button type="button" class="btn ghost infra-mini" data-export-toggle="${esc(job.id)}">${job.enabled ? 'Desativar' : 'Ativar'}</button>
         <button type="button" class="btn infra-danger infra-mini" data-export-delete="${esc(job.id)}">Remover</button>` : ''}
-      </td>
+      </div></td>
     </tr>`;
   }
 
@@ -597,8 +632,8 @@
           <option value="21600" ${Number(job?.interval_secs) === 21600 ? 'selected' : ''}>6 horas</option>
           <option value="86400" ${Number(job?.interval_secs) === 86400 ? 'selected' : ''}>24 horas</option>
         </select></label>
-        <fieldset class="infra-fieldset"><legend>Nodes</legend>
-          <p class="muted">Sem seleção, todos os Nodes entram na exportação.</p>
+        <fieldset class="infra-fieldset"><legend>Servidores</legend>
+          <p class="muted">Sem seleção, todos os servidores entram na exportação.</p>
           ${nodes.map((node) => `<label class="toggle-row"><input type="checkbox" name="nodes" value="${esc(node.id)}" ${job?.nodes?.includes(node.id) ? 'checked' : ''}><span>${esc(node.name)} <code>${esc(node.id)}</code></span></label>`).join('')}
         </fieldset>
         <label class="toggle-row"><input type="checkbox" name="enabled" ${job?.enabled === false ? '' : 'checked'}><span>Regra ativa</span></label>
@@ -715,22 +750,152 @@
   }
 
   // ---------------------------------------------------------------------
-  // Formulários de Node e conexões
+  // Formulários de servidor, provisionamento e conexões
   // ---------------------------------------------------------------------
+
+  function openProvisionResult(result, wasExisting) {
+    const node = result.node || {};
+    const probe = result.probe || {};
+    const p = node.provisioning || {};
+    const importedCount = Number(p.imported_nodes || 0);
+    const warnings = probe.warnings || [];
+    const settings = probe.panel_settings;
+    const body = CD().openModal({
+      title: wasExisting ? 'Agent instalado' : 'Servidor adicionado',
+      subtitle: 'O Agent foi instalado e conectado ao Master.',
+      wide: true,
+      html: `<div class="infra-provision-result">
+        <p class="note ok-note"><b>${esc(node.name || probe.hostname || 'Servidor')}</b>${node.address ? ` (${esc(node.address)})` : ''} está cadastrado e com o Agent ativo.</p>
+        <dl class="infra-details">
+          <div><dt>Hostname remoto</dt><dd>${esc(probe.hostname || '—')}</dd></div>
+          <div><dt>Sistema</dt><dd>${esc([probe.os, probe.arch].filter(Boolean).join(' · ') || '—')}</dd></div>
+          <div><dt>Agent</dt><dd>Instalado e ativo</dd></div>
+        </dl>
+        ${probe.panel_found
+          ? `<p class="note ok-note">Painel CobaltDeck encontrado${probe.panel_path ? ` em <code>${esc(probe.panel_path)}</code>` : ''}${probe.panel_service ? ` (serviço ${esc(probe.panel_service)})` : ''}. Os dados existentes foram preservados.</p>
+             <p class="muted">${importedCount ? `${importedCount} servidor(es) importado(s) para esta lista.` : 'Nenhum servidor novo para importar (os existentes já estavam cadastrados ou eram este host).'}</p>
+             ${settings ? `<p class="muted">Configurações lidas do painel existente: ${Object.entries(settings).map(([key, value]) => `<code>${esc(key)}</code>=${esc(value)}`).join(', ')}</p>` : ''}`
+          : '<p class="muted">Nenhum painel CobaltDeck existente foi encontrado nesse servidor.</p>'}
+        ${warnings.length ? `<div class="note warn">${warnings.map((warning) => `<div>${esc(warning)}</div>`).join('')}</div>` : ''}
+        <div class="infra-modal-actions">
+          <button type="button" class="btn ghost" data-close>Concluir</button>
+          <button type="button" class="btn primary" id="infra-provision-open">Abrir servidor</button>
+        </div>
+      </div>`,
+    });
+    $('#infra-provision-open', body).addEventListener('click', () => {
+      CD().closeModal();
+      go({ node: node.id, tab: 'nodes' });
+    });
+  }
+
+  function openProvisionForm(node) {
+    const editing = Boolean(node);
+    const body = CD().openModal({
+      title: editing ? `Instalar Agent em ${node.name}` : 'Adicionar servidor',
+      subtitle: editing
+        ? 'Informe o acesso SSH. As credenciais são usadas somente nesta operação e não são salvas.'
+        : 'Informe o acesso SSH do servidor. O CobaltDeck instala e configura o Agent automaticamente e, se já existir um painel nesse servidor, importa os dados sem sobrescrever nada.',
+      wide: true,
+      html: `<form id="infra-provision-form" class="infra-form">
+        <div class="infra-form-grid">
+          <label class="field">Nome (opcional)<input type="text" name="name" maxlength="64" value="${esc(node?.name || '')}" placeholder="Servidor do rack 02"></label>
+          <label class="field">Hostname ou IP<input type="text" name="address" maxlength="255" required value="${esc(node?.address || '')}" placeholder="10.0.0.20" spellcheck="false" autocomplete="off"></label>
+          <label class="field">Porta SSH<input type="number" name="ssh_port" min="1" max="65535" value="22" required></label>
+          <label class="field">Usuário SSH<input type="text" name="ssh_user" maxlength="32" required value="root" placeholder="root" spellcheck="false" autocomplete="username"></label>
+        </div>
+        <label class="field">Autenticação<select name="auth_mode">
+          <option value="password">Senha SSH</option>
+          <option value="key">Chave privada SSH</option>
+        </select></label>
+        <label class="field" data-auth-password>Senha SSH<input type="password" name="password" autocomplete="current-password"></label>
+        <div data-auth-key hidden>
+          <label class="field">Chave privada SSH<textarea name="private_key" rows="5" spellcheck="false" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea></label>
+          <label class="field">Senha da chave (opcional)<input type="password" name="key_passphrase" autocomplete="new-password"></label>
+        </div>
+        <label class="field">Senha sudo (opcional)<input type="password" name="sudo_password" autocomplete="new-password"><span class="muted">Deixe em branco se o usuário for root ou tiver sudo sem senha.</span></label>
+        <details class="infra-advanced"><summary>Opções avançadas</summary>
+          <label class="field">Plataforma<input type="text" name="platform" maxlength="32" value="${esc(node?.platform || 'linux')}" placeholder="linux" spellcheck="false"></label>
+        </details>
+        <p class="note">O CobaltDeck usa OpenSSH para instalar o Agent e conectar o servidor ao Master. A senha/chave não é salva. O Agent recebe um enrollment de uso único e guarda o token permanente cifrado no próprio servidor.</p>
+        <p class="form-error" id="infra-provision-error" role="alert"></p>
+        <p class="note infra-provision-progress" id="infra-provision-progress" hidden>Conectando por SSH, verificando o servidor e instalando o Agent… isso pode levar alguns minutos.</p>
+        <div class="infra-modal-actions">
+          ${editing ? '' : '<button type="button" class="btn ghost" id="infra-provision-manual">Cadastro manual</button>'}
+          <button type="button" class="btn ghost" id="infra-provision-cancel">Cancelar</button>
+          <button type="submit" class="btn primary">${editing ? 'Instalar Agent' : 'Adicionar e instalar Agent'}</button>
+        </div>
+      </form>`,
+    });
+    const form = $('#infra-provision-form', body);
+    const auth = form.elements.auth_mode;
+    const syncAuth = () => {
+      const useKey = auth.value === 'key';
+      $('[data-auth-password]', form).hidden = useKey;
+      $('[data-auth-key]', form).hidden = !useKey;
+      form.elements.password.required = !useKey;
+      form.elements.private_key.required = useKey;
+    };
+    auth.addEventListener('change', syncAuth);
+    syncAuth();
+    $('#infra-provision-cancel', body).addEventListener('click', () => CD().closeModal());
+    const manual = $('#infra-provision-manual', body);
+    if (manual) manual.addEventListener('click', () => openNodeForm(null));
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const submit = $('button[type=submit]', form);
+      const error = $('#infra-provision-error', form);
+      const progress = $('#infra-provision-progress', form);
+      submit.disabled = true;
+      error.textContent = '';
+      progress.hidden = false;
+      const value = (name) => (form.elements[name]?.value || '').trim();
+      const payload = {
+        address: value('address'),
+        ssh_port: Number(value('ssh_port') || 22),
+        ssh_user: value('ssh_user'),
+        sudo_password: form.elements.sudo_password?.value || '',
+        name: value('name'),
+        platform: value('platform'),
+      };
+      if (editing) payload.node_id = node.id;
+      if (auth.value === 'key') {
+        payload.private_key = form.elements.private_key?.value || '';
+        payload.key_passphrase = form.elements.key_passphrase?.value || '';
+      } else {
+        payload.password = form.elements.password?.value || '';
+      }
+      try {
+        const result = await api('/api/v1/infrastructure/nodes/provision', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        CD().closeModal();
+        await reload();
+        openProvisionResult(result, editing);
+      } catch (exception) {
+        error.textContent = exception.message;
+        progress.hidden = true;
+        submit.disabled = false;
+      }
+    });
+  }
 
   function openNodeForm(node) {
     const editing = Boolean(node);
     const body = CD().openModal({
-      title: editing ? `Editar ${node.name}` : 'Adicionar Node',
-      subtitle: 'Cadastro de infraestrutura; nenhuma conexão é aberta nesta etapa.',
+      title: editing ? `Editar ${node.name}` : 'Cadastro manual de servidor',
+      subtitle: editing
+        ? 'Altera apenas os dados do cadastro; conexões e Agent são preservados.'
+        : 'Cadastro manual sem instalar o Agent. Para configurar tudo automaticamente, use “Adicionar servidor”.',
       html: `<form id="infra-node-form" class="infra-form">
         <label class="field">Nome amigável<input type="text" name="name" maxlength="64" required value="${esc(node?.name || '')}" placeholder="Servidor do rack 02"></label>
         <label class="field">Hostname ou IP<input type="text" name="address" maxlength="255" required value="${esc(node?.address || '')}" placeholder="10.0.0.20" spellcheck="false"></label>
         <label class="field">Plataforma<input type="text" name="platform" maxlength="32" value="${esc(node?.platform || 'linux')}" placeholder="linux" spellcheck="false"></label>
-        <label class="toggle-row"><input type="checkbox" name="enabled" ${node?.enabled === false ? '' : 'checked'}><span>Node habilitado para monitoramento</span></label>
+        <label class="toggle-row"><input type="checkbox" name="enabled" ${node?.enabled === false ? '' : 'checked'}><span>Servidor habilitado para monitoramento</span></label>
         <p class="muted">Sem Agent, o estado fica “Desconhecido”. Nenhuma métrica ou capacidade será inventada.</p>
         <p class="form-error" id="infra-node-error" role="alert"></p>
-        <div class="infra-modal-actions"><button type="button" class="btn ghost" id="infra-node-cancel">Cancelar</button><button type="submit" class="btn primary">${editing ? 'Salvar Node' : 'Adicionar Node'}</button></div>
+        <div class="infra-modal-actions"><button type="button" class="btn ghost" id="infra-node-cancel">Cancelar</button><button type="submit" class="btn primary">${editing ? 'Salvar cadastro' : 'Cadastrar manualmente'}</button></div>
       </form>`,
     });
     $('#infra-node-cancel', body).addEventListener('click', () => CD().closeModal());
@@ -753,7 +918,7 @@
           body: JSON.stringify(payload),
         });
         CD().closeModal();
-        CD().toast(editing ? 'Node atualizado.' : 'Node cadastrado. O próximo passo será conectar o Agent.');
+        CD().toast(editing ? 'Servidor atualizado.' : 'Servidor cadastrado. Use “Instalar Agent automaticamente” para conectá-lo.');
         await reload();
       } catch (exception) {
         error.textContent = exception.message;
@@ -779,27 +944,35 @@
       subtitle: 'Segredos são cifrados no Master e nunca retornam pela API.',
       wide: true,
       html: `<form id="infra-conn-form" class="infra-form">
-        <fieldset class="infra-fieldset"><legend>Docker</legend>
+        <p class="note">Abra apenas os conectores que existem neste servidor. Todos são opcionais; segredos são cifrados no Master e nunca retornam pela API.</p>
+        <details class="infra-fieldset infra-conn-details" ${docker.enabled ? 'open' : ''}><summary>Docker <span class="infra-cap">${docker.enabled ? 'Habilitado' : 'Desabilitado'}</span></summary>
+          <div class="infra-conn-fields">
           <label class="toggle-row"><input type="checkbox" name="docker_enabled" ${docker.enabled ? 'checked' : ''}><span>Habilitar Docker Engine API</span></label>
           <label class="field">Socket Unix<input type="text" name="docker_socket" maxlength="512" value="${esc(docker.socket || '/var/run/docker.sock')}" spellcheck="false"></label>
-          <p class="muted">O socket permanece local. Em Node remoto, o Agent usa o socket configurado nele por <code>PANEL_AGENT_DOCKER_SOCKET</code>; este campo é informativo.</p>
-        </fieldset>
-        <fieldset class="infra-fieldset"><legend>Proxmox VE</legend>
+          <p class="muted">O socket permanece local. Em servidor remoto, o Agent usa o socket configurado nele por <code>PANEL_AGENT_DOCKER_SOCKET</code>; este campo é informativo.</p>
+          </div>
+        </details>
+        <details class="infra-fieldset infra-conn-details" ${proxmox.enabled ? 'open' : ''}><summary>Proxmox VE <span class="infra-cap">${proxmox.enabled ? 'Habilitado' : 'Desabilitado'}</span></summary>
+          <div class="infra-conn-fields">
           <label class="toggle-row"><input type="checkbox" name="proxmox_enabled" ${proxmox.enabled ? 'checked' : ''}><span>Habilitar Proxmox VE</span></label>
           <label class="field">URL HTTPS<input type="url" name="proxmox_url" maxlength="2048" value="${esc(proxmox.url || '')}" placeholder="https://pve.exemplo:8006" spellcheck="false"></label>
           <label class="field">Token ID<input type="text" name="proxmox_token_id" maxlength="256" value="${esc(proxmox.token_id || '')}" placeholder="user@pve!token" spellcheck="false"></label>
           <label class="field">Token secret<input type="password" name="proxmox_token_secret" autocomplete="new-password" placeholder="${secretPlaceholder(proxmox.configured)}"></label>
           <label class="toggle-row"><input type="checkbox" name="proxmox_clear"><span>Remover token configurado</span></label>
           <label class="field">CA PEM (opcional)<textarea name="proxmox_ca_cert" rows="3" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----">${esc(proxmox.ca_cert || '')}</textarea></label>
-        </fieldset>
-        <fieldset class="infra-fieldset"><legend>libvirt</legend>
+          </div>
+        </details>
+        <details class="infra-fieldset infra-conn-details" ${libvirt.enabled ? 'open' : ''}><summary>libvirt <span class="infra-cap">${libvirt.enabled ? 'Habilitado' : 'Desabilitado'}</span></summary>
+          <div class="infra-conn-fields">
           <label class="toggle-row"><input type="checkbox" name="libvirt_enabled" ${libvirt.enabled ? 'checked' : ''}><span>Habilitar libvirt local</span></label>
           <label class="field">URI<select name="libvirt_uri">
             ${['qemu:///system', 'qemu:///session', 'lxc:///', 'xen:///'].map((uri) => `<option value="${uri}" ${(libvirt.uri || 'qemu:///system') === uri ? 'selected' : ''}>${uri}</option>`).join('')}
           </select></label>
-          <p class="muted">libvirt remoto não é executado nesta versão. Use Proxmox via API ou configure libvirt apenas no Node local.</p>
-        </fieldset>
-        <fieldset class="infra-fieldset"><legend>IPMI</legend>
+          <p class="muted">libvirt remoto não é executado nesta versão. Use Proxmox via API ou configure libvirt apenas no servidor local.</p>
+          </div>
+        </details>
+        <details class="infra-fieldset infra-conn-details" ${ipmi.enabled ? 'open' : ''}><summary>IPMI <span class="infra-cap">${ipmi.enabled ? 'Habilitado' : 'Desabilitado'}</span></summary>
+          <div class="infra-conn-fields">
           <label class="toggle-row"><input type="checkbox" name="ipmi_enabled" ${ipmi.enabled ? 'checked' : ''}><span>Habilitar IPMI (ipmitool)</span></label>
           <label class="field">Host<input type="text" name="ipmi_host" maxlength="255" value="${esc(ipmi.host || '')}" placeholder="10.0.0.10" spellcheck="false"></label>
           <label class="field">Usuário<input type="text" name="ipmi_username" maxlength="128" value="${esc(ipmi.username || '')}" autocomplete="off"></label>
@@ -809,23 +982,28 @@
             <option value="lanplus" ${(ipmi.interface || 'lanplus') === 'lanplus' ? 'selected' : ''}>lanplus</option>
             <option value="lan" ${ipmi.interface === 'lan' ? 'selected' : ''}>lan</option>
           </select></label>
-        </fieldset>
-        <fieldset class="infra-fieldset"><legend>Redfish</legend>
+          </div>
+        </details>
+        <details class="infra-fieldset infra-conn-details" ${redfish.enabled ? 'open' : ''}><summary>Redfish <span class="infra-cap">${redfish.enabled ? 'Habilitado' : 'Desabilitado'}</span></summary>
+          <div class="infra-conn-fields">
           <label class="toggle-row"><input type="checkbox" name="redfish_enabled" ${redfish.enabled ? 'checked' : ''}><span>Habilitar Redfish</span></label>
           <label class="field">URL HTTPS<input type="url" name="redfish_url" maxlength="2048" value="${esc(redfish.url || '')}" placeholder="https://bmc.exemplo" spellcheck="false"></label>
           <label class="field">Usuário<input type="text" name="redfish_username" maxlength="128" value="${esc(redfish.username || '')}" autocomplete="off"></label>
           <label class="field">Senha<input type="password" name="redfish_password" autocomplete="new-password" placeholder="${secretPlaceholder(redfish.configured)}"></label>
           <label class="toggle-row"><input type="checkbox" name="redfish_clear"><span>Remover senha configurada</span></label>
           <label class="field">CA PEM (opcional)<textarea name="redfish_ca_cert" rows="3" spellcheck="false">${esc(redfish.ca_cert || '')}</textarea></label>
-        </fieldset>
-        <fieldset class="infra-fieldset"><legend>Wake-on-LAN</legend>
+          </div>
+        </details>
+        <details class="infra-fieldset infra-conn-details" ${wol.enabled ? 'open' : ''}><summary>Wake-on-LAN <span class="infra-cap">${wol.enabled ? 'Habilitado' : 'Desabilitado'}</span></summary>
+          <div class="infra-conn-fields">
           <label class="toggle-row"><input type="checkbox" name="wol_enabled" ${wol.enabled ? 'checked' : ''}><span>Habilitar Wake-on-LAN</span></label>
           <label class="field">MAC<input type="text" name="wol_mac" maxlength="32" value="${esc(wol.mac || '')}" placeholder="AA:BB:CC:DD:EE:FF" spellcheck="false"></label>
           <label class="field">Broadcast<input type="text" name="wol_broadcast" maxlength="32" value="${esc(wol.broadcast || '255.255.255.255')}" spellcheck="false"></label>
           <label class="toggle-row"><input type="checkbox" name="wol_secure_on" ${wol.secure_on === false ? '' : 'checked'}><span>Usar senha SecureOn</span></label>
           <label class="field">Senha SecureOn (4 ou 6 bytes)<input type="password" name="wol_secure_password" autocomplete="new-password" placeholder="${secretPlaceholder(wol.configured)}"></label>
           <label class="toggle-row"><input type="checkbox" name="wol_clear"><span>Remover senha SecureOn</span></label>
-        </fieldset>
+          </div>
+        </details>
         <p class="form-error" id="infra-conn-error" role="alert"></p>
         <div class="infra-modal-actions"><button type="button" class="btn ghost" id="infra-conn-cancel">Cancelar</button><button type="submit" class="btn primary">Salvar conexões</button></div>
       </form>`,
@@ -903,8 +1081,8 @@
       const fingerprint = master.certificate_sha256;
       const command = `read -rsp 'Enrollment: ' PANEL_AGENT_ENROLL_TOKEN; echo\nexport PANEL_AGENT_ENROLL_TOKEN\nsudo --preserve-env=PANEL_AGENT_ENROLL_TOKEN bash deploy/install-agent.sh --master '${location.origin}' --node-id '${node.id}'${fingerprint ? ` --fingerprint '${fingerprint}'` : ''}\nunset PANEL_AGENT_ENROLL_TOKEN`;
       CD().openModal({
-        title: `Conectar Agent a ${node.name}`,
-        subtitle: 'O token é exibido uma única vez. Não o envie por chat nem o grave em logs.',
+        title: `Enrollment manual de ${node.name}`,
+        subtitle: 'Alternativa manual. O token é exibido uma única vez; não o envie por chat nem o grave em logs.',
         wide: true,
         html: `<div class="infra-enrollment">
           <p class="note warn">Enrollment de uso único, válido até ${esc(fmtDate(item.expires_at))}. Ao conectar, ele deixa de funcionar.</p>
@@ -912,7 +1090,7 @@
           ${fingerprint ? `<label class="field">Fingerprint SHA-256 do Master<input type="text" readonly value="${esc(fingerprint)}" onclick="this.select()" spellcheck="false"></label>` : '<p class="note warn">O Master não expõe um certificado TLS direto. Valide o certificado do proxy HTTPS antes de instalar o Agent.</p>'}
           <p>Com o repositório no servidor que será monitorado, execute:</p>
           <pre class="infra-install-command">${esc(command)}</pre>
-          <p class="muted">O instalador valida o certificado, cria um usuário de serviço sem privilégios, faz o primeiro push e ativa o systemd. O token permanente fica cifrado no Node; no Master fica apenas o hash.</p>
+          <p class="muted">O instalador valida o certificado, cria um usuário de serviço sem privilégios, faz o primeiro push e ativa o systemd. O token permanente fica cifrado no servidor; no Master fica apenas o hash.</p>
           <div class="infra-modal-actions"><button type="button" class="btn primary" data-close>Concluir</button></div>
         </div>`,
       });
@@ -930,7 +1108,7 @@
     if (destructive) {
       const confirmed = await confirmDialog({
         title: `Confirmar ${action}`,
-        message: `A ação "${action}" será enviada para ${target.workload_id} (${target.runtime}). Em Node remoto, ela será executada pelo Agent no próximo contato.`,
+        message: `A ação "${action}" será enviada para ${target.workload_id} (${target.runtime}). Em servidor remoto, ela será executada pelo Agent no próximo contato.`,
         confirmLabel: `Executar ${action}`,
         danger: action === 'destroy' || action === 'stop',
       });
@@ -958,7 +1136,7 @@
     if (destructive) {
       const confirmed = await confirmDialog({
         title: `Confirmar ${action}`,
-        message: `A ação de energia "${action}" será enviada ao Node. Isso pode desligar o servidor imediatamente.`,
+        message: `A ação de energia "${action}" será enviada ao servidor. Isso pode desligar o servidor imediatamente.`,
         confirmLabel: `Executar ${action}`,
         danger: true,
       });
@@ -1023,16 +1201,16 @@
     const cpu = local.cpu_pct == null ? '—' : `${CD().nf1.format(local.cpu_pct)}%`;
     const ram = local.ram_used == null ? '—' : `${CD().fmtBytes(local.ram_used)} de ${CD().fmtBytes(local.ram_total)}`;
     container.innerHTML = `
-      <section class="infra-stats" aria-label="Resumo da infraestrutura">
-        <div class="infra-stat"><span>Nodes cadastrados</span><b>${Number(counts.total || 0)}</b><small>${Number(counts.online || 0)} online · ${Number(counts.offline || 0)} offline</small></div>
-        <div class="infra-stat"><span>Estados pendentes</span><b>${Number(counts.unknown || 0) + Number(counts.degraded || 0)}</b><small>${Number(counts.unknown || 0)} desconhecidos · ${Number(counts.degraded || 0)} com dados antigos</small></div>
-        <div class="infra-stat"><span>CPU do Master</span><b>${cpu}</b><small>Valor deste host, não uma soma entre Nodes</small></div>
-        <div class="infra-stat"><span>RAM do Master</span><b class="infra-stat-small">${ram}</b><small>${local.ram_pct == null ? 'Sem amostra' : `${CD().nf1.format(local.ram_pct)}% utilizada`}</small></div>
+      <section class="infra-stats" aria-label="Resumo dos servidores">
+        <div class="infra-stat"><span>Servidores cadastrados</span><b>${Number(counts.total || 0)}</b><small>${Number(counts.online || 0)} online · ${Number(counts.offline || 0)} offline</small></div>
+        <div class="infra-stat"><span>Precisam de atenção</span><b>${Number(counts.unknown || 0) + Number(counts.degraded || 0)}</b><small>${Number(counts.unknown || 0)} desconhecidos · ${Number(counts.degraded || 0)} com dados antigos</small></div>
+        <div class="infra-stat"><span>CPU deste servidor</span><b>${cpu}</b><small>Valor do Master, não uma soma entre servidores</small></div>
+        <div class="infra-stat"><span>RAM deste servidor</span><b class="infra-stat-small">${ram}</b><small>${local.ram_pct == null ? 'Sem amostra' : `${CD().nf1.format(local.ram_pct)}% utilizada`}</small></div>
       </section>
       <p class="note infra-aggregation">${esc(overview.aggregate?.method || 'Percentuais não são somados entre hosts.')}</p>
       <section class="panel infra-panel">
-        <div class="panel-head-row"><h2>Nodes</h2><span class="muted">${nodes.length} no total</span></div>
-        <div class="infra-table-wrap"><table class="infra-table"><thead><tr><th>Nome / ID</th><th>Endereço</th><th>Plataforma</th><th>Estado</th><th>Capacidades</th><th>Último contato</th><th></th></tr></thead><tbody>${nodes.map(nodeRow).join('')}</tbody></table></div>
+        <div class="panel-head-row"><h2>Servidores</h2><span class="muted">${nodes.length} no total</span></div>
+        <div class="infra-table-wrap"><table class="infra-table"><thead><tr><th>Servidor / ID</th><th>Endereço</th><th>Plataforma</th><th>Estado</th><th>Recursos</th><th>Último contato</th><th></th></tr></thead><tbody>${nodes.map(nodeRow).join('')}</tbody></table></div>
       </section>
       <section class="panel infra-panel" id="infra-detail" hidden></section>`;
 
@@ -1050,6 +1228,12 @@
       const nodeTab = event.target.closest('[data-node-tab]');
       if (nodeTab) {
         go({ node: currentNodeId, ntab: nodeTab.dataset.nodeTab, tab: 'nodes' });
+        return;
+      }
+      const provision = event.target.closest('[data-provision-node]');
+      if (provision) {
+        const node = cache.nodes.find((item) => item.id === provision.dataset.provisionNode);
+        if (node && node.kind !== 'master') openProvisionForm(node);
         return;
       }
       const enroll = event.target.closest('[data-enroll-node]');
@@ -1097,7 +1281,7 @@
             method: 'PATCH',
             body: JSON.stringify({ enabled: !node.enabled }),
           });
-          CD().toast(node.enabled ? 'Node desabilitado; o cadastro foi preservado.' : 'Node habilitado.');
+          CD().toast(node.enabled ? 'Servidor desabilitado; o cadastro foi preservado.' : 'Servidor habilitado.');
           await reload();
         } catch (error) {
           toggleNode.disabled = false;
@@ -1111,14 +1295,14 @@
         if (!node || node.kind === 'master') return;
         const confirmed = await confirmDialog({
           title: `Remover ${node.name}`,
-          message: 'Remove apenas o cadastro e revoga enrollments deste Node. Eventos e histórico de auditoria são preservados. Esta ação não desliga o servidor.',
-          confirmLabel: 'Remover Node',
+          message: 'Remove apenas o cadastro e revoga enrollments deste servidor. Eventos e histórico de auditoria são preservados. Esta ação não desliga o servidor.',
+          confirmLabel: 'Remover servidor',
           danger: true,
         });
         if (!confirmed) return;
         try {
           await api(`/api/v1/infrastructure/nodes/${encodeURIComponent(node.id)}`, { method: 'DELETE' });
-          CD().toast('Node removido; o histórico foi preservado.');
+          CD().toast('Servidor removido; o histórico foi preservado.');
           go({ tab: 'nodes' });
         } catch (error) {
           CD().toast(error.message, true);
@@ -1164,7 +1348,7 @@
         : selected;
       detail.hidden = false;
       if (!selected) {
-        detail.innerHTML = `<div class="panel-head-row"><h2>Node não encontrado</h2></div><p class="note warn">O cadastro pode ter sido removido.</p><button type="button" class="btn ghost" data-close-detail>Voltar à lista</button>`;
+        detail.innerHTML = `<div class="panel-head-row"><h2>Servidor não encontrado</h2></div><p class="note warn">O cadastro pode ter sido removido.</p><button type="button" class="btn ghost" data-close-detail>Voltar à lista</button>`;
       } else {
         detail.innerHTML = nodeHeader(withMetrics);
         const tab = params.get('ntab') || 'overview';
@@ -1183,7 +1367,7 @@
       config = await api('/api/v1/infrastructure/config');
     } catch (error) {
       if (!document.contains(root)) return;
-      root.innerHTML = `<section class="panel"><h2>Infraestrutura indisponível</h2><p class="note warn">${esc(error.message)}</p><p class="muted">Esta seção requer o backend Rust com Data Center Mode. O modo single-server não foi alterado.</p></section>`;
+      root.innerHTML = `<section class="panel"><h2>Servidores indisponível</h2><p class="note warn">${esc(error.message)}</p><p class="muted">Esta seção requer o backend Rust com o gerenciamento de servidores. O modo single-server não foi alterado.</p></section>`;
       return;
     }
     if (!document.contains(root)) return;
@@ -1214,17 +1398,17 @@
       <div class="infra-page">
         <div class="infra-toolbar">
           <div>
-            <h2 class="infra-title">Infraestrutura</h2>
-            <p class="muted">Visão centralizada dos servidores. O Node local é monitorado pelo Master, sem Agent.</p>
+            <h2 class="infra-title">Servidores</h2>
+            <p class="muted">Visão centralizada dos servidores. O servidor local (Master) é monitorado sem Agent.</p>
           </div>
           <div class="infra-actions">
             <span class="infra-cap" title="Papel efetivo do usuário">${esc(config.access?.user || '')} · ${esc(currentRole)}</span>
             <button type="button" class="btn ghost" id="infra-refresh">Atualizar</button>
-            ${can('admin') ? '<button type="button" class="btn primary" id="infra-add">Adicionar Node</button>' : ''}
+            ${can('admin') ? '<button type="button" class="btn primary" id="infra-add">Adicionar servidor</button>' : ''}
           </div>
         </div>
         <nav class="infra-tabs" aria-label="Seções de infraestrutura">
-          ${tabButton('Nodes', 'nodes', tab)}
+          ${tabButton('Servidores', 'nodes', tab)}
           ${tabButton('Eventos', 'events', tab)}
           ${tabButton('Exportação', 'export', tab)}
           ${can('admin') ? tabButton('Acesso', 'access', tab) : ''}
@@ -1234,7 +1418,7 @@
     const main = $('#infra-main', root);
     $('#infra-refresh', root).addEventListener('click', () => reload());
     const add = $('#infra-add', root);
-    if (add) add.addEventListener('click', () => openNodeForm(null));
+    if (add) add.addEventListener('click', () => openProvisionForm(null));
     $$('[data-main-tab]', root).forEach((button) => {
       button.addEventListener('click', () => go({ tab: button.dataset.mainTab }));
     });
@@ -1266,12 +1450,12 @@
     const canManage = (ROLE_RANK[config.access?.role] || 1) >= ROLE_RANK.admin;
     section.hidden = false;
     section.innerHTML = `
-      <div class="panel-head-row"><h2>Data Center Mode</h2><span class="infra-optional">Opcional</span></div>
-      <p class="muted">Gerenciamento centralizado de vários servidores e cargas de infraestrutura.</p>
-      <label class="toggle-row"><input type="checkbox" id="s-infra-enabled" ${canManage ? '' : 'disabled'}><span>Gerenciamento centralizado de vários servidores</span></label>
-      ${canManage ? '' : '<p class="muted">Somente administradores podem alterar o modo. A seção Infraestrutura continua disponível conforme o seu papel.</p>'}
-      <p class="muted">Ao desativar, a seção Infrastructure é ocultada. Nodes, configurações, credenciais e históricos são preservados; nenhum servidor remoto é desligado ou alterado.</p>
-      <div><a class="btn ghost" href="#/infrastructure" id="s-infra-open" ${enabled ? '' : 'hidden'}>Abrir Infrastructure</a></div>`;
+      <div class="panel-head-row"><h2>Gerenciamento de servidores</h2><span class="infra-optional">Opcional · Data Center Mode</span></div>
+      <p class="muted">Adicione outros servidores informando o acesso SSH; o CobaltDeck instala o Agent automaticamente e importa os dados de um painel que já exista neles.</p>
+      <label class="toggle-row"><input type="checkbox" id="s-infra-enabled" ${canManage ? '' : 'disabled'}><span>Ativar gerenciamento de servidores</span></label>
+      ${canManage ? '' : '<p class="muted">Somente administradores podem alterar o modo. A seção de servidores continua disponível conforme o seu papel.</p>'}
+      <p class="muted">Ao desativar, a seção de servidores é ocultada. Servidores, configurações, credenciais e históricos são preservados; nenhum servidor remoto é desligado ou alterado.</p>
+      <div><a class="btn ghost" href="#/infrastructure" id="s-infra-open" ${enabled ? '' : 'hidden'}>Abrir servidores</a></div>`;
     const toggle = $('#s-infra-enabled', section);
     const open = $('#s-infra-open', section);
     toggle.checked = enabled;
@@ -1279,8 +1463,8 @@
       const wanted = toggle.checked;
       if (!wanted) {
         const confirmed = await confirmDialog({
-          title: 'Desativar Data Center Mode',
-          message: 'A interface multi-Node será ocultada, mas todos os Nodes, configurações e históricos serão preservados. O monitoramento local continua normalmente.',
+          title: 'Desativar gerenciamento de servidores',
+          message: 'A interface multi-servidor será ocultada, mas todos os servidores, configurações e históricos serão preservados. O monitoramento local continua normalmente.',
           confirmLabel: 'Desativar e preservar dados',
         });
         if (!confirmed) {
@@ -1297,7 +1481,7 @@
         const nowEnabled = Boolean(response.config?.enabled);
         CD().setInfrastructure(nowEnabled);
         open.hidden = !nowEnabled;
-        CD().toast(nowEnabled ? 'Data Center Mode ativado.' : 'Data Center Mode desativado; Nodes e históricos preservados.');
+        CD().toast(nowEnabled ? 'Gerenciamento de servidores ativado.' : 'Gerenciamento de servidores desativado; servidores e históricos preservados.');
       } catch (error) {
         toggle.checked = !wanted;
         CD().toast(error.message, true);

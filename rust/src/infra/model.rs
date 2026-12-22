@@ -208,6 +208,59 @@ impl NodeConnections {
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ProvisionInfo {
+    /// `ssh` (instalado pelo Master) ou `imported` (metadados vindos de outro
+    /// painel). Nenhuma credencial SSH é persistida aqui.
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub ssh_user: Option<String>,
+    #[serde(default)]
+    pub ssh_port: Option<u16>,
+    #[serde(default)]
+    pub provisioned_at: Option<i64>,
+    #[serde(default)]
+    pub panel_found: bool,
+    #[serde(default)]
+    pub panel_path: Option<String>,
+    #[serde(default)]
+    pub panel_service: Option<String>,
+    #[serde(default)]
+    pub imported_nodes: u32,
+    /// Resumo não secreto de `settings.json` do painel encontrado no servidor.
+    #[serde(default)]
+    pub panel_settings: Option<Value>,
+    #[serde(default)]
+    pub agent_installed: bool,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+/// Metadados não secretos de um servidor encontrado em outro CobaltDeck.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ImportedNode {
+    pub name: String,
+    pub address: String,
+    #[serde(default = "default_platform")]
+    pub platform: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub source_id: Option<String>,
+}
+
+/// Entrada usada pelo provisionamento SSH para criar/atualizar um servidor e
+/// importar metadados de outro painel na mesma operação.
+#[derive(Clone, Debug)]
+pub struct ProvisionedNodeSpec {
+    pub name: String,
+    pub address: String,
+    pub platform: String,
+    pub info: ProvisionInfo,
+    pub imported: Vec<ImportedNode>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Node {
     pub id: String,
@@ -226,6 +279,8 @@ pub struct Node {
     pub agent: AgentInfo,
     #[serde(default)]
     pub connections: NodeConnections,
+    #[serde(default)]
+    pub provisioning: Option<ProvisionInfo>,
     #[serde(default)]
     pub created_at: i64,
     #[serde(default)]
@@ -325,6 +380,8 @@ pub enum InfraError {
     Conflict(String),
     TooMany(String),
     Io(String),
+    /// Falha ao falar com um serviço externo (ex.: SSH de provisionamento).
+    Upstream(String),
 }
 
 impl InfraError {
@@ -336,7 +393,8 @@ impl InfraError {
             | InfraError::Forbidden(m)
             | InfraError::Conflict(m)
             | InfraError::TooMany(m)
-            | InfraError::Io(m) => m,
+            | InfraError::Io(m)
+            | InfraError::Upstream(m) => m,
         }
     }
 }
@@ -514,6 +572,7 @@ pub fn local_node(system_info: &Value, now: i64) -> Node {
             token_hash: None,
         },
         connections: NodeConnections::default(),
+        provisioning: None,
         created_at: 0,
         updated_at: now,
     }

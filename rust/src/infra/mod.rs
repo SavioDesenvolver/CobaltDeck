@@ -10,6 +10,7 @@ pub mod libvirt;
 pub mod model;
 pub mod power;
 pub mod protocol;
+pub mod provision;
 pub mod proxmox;
 pub mod routes;
 pub mod secrets;

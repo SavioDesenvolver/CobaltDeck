@@ -1020,7 +1020,13 @@ impl UpdateManager {
         // O tarball de release tem um diretório raiz (`cobaltdeck-<tag>-.../`):
         // o `static/` fica ao lado do binário, não na raiz da extração.
         let static_src = release_static_dir(&bin);
-        self.swap(&new_bin, static_src.as_deref())?;
+        let agent_src = release_agent_binary(&bin).map(|agent| {
+            let staged = stage.join("cobaltdeck-agent.novo");
+            std::fs::copy(&agent, &staged)
+                .map(|_| staged)
+                .map_err(|e| format!("Falha ao preparar o binário do Agent: {e}"))
+        }).transpose()?;
+        self.swap(&new_bin, static_src.as_deref(), agent_src.as_deref())?;
         Ok(())
     }
 
@@ -1084,7 +1090,20 @@ impl UpdateManager {
         let new_bin = stage.join("cobaltdeck.novo");
         std::fs::copy(&bin, &new_bin).map_err(|e| format!("Falha ao preparar o binário: {e}"))?;
         let static_src = root.join("static");
-        self.swap(&new_bin, static_src.exists().then_some(static_src.as_path()))?;
+        let agent_bin = proj.join("target/release/cobaltdeck-agent");
+        let agent_src = if agent_bin.is_file() {
+            let staged = stage.join("cobaltdeck-agent.novo");
+            std::fs::copy(&agent_bin, &staged)
+                .map_err(|e| format!("Falha ao preparar o binário do Agent: {e}"))?;
+            Some(staged)
+        } else {
+            None
+        };
+        self.swap(
+            &new_bin,
+            static_src.exists().then_some(static_src.as_path()),
+            agent_src.as_deref(),
+        )?;
         Ok(())
     }
 
@@ -1129,14 +1148,26 @@ impl UpdateManager {
     }
 
     /// Troca o binário em execução (backup `.bak`) e, se houver, o `static/`
-    /// ao lado do executável (layout de produção). Em desenvolvimento
-    /// (binário dentro de `target/`) o `static/` do código-fonte é preservado.
-    fn swap(&self, new_bin: &Path, static_src: Option<&Path>) -> Result<(), String> {
+    /// e o `cobaltdeck-agent` ao lado do executável (layout de produção). Em
+    /// desenvolvimento (binário dentro de `target/`) o `static/` do código-fonte
+    /// é preservado.
+    fn swap(
+        &self,
+        new_bin: &Path,
+        static_src: Option<&Path>,
+        agent_src: Option<&Path>,
+    ) -> Result<(), String> {
         let current = std::env::current_exe().map_err(|e| format!("Sem caminho do executável atual: {e}"))?;
-        self.swap_at(&current, new_bin, static_src)
+        self.swap_at(&current, new_bin, static_src, agent_src)
     }
 
-    fn swap_at(&self, current: &Path, new_bin: &Path, static_src: Option<&Path>) -> Result<(), String> {
+    fn swap_at(
+        &self,
+        current: &Path,
+        new_bin: &Path,
+        static_src: Option<&Path>,
+        agent_src: Option<&Path>,
+    ) -> Result<(), String> {
         let exe_dir = current.parent().ok_or("Executável sem diretório.")?.to_path_buf();
 
         // Cópia atômica: mesmo filesystem, rename por cima.
@@ -1166,6 +1197,29 @@ impl UpdateManager {
                 replace_dir_clean(src, &exe_dir.join("static"))
                     .map_err(|e| format!("Falha ao atualizar o static/: {e}"))?;
                 self.step("Frontend (static/) atualizado.");
+            }
+        }
+        if let Some(src) = agent_src {
+            if dev_layout {
+                self.step("cobaltdeck-agent preservado (layout de desenvolvimento).");
+            } else {
+                let staged_agent = exe_dir.join(".cobaltdeck-agent.novo");
+                std::fs::copy(src, &staged_agent)
+                    .map_err(|e| format!("Falha ao copiar o novo Agent: {e}"))?;
+                set_executable(&staged_agent)?;
+                let dest_agent = exe_dir.join("cobaltdeck-agent");
+                let backup_agent = exe_dir.join("cobaltdeck-agent.bak");
+                if dest_agent.exists() {
+                    let _ = std::fs::rename(&dest_agent, &backup_agent);
+                }
+                std::fs::rename(&staged_agent, &dest_agent).map_err(|e| {
+                    if backup_agent.exists() && !dest_agent.exists() {
+                        let _ = std::fs::rename(&backup_agent, &dest_agent);
+                    }
+                    let _ = std::fs::remove_file(&staged_agent);
+                    format!("Falha ao substituir o binário do Agent: {e}")
+                })?;
+                self.step("Agent (cobaltdeck-agent) atualizado.");
             }
         }
         Ok(())
@@ -1306,6 +1360,12 @@ fn find_single_root(dir: &Path) -> Option<PathBuf> {
 fn release_static_dir(bin: &Path) -> Option<PathBuf> {
     let dir = bin.parent()?.join("static");
     dir.is_dir().then_some(dir)
+}
+
+/// Localiza o binário do Agent que acompanha o Master no pacote de release.
+fn release_agent_binary(bin: &Path) -> Option<PathBuf> {
+    let agent = bin.parent()?.join("cobaltdeck-agent");
+    agent.is_file().then_some(agent)
 }
 
 /// Procura o binário no pacote: prefere o nome exato `cobaltdeck`; aceita
@@ -1799,7 +1859,7 @@ mod tests {
         std::fs::write(exe_dir.join("static/js/removido.js"), b"// remover").unwrap();
 
         let mgr = UpdateManager::new(&dir);
-        mgr.swap_at(&exe, &novo, Some(&stage.join("static"))).unwrap();
+        mgr.swap_at(&exe, &novo, Some(&stage.join("static")), None).unwrap();
 
         assert_eq!(std::fs::read(&exe).unwrap(), b"versao-nova");
         assert_eq!(std::fs::read(exe_dir.join("cobaltdeck.bak")).unwrap(), b"versao-antiga");
@@ -1920,10 +1980,40 @@ mod tests {
         std::fs::write(stage.join("static/app.js"), b"// novo").unwrap();
 
         let mgr = UpdateManager::new(&dir);
-        mgr.swap_at(&exe, &novo, Some(&stage.join("static"))).unwrap();
+        mgr.swap_at(&exe, &novo, Some(&stage.join("static")), None).unwrap();
 
         assert_eq!(std::fs::read(&exe).unwrap(), b"novo");
         assert!(!exe_dir.join("static").exists(), "static do código-fonte não deve ser tocado no dev");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn swap_atualiza_agent_ao_lado_do_master() {
+        let dir = std::env::temp_dir().join(format!("cobaltdeck-test-swapagent-{}", std::process::id()));
+        let exe_dir = dir.join("bin");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let exe = exe_dir.join("cobaltdeck");
+        let agent = exe_dir.join("cobaltdeck-agent");
+        std::fs::write(&exe, b"master-antigo").unwrap();
+        std::fs::write(&agent, b"agent-antigo").unwrap();
+        let stage = dir.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let novo = stage.join("novo-bin");
+        let novo_agent = stage.join("agent-novo");
+        std::fs::write(&novo, b"master-novo").unwrap();
+        std::fs::write(&novo_agent, b"agent-novo").unwrap();
+
+        let mgr = UpdateManager::new(&dir);
+        mgr.swap_at(&exe, &novo, None, Some(&novo_agent)).unwrap();
+
+        assert_eq!(std::fs::read(&exe).unwrap(), b"master-novo");
+        assert_eq!(std::fs::read(&agent).unwrap(), b"agent-novo");
+        assert_eq!(std::fs::read(exe_dir.join("cobaltdeck-agent.bak")).unwrap(), b"agent-antigo");
+        assert!(!exe_dir.join(".cobaltdeck-agent.novo").exists());
+        // No pacote de release o Agent fica ao lado do binário.
+        assert_eq!(release_agent_binary(&novo), None);
+        std::fs::write(stage.join("cobaltdeck-agent"), b"agent").unwrap();
+        assert_eq!(release_agent_binary(&novo), Some(stage.join("cobaltdeck-agent")));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

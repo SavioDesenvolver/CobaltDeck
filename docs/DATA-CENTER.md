@@ -34,7 +34,7 @@ Consequências:
 - A configuração do Data Center **não entra em `settings.json`** para não
   quebrar a paridade de `/api/settings`.
 - No backend Python as rotas `/api/v1/infrastructure/*` retornam 404; a seção
-  **Infraestrutura** fica oculta e o modo single-server não muda.
+  **Servidores** fica oculta e o modo single-server não muda.
 - Toda escrita usa `atomic_write_json`; arquivo corrompido é preservado como
   `.corrupt-<timestamp>` antes de voltar aos padrões em memória.
 
@@ -56,6 +56,10 @@ Conceitos separados, sem confundir conectividade, energia e disponibilidade:
   remoto, operações Docker são entregues ao Agent no próximo push.
 - **Event** — registro operacional persistente, com retenção configurável.
 - **Export Job** — regra de exportação JSON/CSV/Prometheus, manual ou agendada.
+- **Provisioning** — metadados não secretos da admissão de um servidor: método
+  (`ssh` ou `imported`), usuário/porta SSH, se o Agent foi instalado, painel
+  existente encontrado, resumo de configurações lidas e contagem de servidores
+  importados. Credenciais SSH nunca são persistidas.
 - **Role** — `viewer`, `operator` ou `admin`, por usuário autenticado.
 
 ## 4. Persistência e retenção
@@ -78,6 +82,19 @@ Conceitos separados, sem confundir conectividade, energia e disponibilidade:
       "capabilities": [],
       "agent": { "version": null, "last_seen": null },
       "connections": {},
+      "provisioning": {
+        "method": "ssh",
+        "ssh_user": "admin",
+        "ssh_port": 22,
+        "provisioned_at": 0,
+        "panel_found": true,
+        "panel_path": "/opt/painel",
+        "panel_service": "active",
+        "panel_settings": { "energy_currency": "BRL" },
+        "imported_nodes": 1,
+        "agent_installed": true,
+        "last_error": null
+      },
       "created_at": 0,
       "updated_at": 0
     }
@@ -109,6 +126,13 @@ Conceitos separados, sem confundir conectividade, energia e disponibilidade:
 - O token permanente do Agent fica **somente como hash** no Master.
 - Enrollment guarda apenas `token_hash`, `expires_at` e `node_id`, com TTL de
   15 minutos e uso único.
+- Credenciais SSH (senha, chave privada, passphrase e senha sudo) existem só em
+  memória durante a requisição e em arquivos temporários `0600` dentro de
+  `DATA_DIR/.provision-*`, removidos no `Drop`; nunca entram no JSON, logs,
+  auditoria ou linha de comando.
+- `DATA_DIR/infrastructure_known_hosts` (0600) persiste as chaves de host SSH
+  aceitas (`StrictHostKeyChecking=accept-new`), permitindo detectar mudanças
+  posteriores.
 
 ### Eventos e auditoria
 
@@ -163,6 +187,7 @@ Rotas administrativas exigem sessão. Rotas do Agent usam token próprio.
 | POST | `/api/v1/infrastructure/export-jobs/{id}/run` | operator | executa agora |
 | GET | `/api/v1/infrastructure/nodes` | viewer | Node local + remotos com status |
 | POST | `/api/v1/infrastructure/nodes` | admin | cadastra Node remoto |
+| POST | `/api/v1/infrastructure/nodes/provision` | admin | instala o Agent por SSH e importa dados de um painel existente |
 | GET | `/api/v1/infrastructure/nodes/{id}` | viewer | detalhe |
 | PATCH | `/api/v1/infrastructure/nodes/{id}` | admin | edita nome/endereço/plataforma/estado/conexões |
 | DELETE | `/api/v1/infrastructure/nodes/{id}` | admin | remove cadastro (não o histórico) |
@@ -190,12 +215,50 @@ Regras gerais:
   5–86400 e `retention_hours` 1–8760.
 - `name`: 1–64 caracteres sem controles; `address`: 1–255 sem espaços nem
   `://`; endereço duplicado é recusado.
+- `POST /nodes/provision` aceita `address`, `ssh_port`, `ssh_user`, `password`
+  ou `private_key`/`key_passphrase`, `sudo_password` opcional, `name`,
+  `platform` e `node_id` opcional para reinstalar em cadastro existente.
+  Responde `{node, probe}` em sucesso; em falha de instalação responde 502 com
+  `{detail, node_id, node}`, mantendo o cadastro para nova tentativa.
 - O Node `local` só permite alterar `connections`.
 - Remover um Node não apaga eventos/auditoria.
 
 ## 7. Conexões e segurança
 
 Todas as conexões são validadas no backend antes de serem persistidas.
+
+### Provisionamento automático por SSH
+
+- O Master executa o OpenSSH do sistema (`ssh`) com argumentos fixos e opções
+  que desabilitam agente, X11, encaminhamentos e `LocalCommand`; usa
+  `StrictHostKeyChecking=accept-new` com `infrastructure_known_hosts` próprio e
+  `UserKnownHostsFile` isolado.
+- Host, usuário, porta e segredos são validados antes: sem caracteres de
+  controle, sem opções disfarçadas de host/usuário e porta 1–65535. Scripts
+  remotos, binário do Agent e token de enrollment vão por **stdin**; segredos
+  nunca aparecem em `argv`.
+- Senha SSH e passphrase usam `SSH_ASKPASS` com arquivo temporário `0600`;
+  chave privada também fica em arquivo temporário `0600`. Tudo é removido no
+  `Drop`, inclusive em timeout; o processo SSH é encerrado ao expirar.
+- O diagnóstico remoto roda como root quando o login já é root, ou via
+  `sudo -n`/`sudo -S` (senha opcional em stdin). Ele exige Linux e systemd,
+  confere arquitetura compatível com o Agent do Master e procura CobaltDeck em
+  `/opt/painel`, `/var/lib/painel` e `painel.service`.
+- Se encontrar um painel existente, lê apenas `settings.json` (resumo de
+  campos não secretos) e `infrastructure.json` (servidores remotos: nome,
+  endereço, plataforma e estado habilitado), com limite de 1 MiB por arquivo.
+  Não lê nem copia segredos, conexões ou tokens; servidores importados são
+  deduplicados por endereço e marcados com `provisioning.method = "imported"`.
+- O install script envia o Agent por stdin, confere o fingerprint TLS do
+  Master, instala em `/opt/painel/cobaltdeck-agent`, cria o usuário de serviço,
+  faz o primeiro enrollment via `--once --reenroll` e ativa
+  `cobaltdeck-agent.service`. Em falha, remove o upload temporário remoto.
+- A URL do Master vem de `PANEL_PUBLIC_URL` (HTTPS) ou do cabeçalho `Host`
+  quando o Master está em TLS; o fingerprint vem de
+  `PANEL_AGENT_MASTER_FINGERPRINT` ou de `PANEL_TLS_CERT`. Sem HTTPS o
+  provisionamento é recusado com mensagem explícita.
+- A operação inteira é auditada (`node.provision`, `node.agent.installed`,
+  `enrollment.create`) e eventos de sucesso/falha são persistidos sem segredos.
 
 ### Docker
 
@@ -259,7 +322,7 @@ Todas as conexões são validadas no backend antes de serem persistidas.
 | Executar ação de energia |  | ✓ | ✓ |
 | Executar regra de exportação |  | ✓ | ✓ |
 | Cadastrar/editar/remover Node e conexões |  |  | ✓ |
-| Gerar enrollment / testar contato |  |  | ✓ |
+| Instalar Agent automaticamente por SSH / gerar enrollment / testar contato |  |  | ✓ |
 | Alterar config e papéis / ler auditoria |  |  | ✓ |
 | Criar/editar/remover regra de exportação |  |  | ✓ |
 
@@ -314,7 +377,11 @@ Regras:
 - Variáveis: `PANEL_AGENT_DOCKER=0` desabilita Docker no Agent;
   `PANEL_AGENT_DOCKER_SOCKET` permite outro socket local.
 
-Instalação resumida (o painel gera o comando com token por `read -s`):
+Instalação automática pelo painel: em **Servidores → Adicionar servidor**,
+informe o acesso SSH e o Master executa o provisionamento acima. O token de
+enrollment é gerado e consumido na mesma operação, sem ser exibido.
+
+Instalação manual alternativa (o painel gera o comando com token por `read -s`):
 
 ```bash
 read -rsp 'Enrollment: ' PANEL_AGENT_ENROLL_TOKEN; echo
@@ -330,15 +397,23 @@ privilégios. `deploy/cobaltdeck-agent.service` usa `NoNewPrivileges`,
 
 ## 11. Interface
 
-- Item **Infraestrutura** oculto até a API responder `enabled: true`; no backend
+- Item **Servidores** oculto até a API responder `enabled: true`; no backend
   Python (404) permanece oculto.
-- Toggle em **Configurações → Data Center Mode** (OFF por padrão), com
-  confirmação ao desligar e aviso de preservação de Nodes/configurações.
-- Abas: **Nodes**, **Eventos**, **Exportação** e **Acesso**.
-- Detalhe do Node: **Resumo**, **Workloads**, **Armazenamento**, **Energia**,
+- Toggle em **Configurações → Gerenciamento de servidores** (OFF por padrão),
+  com confirmação ao desligar e aviso de preservação de servidores,
+  configurações e históricos.
+- Abas: **Servidores**, **Eventos**, **Exportação** e **Acesso**.
+- **Adicionar servidor** abre o formulário de acesso SSH (senha ou chave,
+  senha sudo opcional, opções avançadas recolhidas). O cadastro manual e o
+  enrollment manual ficam como alternativas explícitas.
+- O resultado do provisionamento mostra hostname/sistema, se o Agent ficou
+  ativo, se havia painel existente e quantos servidores/configurações foram
+  importados. O detalhe do servidor exibe os metadados de instalação e a
+  última falha, quando houver.
+- Detalhe do servidor: **Resumo**, **Cargas**, **Armazenamento**, **Energia**,
   **Conexões**.
 - Formulários completos de conexão (Docker, Proxmox, libvirt, IPMI, Redfish,
-  WoL) e de regras de exportação.
+  WoL) em seções recolhíveis e de regras de exportação.
 - Ações destrutivas pedem confirmação explícita; erros da API são mostrados sem
   fingir sucesso.
 - A UI usa `access.role` para esconder controles; o backend sempre revalida.
@@ -355,6 +430,7 @@ privilégios. `deploy/cobaltdeck-agent.service` usa `NoNewPrivileges`,
 | **6** | Energia: IPMI, Redfish e WoL com estado separado | ✅ |
 | **7** | Exportação JSON/CSV/Prometheus, jobs, agendamento e retenção | ✅ |
 | **8** | Papéis viewer/operator/admin, auditoria, robustez e documentação | ✅ |
+| **9** | Adicionar servidor por SSH: instala Agent e importa dados de painel existente | ✅ |
 
 ## 13. Testes e validação
 
@@ -363,7 +439,7 @@ privilégios. `deploy/cobaltdeck-agent.service` usa `NoNewPrivileges`,
 ```bash
 export PATH=/opt/rust/bin:$PATH CARGO_HOME=/opt/rust RUSTUP_HOME=/opt/rustup
 cargo test --manifest-path rust/Cargo.toml --lib          # 15
-cargo test --manifest-path rust/Cargo.toml --bin cobaltdeck # 139
+cargo test --manifest-path rust/Cargo.toml --bin cobaltdeck # 149
 cargo build --manifest-path rust/Cargo.toml --release --locked
 ```
 
@@ -385,6 +461,14 @@ Cobertura relevante:
 - energia separando `os_status`/`power_status` e exigindo confirmação;
 - eventos persistidos, limite e filtro de retenção;
 - exportação cifrando token, validando HTTPS e protegendo o JSON público;
+- provisionamento SSH: validação de host/usuário/porta/segredos, leitura e
+  deduplicação de servidores/settings sem segredos, checagem de ambiente,
+  mapeamento de erros, senha via `askpass` e nunca em `argv`, binário/token por
+  `stdin`, limpeza de upload e de arquivos temporários em falha;
+- cadastro provisionado persistido com metadados, importação deduplicada e
+  atualização do Agent instalado;
+- updater trocando `cobaltdeck-agent` ao lado do Master com backup `.bak` e
+  preservando `static/` em layout de desenvolvimento;
 - Docker (demux, stats, path injection), Proxmox, libvirt, IPMI/Redfish/WoL e
   formatos de exportação têm testes unitários próprios.
 
@@ -425,6 +509,10 @@ Servidor de teste em `PANEL_PORT=19444` com `PANEL_DEV_AUTH=dev:dev` e
 - **Logs de containers remotos** não são coletados pelo Agent nesta versão.
 - **Power management** foi validado com testes unitários/mocks; IPMI, Redfish e
   WoL reais dependem de hardware, BIOS, NIC e rede do ambiente.
+- **Provisionamento SSH** exige Linux com systemd no servidor remoto, OpenSSH no
+  Master e HTTPS no Master. Foi validado com testes unitários e um `ssh`
+  simulado, não contra hosts remotos reais; distribuições sem `apt-get`/`openssl`
+  podem exigir instalação manual de pré-requisitos.
 - **Proxmox** exige API HTTPS acessível pelo Master e token com escopo mínimo.
 - **Métricas** ficam em ring de memória (360 pontos/Node); após reinício do
   Master o histórico curto recomeça. Eventos/auditoria permanecem em disco.
@@ -450,6 +538,9 @@ Servidor de teste em `PANEL_PORT=19444` com `PANEL_DEV_AUTH=dev:dev` e
   destrutivas.
 - Exportações com download e destino HTTPS opcional, token cifrado e
   agendador de 30 s.
+- Provisionamento automático usa o OpenSSH do sistema com argumentos fixos,
+  segredos apenas em arquivos temporários/stdin e importa somente metadados não
+  secretos do painel existente, sem sobrescrever dados.
 
 ## 16. Checklist de entrega
 
@@ -465,4 +556,5 @@ Servidor de teste em `PANEL_PORT=19444` com `PANEL_DEV_AUTH=dev:dev` e
 - [x] Eventos persistentes com retenção e auditoria administrativa.
 - [x] Exportação JSON/CSV/Prometheus, jobs e agendamento.
 - [x] Papéis viewer/operator/admin aplicados no backend.
-- [x] 154 testes Rust, paridade 277/277, release e E2E em loopback.
+- [x] Adicionar servidor por SSH instala o Agent automaticamente e importa dados de painel existente.
+- [x] 164 testes Rust, paridade 277/277, release e E2E em loopback.

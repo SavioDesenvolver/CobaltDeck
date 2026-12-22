@@ -3958,7 +3958,7 @@
 
   const ROUTES = {
     overview: { title: 'Visão geral', render: viewOverview },
-    infrastructure: { title: 'Infraestrutura', render: viewInfrastructure },
+    infrastructure: { title: 'Servidores', render: viewInfrastructure },
     disks: { title: 'Discos', render: viewDisks },
     files: { title: 'Arquivos', render: viewFiles },
     media: { title: 'Fitas LTO e CD/DVD', render: viewMedia },

@@ -22,8 +22,8 @@ use crate::settings::atomic_write_json;
 use super::model::{
     clean_address, clean_api_url, clean_broadcast, clean_host, clean_libvirt_uri, clean_mac,
     clean_name, clean_platform, clean_secret, clean_settings, clean_socket, local_node, node_json,
-    node_status, now_secs, AgentInfo, InfraError, Node, NodeConnections, StoreFile, LOCAL_NODE_ID,
-    SCHEMA_VERSION,
+    node_status, now_secs, AgentInfo, ImportedNode, InfraError, Node, NodeConnections,
+    ProvisionInfo, ProvisionedNodeSpec, StoreFile, LOCAL_NODE_ID, SCHEMA_VERSION,
 };
 use super::secrets;
 use super::{docker, libvirt, power, proxmox};
@@ -104,6 +104,10 @@ impl Infrastructure {
             op_queue: Mutex::new(HashMap::new()),
             op_results: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
     }
 
     fn save(&self, data: &StoreFile) -> Result<(), InfraError> {
@@ -375,6 +379,7 @@ impl Infrastructure {
             capabilities: Vec::new(),
             agent: AgentInfo::default(),
             connections,
+            provisioning: None,
             created_at: now,
             updated_at: now,
         };
@@ -385,6 +390,245 @@ impl Infrastructure {
         drop(data);
         self.audit(actor, "node.create", Some(&id), "ok", Value::Null);
         Ok(result)
+    }
+
+    /// Verifica duplicidade antes de abrir SSH (o cadastro manual também
+    /// valida, mas o provisionamento não deve conectar a um host já cadastrado).
+    pub fn address_in_use(&self, address: &str, except_id: Option<&str>) -> bool {
+        let data = self.data.lock().unwrap();
+        data.nodes.iter().any(|node| {
+            node.id != LOCAL_NODE_ID
+                && Some(node.id.as_str()) != except_id
+                && node
+                    .address
+                    .as_deref()
+                    .map(|current| current.eq_ignore_ascii_case(address))
+                    .unwrap_or(false)
+        })
+    }
+
+    pub fn node_enabled(&self, id: &str) -> Result<bool, InfraError> {
+        if id == LOCAL_NODE_ID {
+            return Err(InfraError::Invalid(
+                "O Node local é gerenciado pelo Master e não recebe provisionamento SSH.".into(),
+            ));
+        }
+        let data = self.data.lock().unwrap();
+        data.nodes
+            .iter()
+            .find(|node| node.id == id)
+            .map(|node| node.enabled)
+            .ok_or_else(|| InfraError::NotFound("Node não encontrado.".into()))
+    }
+
+    /// Cria o servidor e importa, na mesma gravação, os metadados não secretos
+    /// encontrados no painel existente (deduplicados por endereço).
+    pub fn create_provisioned_node(
+        &self,
+        spec: ProvisionedNodeSpec,
+        actor: &str,
+    ) -> Result<Value, InfraError> {
+        let name = clean_name(&spec.name).map_err(InfraError::Invalid)?;
+        let address = clean_address(&spec.address).map_err(InfraError::Invalid)?;
+        let platform = clean_platform(&spec.platform).map_err(InfraError::Invalid)?;
+        let mut data = self.data.lock().unwrap();
+        let mut next = data.clone();
+        ensure_unique_address(&next.nodes, &address, None)?;
+        let id = unique_node_id(&next.nodes);
+        let now = now_secs();
+        let mut info = spec.info;
+        info.provisioned_at = Some(now);
+        info.last_error = None;
+        let node = Node {
+            id: id.clone(),
+            kind: "remote".into(),
+            name,
+            address: Some(address),
+            platform,
+            enabled: true,
+            capabilities: Vec::new(),
+            agent: AgentInfo::default(),
+            connections: NodeConnections::default(),
+            provisioning: Some(info.clone()),
+            created_at: now,
+            updated_at: now,
+        };
+        next.nodes.push(node);
+        let imported = insert_imported_nodes(
+            &mut next,
+            spec.imported,
+            info.panel_path.as_deref(),
+            now,
+        );
+        if let Some(node) = next.nodes.iter_mut().find(|node| node.id == id) {
+            if let Some(provisioning) = node.provisioning.as_mut() {
+                provisioning.imported_nodes = imported;
+            }
+        }
+        self.save(&next)?;
+        let result = next
+            .nodes
+            .iter()
+            .find(|node| node.id == id)
+            .map(|node| node_json(node, now, next.settings.stale_after_secs))
+            .unwrap_or(Value::Null);
+        *data = next;
+        drop(data);
+        self.audit(
+            actor,
+            "node.provision",
+            Some(&id),
+            "ok",
+            json!({
+                "method": "ssh",
+                "panel_found": info.panel_found,
+                "imported_nodes": imported,
+            }),
+        );
+        Ok(result)
+    }
+
+    /// Atualiza um servidor já cadastrado (retentativa de instalação) sem
+    /// apagar conexões, histórico ou o Agent existente.
+    pub fn update_provisioned_node(
+        &self,
+        id: &str,
+        spec: ProvisionedNodeSpec,
+        actor: &str,
+    ) -> Result<Value, InfraError> {
+        if id == LOCAL_NODE_ID {
+            return Err(InfraError::Invalid(
+                "O Node local é gerenciado pelo Master e não recebe provisionamento SSH.".into(),
+            ));
+        }
+        let name = clean_name(&spec.name).map_err(InfraError::Invalid)?;
+        let address = clean_address(&spec.address).map_err(InfraError::Invalid)?;
+        let platform = clean_platform(&spec.platform).map_err(InfraError::Invalid)?;
+        let mut data = self.data.lock().unwrap();
+        let index = data
+            .nodes
+            .iter()
+            .position(|node| node.id == id)
+            .ok_or_else(|| InfraError::NotFound("Node não encontrado.".into()))?;
+        let mut next = data.clone();
+        ensure_unique_address(&next.nodes, &address, Some(index))?;
+        let now = now_secs();
+        let mut info = spec.info;
+        info.provisioned_at = Some(now);
+        info.last_error = None;
+        let panel_path = info.panel_path.clone();
+        {
+            let node = &mut next.nodes[index];
+            node.name = name;
+            node.address = Some(address);
+            node.platform = platform;
+            node.provisioning = Some(info.clone());
+            node.updated_at = now;
+        }
+        let imported =
+            insert_imported_nodes(&mut next, spec.imported, panel_path.as_deref(), now);
+        {
+            let node = &mut next.nodes[index];
+            if let Some(provisioning) = node.provisioning.as_mut() {
+                provisioning.imported_nodes = imported;
+            }
+        }
+        self.save(&next)?;
+        let result = node_json(
+            &next.nodes[index],
+            now,
+            next.settings.stale_after_secs,
+        );
+        *data = next;
+        drop(data);
+        self.audit(
+            actor,
+            "node.provision",
+            Some(id),
+            "ok",
+            json!({
+                "method": "ssh",
+                "panel_found": info.panel_found,
+                "imported_nodes": imported,
+            }),
+        );
+        Ok(result)
+    }
+
+    /// Marca que o Agent foi instalado com sucesso após o provisionamento SSH,
+    /// preservando os metadados do painel importado.
+    pub fn mark_agent_installed(&self, id: &str, actor: &str) -> Result<Value, InfraError> {
+        if id == LOCAL_NODE_ID {
+            return Err(InfraError::Invalid(
+                "O Node local é gerenciado pelo Master e não recebe provisionamento SSH.".into(),
+            ));
+        }
+        let mut data = self.data.lock().unwrap();
+        let index = data
+            .nodes
+            .iter()
+            .position(|node| node.id == id)
+            .ok_or_else(|| InfraError::NotFound("Node não encontrado.".into()))?;
+        let mut next = data.clone();
+        let now = now_secs();
+        {
+            let node = &mut next.nodes[index];
+            let info = node.provisioning.get_or_insert_with(ProvisionInfo::default);
+            info.method = Some("ssh".into());
+            info.agent_installed = true;
+            info.last_error = None;
+            node.updated_at = now;
+        }
+        self.save(&next)?;
+        let result = node_json(
+            &next.nodes[index],
+            now,
+            next.settings.stale_after_secs,
+        );
+        *data = next;
+        drop(data);
+        self.audit(actor, "node.agent.installed", Some(id), "ok", Value::Null);
+        Ok(result)
+    }
+
+    /// Registra a falha de uma tentativa que já havia criado o cadastro, sem
+    /// gravar credenciais nem detalhes sensíveis.
+    pub fn mark_provision_error(&self, id: &str, message: &str, actor: &str) -> Result<(), InfraError> {
+        if id == LOCAL_NODE_ID {
+            return Ok(());
+        }
+        let mut data = self.data.lock().unwrap();
+        let mut next = data.clone();
+        let now = now_secs();
+        let node = next
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == id)
+            .ok_or_else(|| InfraError::NotFound("Node não encontrado.".into()))?;
+        let info = node.provisioning.get_or_insert_with(ProvisionInfo::default);
+        info.method = Some("ssh".into());
+        if info.provisioned_at.is_none() {
+            info.provisioned_at = Some(now);
+        }
+        info.last_error = Some(
+            message
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(300)
+                .collect(),
+        );
+        node.updated_at = now;
+        self.save(&next)?;
+        *data = next;
+        drop(data);
+        self.audit(
+            actor,
+            "provision.failed",
+            Some(id),
+            "error",
+            json!({ "error": message.chars().take(200).collect::<String>() }),
+        );
+        Ok(())
     }
 
     pub fn update_node(&self, id: &str, body: &Value, actor: &str) -> Result<Value, InfraError> {
@@ -2931,6 +3175,58 @@ fn ensure_unique_address(
     Ok(())
 }
 
+fn insert_imported_nodes(
+    next: &mut StoreFile,
+    imported: Vec<ImportedNode>,
+    panel_path: Option<&str>,
+    now: i64,
+) -> u32 {
+    let mut existing: HashSet<String> = next
+        .nodes
+        .iter()
+        .filter_map(|node| node.address.as_deref().map(|address| address.to_ascii_lowercase()))
+        .collect();
+    let mut count = 0u32;
+    for item in imported.into_iter().take(100) {
+        let Ok(name) = clean_name(&item.name) else {
+            continue;
+        };
+        let Ok(address) = clean_address(&item.address) else {
+            continue;
+        };
+        let key = address.to_ascii_lowercase();
+        if existing.contains(&key) {
+            continue;
+        }
+        let platform = clean_platform(&item.platform).unwrap_or_else(|_| "linux".into());
+        let id = unique_node_id(&next.nodes);
+        let node = Node {
+            id,
+            kind: "remote".into(),
+            name,
+            address: Some(address),
+            platform,
+            enabled: item.enabled,
+            capabilities: Vec::new(),
+            agent: AgentInfo::default(),
+            connections: NodeConnections::default(),
+            provisioning: Some(ProvisionInfo {
+                method: Some("imported".into()),
+                provisioned_at: Some(now),
+                panel_found: true,
+                panel_path: panel_path.map(str::to_string),
+                ..ProvisionInfo::default()
+            }),
+            created_at: now,
+            updated_at: now,
+        };
+        existing.insert(key);
+        next.nodes.push(node);
+        count += 1;
+    }
+    count
+}
+
 fn unique_node_id(nodes: &[Node]) -> String {
     loop {
         let mut bytes = [0u8; 8];
@@ -3216,6 +3512,7 @@ mod tests {
                 token_hash: None,
             },
             connections: NodeConnections::default(),
+            provisioning: None,
             created_at: now,
             updated_at: now,
         };
@@ -3863,6 +4160,76 @@ mod tests {
         assert_eq!(status["actions"], json!(["wol"]));
         assert_eq!(status["os_status"], json!("online"));
         assert_eq!(status["power_status"], json!("unknown"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn provisionamento_cria_no_importa_deduplicados_e_marca_agent() {
+        let dir = temp_dir("provision-store");
+        let infra = Infrastructure::load(&dir);
+        let spec = ProvisionedNodeSpec {
+            name: "Servidor 02".into(),
+            address: "10.0.0.20".into(),
+            platform: "linux".into(),
+            info: ProvisionInfo {
+                method: Some("ssh".into()),
+                ssh_user: Some("admin".into()),
+                ssh_port: Some(2222),
+                panel_found: true,
+                panel_path: Some("/opt/painel".into()),
+                panel_service: Some("active".into()),
+                panel_settings: Some(json!({ "power_idle_w": 10.0 })),
+                ..ProvisionInfo::default()
+            },
+            imported: vec![
+                ImportedNode {
+                    name: "Servidor A".into(),
+                    address: "10.0.0.30".into(),
+                    platform: "linux".into(),
+                    enabled: true,
+                    source_id: Some("nd_a".into()),
+                },
+                ImportedNode {
+                    name: "Duplicado".into(),
+                    address: "10.0.0.30".into(),
+                    platform: "linux".into(),
+                    enabled: true,
+                    source_id: None,
+                },
+                ImportedNode {
+                    name: "Mesmo host".into(),
+                    address: "10.0.0.20".into(),
+                    platform: "linux".into(),
+                    enabled: true,
+                    source_id: None,
+                },
+            ],
+        };
+        let node = infra.create_provisioned_node(spec, "admin").unwrap();
+        let id = node["id"].as_str().unwrap().to_string();
+        assert_eq!(node["provisioning"]["method"], json!("ssh"));
+        assert_eq!(node["provisioning"]["agent_installed"], json!(false));
+        assert_eq!(node["provisioning"]["imported_nodes"], json!(1));
+        assert_eq!(node["provisioning"]["ssh_user"], json!("admin"));
+        assert!(node["provisioning"].get("password").is_none());
+        let listed = infra.nodes_json(&system_info());
+        let nodes = listed["nodes"].as_array().unwrap();
+        // local + provisionado + 1 importado
+        assert_eq!(nodes.len(), 3);
+        let imported = nodes.iter().find(|n| n["address"] == json!("10.0.0.30")).unwrap();
+        assert_eq!(imported["provisioning"]["method"], json!("imported"));
+        assert_eq!(imported["provisioning"]["panel_path"], json!("/opt/painel"));
+        let imported_id = imported["id"].as_str().unwrap().to_string();
+
+        let updated = infra.mark_agent_installed(&id, "admin").unwrap();
+        assert_eq!(updated["provisioning"]["agent_installed"], json!(true));
+        assert_eq!(updated["provisioning"]["imported_nodes"], json!(1));
+        let reloaded = Infrastructure::load(&dir);
+        let listed = reloaded.nodes_json(&system_info());
+        let found = listed["nodes"].as_array().unwrap().iter().find(|n| n["id"] == json!(id)).unwrap();
+        assert_eq!(found["provisioning"]["agent_installed"], json!(true));
+        assert!(reloaded.address_in_use("10.0.0.30", None));
+        assert!(!reloaded.address_in_use("10.0.0.30", Some(&imported_id)));
         let _ = fs::remove_dir_all(dir);
     }
 }
