@@ -121,7 +121,7 @@ Recurso **opcional e desligado por padrão**, ativável em **Configurações →
 - O Master monitora a si mesmo como Node `local`, reutilizando a coleta já existente
 - **Adicionar servidor informando só o acesso SSH**: o painel usa OpenSSH para testar o servidor, instalar o `cobaltdeck-agent`, configurar o systemd e conectar o Agent ao Master automaticamente. Senha/chave e senha sudo são usadas somente nessa requisição, ficam em arquivos temporários `0600` e nunca são salvas nem aparecem em argumentos de processo
 - Se o servidor já tiver um CobaltDeck instalado (`/opt/painel`, `/var/lib/painel` ou `painel.service`), o painel detecta o serviço, lê configurações não secretas e **importa os servidores cadastrados** naquele painel (sem sobrescrever dados, credenciais ou conexões existentes)
-- O provisionamento exige HTTPS no Master (ou `PANEL_PUBLIC_URL=https://...`) e usa o fingerprint SHA-256 do certificado para validar o Agent; o cadastro manual e o enrollment manual continuam disponíveis como alternativa
+- O provisionamento exige HTTPS no Master (ou `PANEL_PUBLIC_URL=https://...`) e usa o fingerprint SHA-256 do certificado para validar o Agent; a edição de cadastro e os endpoints de enrollment permanecem disponíveis para casos avançados
 - Cadastro, edição, habilitação/desabilitação e remoção de servidores remotos, com validação e confirmação
 - Overview com estados `online`, `offline`, `degraded`, `unknown` e `disabled`; dados ausentes nunca são inventados
 - Configuração em `infrastructure.json`, eventos em `infrastructure_events.jsonl` e auditoria em `infrastructure_audit.jsonl`, separados de `settings.json`
@@ -143,10 +143,10 @@ Limitações reais desta versão: consoles não implementados, libvirt remoto/lo
 #### Adicionar um servidor
 
 1. Ative o gerenciamento de servidores em **Configurações → Gerenciamento de servidores**.
-2. Em **Servidores**, clique em **Adicionar servidor** e informe hostname/IP, porta, usuário e senha ou chave SSH (e a senha sudo, se o usuário não for root nem tiver sudo sem senha).
-3. O CobaltDeck conecta, instala o Agent, configura o serviço e, se encontrar outro painel CobaltDeck no servidor, importa os dados dele. O resultado mostra o que foi encontrado e importado.
+2. Em **Servidores**, clique em **Adicionar servidor** e informe o IP/hostname, o usuário com sudo e a senha. Em **Opções avançadas** ficam porta SSH, nome amigável, chave privada e uma senha sudo diferente (quando não for a mesma do SSH).
+3. O CobaltDeck conecta por SSH, instala o Agent, configura o serviço e, se encontrar outro painel CobaltDeck no servidor, importa os dados dele. O resultado mostra o que foi encontrado e importado. Servidores remotos sem Agent também mostram o botão **Configurar** na lista.
 
-O Agent roda com usuário sem privilégios, usa HTTPS com validação de hostname/certificado e envia snapshots ao Master. O token permanente é cifrado com ChaCha20-Poly1305 em `agent.json` (0600); a chave fica separada em `/etc/cobaltdeck-agent/agent.key` (0600). No Master, `infrastructure.json` contém somente hashes. Se preferir instalar manualmente, use **Enrollment manual** no detalhe do servidor e `deploy/install-agent.sh` com o token lido por `read -s`.
+O Agent roda com usuário sem privilégios, usa HTTPS com validação de hostname/certificado e envia snapshots ao Master. O token permanente é cifrado com ChaCha20-Poly1305 em `agent.json` (0600); a chave fica separada em `/etc/cobaltdeck-agent/agent.key` (0600). No Master, `infrastructure.json` contém somente hashes. A instalação automática usa a mesma senha SSH para `sudo` quando nenhuma senha sudo separada é informada. Para instalações manuais avançadas, o instalador `deploy/install-agent.sh` continua disponível no repositório.
 
 ---
 

@@ -216,10 +216,11 @@ Regras gerais:
 - `name`: 1–64 caracteres sem controles; `address`: 1–255 sem espaços nem
   `://`; endereço duplicado é recusado.
 - `POST /nodes/provision` aceita `address`, `ssh_port`, `ssh_user`, `password`
-  ou `private_key`/`key_passphrase`, `sudo_password` opcional, `name`,
-  `platform` e `node_id` opcional para reinstalar em cadastro existente.
-  Responde `{node, probe}` em sucesso; em falha de instalação responde 502 com
-  `{detail, node_id, node}`, mantendo o cadastro para nova tentativa.
+  ou `private_key`/`key_passphrase`, `sudo_password` opcional (se vazio, usa a
+  senha SSH no `sudo -S`), `name`, `platform` e `node_id` opcional para
+  reinstalar em cadastro existente. Responde `{node, probe}` em sucesso; em
+  falha de instalação responde 502 com `{detail, node_id, node}`, mantendo o
+  cadastro para nova tentativa.
 - O Node `local` só permite alterar `connections`.
 - Remover um Node não apaga eventos/auditoria.
 
@@ -241,7 +242,8 @@ Todas as conexões são validadas no backend antes de serem persistidas.
   chave privada também fica em arquivo temporário `0600`. Tudo é removido no
   `Drop`, inclusive em timeout; o processo SSH é encerrado ao expirar.
 - O diagnóstico remoto roda como root quando o login já é root, ou via
-  `sudo -n`/`sudo -S` (senha opcional em stdin). Ele exige Linux e systemd,
+  `sudo -n`/`sudo -S` (senha em stdin; se `sudo_password` não for informado,
+  usa a mesma senha SSH). Ele exige Linux e systemd,
   confere arquitetura compatível com o Agent do Master e procura CobaltDeck em
   `/opt/painel`, `/var/lib/painel` e `painel.service`.
 - Se encontrar um painel existente, lê apenas `settings.json` (resumo de
@@ -322,7 +324,7 @@ Todas as conexões são validadas no backend antes de serem persistidas.
 | Executar ação de energia |  | ✓ | ✓ |
 | Executar regra de exportação |  | ✓ | ✓ |
 | Cadastrar/editar/remover Node e conexões |  |  | ✓ |
-| Instalar Agent automaticamente por SSH / gerar enrollment / testar contato |  |  | ✓ |
+| Instalar Agent automaticamente por SSH / testar contato |  |  | ✓ |
 | Alterar config e papéis / ler auditoria |  |  | ✓ |
 | Criar/editar/remover regra de exportação |  |  | ✓ |
 
@@ -403,9 +405,11 @@ privilégios. `deploy/cobaltdeck-agent.service` usa `NoNewPrivileges`,
   com confirmação ao desligar e aviso de preservação de servidores,
   configurações e históricos.
 - Abas: **Servidores**, **Eventos**, **Exportação** e **Acesso**.
-- **Adicionar servidor** abre o formulário de acesso SSH (senha ou chave,
-  senha sudo opcional, opções avançadas recolhidas). O cadastro manual e o
-  enrollment manual ficam como alternativas explícitas.
+- **Adicionar servidor** abre um formulário simples com IP/hostname, usuário
+  com sudo e senha; porta SSH, nome amigável, chave privada e senha sudo
+  diferente ficam em **Opções avançadas** recolhidas. A lista mostra o botão
+  **Configurar** em servidores remotos sem Agent. O enrollment manual não é
+  exibido na UI (o endpoint permanece para automações avançadas).
 - O resultado do provisionamento mostra hostname/sistema, se o Agent ficou
   ativo, se havia painel existente e quantos servidores/configurações foram
   importados. O detalhe do servidor exibe os metadados de instalação e a

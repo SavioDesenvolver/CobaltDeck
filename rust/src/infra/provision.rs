@@ -833,7 +833,14 @@ impl SshProvisioner {
     }
 
     async fn run_root_script(&self, script: &str, timeout: Duration) -> Result<SshOutput, String> {
-        let wrapped = wrap_root_script(script, &self.request.sudo_password);
+        // Usuário comum com sudo: na falta de uma senha sudo separada, usa a
+        // mesma senha informada para o SSH (o caso mais comum).
+        let sudo_password = if self.request.sudo_password.is_empty() {
+            &self.request.password
+        } else {
+            &self.request.sudo_password
+        };
+        let wrapped = wrap_root_script(script, sudo_password);
         self.run_ssh("bash -s", wrapped.as_bytes(), timeout).await
     }
 
@@ -1422,6 +1429,10 @@ mod tests {
         assert!(stdin.contains("agent-binario"), "upload envia o binário pelo stdin");
         assert!(stdin.contains("cde_token_super_secreto"), "instalação envia o token pelo stdin");
         assert!(stdin.contains("sudo -S -p '' bash"));
+        assert!(
+            stdin.contains("printf '%s\\n' 'segredo-forte' | sudo -S -p '' bash"),
+            "sem senha sudo separada, usa a senha SSH para sudo"
+        );
         drop(session);
         assert!(!work_dir.exists());
         let _ = fs::remove_dir_all(dir);

@@ -193,6 +193,9 @@
     const failed = node.provisioning?.last_error
       ? '<span class="infra-cap infra-cap-bad" title="Última tentativa de instalação falhou">falha na instalação</span>'
       : '';
+    const configure = node.kind !== 'master' && !node.agent?.last_seen && can('admin')
+      ? `<button type="button" class="btn primary infra-mini" data-provision-node="${id}">Configurar</button>`
+      : '';
     return `<tr>
       <td><div class="infra-node-name"><b>${esc(node.name)}</b>${version}${provisioningOrigin(node)}${failed}</div><code>${id}</code></td>
       <td>${node.kind === 'master' ? '<span class="muted">Este Master</span>' : esc(node.address || '—')}</td>
@@ -200,7 +203,7 @@
       <td>${statusBadge(node.status)}</td>
       <td><div class="infra-caps">${capabilities(node)}${connectors ? `<span class="infra-caps-sep"></span>${connectors}` : ''}</div></td>
       <td>${esc(lastContact(node))}</td>
-      <td><div class="infra-row-actions"><button type="button" class="btn ghost infra-open" data-open-node="${id}">Abrir</button></div></td>
+      <td><div class="infra-row-actions">${configure}<button type="button" class="btn ghost infra-open" data-open-node="${id}">Abrir</button></div></td>
     </tr>`;
   }
 
@@ -246,7 +249,7 @@
       ? 'As métricas deste servidor são coletadas pelo próprio Master. Nenhum Agent é necessário.'
       : node.agent?.last_seen
         ? `Agent ${esc(node.agent.version || 'versão não informada')}; último contato em ${esc(fmtDate(node.agent.last_seen))}.`
-        : 'Nenhum Agent conectado ainda. Use “Instalar Agent automaticamente” informando o acesso SSH, ou gere um enrollment manual. O Agent faz push HTTPS ao Master, sem abrir porta de entrada no servidor.';
+        : 'Este servidor ainda não tem Agent. Clique em “Configurar servidor”, informe um usuário com sudo e a senha: o CobaltDeck conecta por SSH e faz toda a configuração automaticamente. O Agent faz push HTTPS ao Master, sem abrir porta de entrada no servidor.';
     const provisioningInfo = !isLocal && node.provisioning ? `
       <div class="infra-provision-box">
         <h3>Instalação e dados importados</h3>
@@ -275,8 +278,7 @@
         ${isLocal ? '' : `<button type="button" class="btn ghost" data-toggle-node="${esc(node.id)}">${node.enabled ? 'Desabilitar' : 'Habilitar'}</button>
         <button type="button" class="btn infra-danger" data-delete-node="${esc(node.id)}">Remover servidor</button>`}` : ''}
         ${can('admin') ? `<button type="button" class="btn ghost" data-test-node="${esc(node.id)}">Verificar contato</button>` : ''}
-        ${!isLocal && can('admin') ? `<button type="button" class="btn primary" data-provision-node="${esc(node.id)}">${node.agent?.last_seen ? 'Reinstalar Agent automaticamente' : 'Instalar Agent automaticamente'}</button>
-        <button type="button" class="btn ghost" data-enroll-node="${esc(node.id)}">Enrollment manual</button>` : ''}
+        ${!isLocal && can('admin') ? `<button type="button" class="btn primary" data-provision-node="${esc(node.id)}">${node.agent?.last_seen ? 'Reconfigurar Agent' : 'Configurar servidor'}</button>` : ''}
         ${isLocal && can('admin') ? `<button type="button" class="btn primary" data-edit-connections="${esc(node.id)}">Configurar conexões</button>` : ''}
       </div>`;
   }
@@ -792,46 +794,48 @@
   function openProvisionForm(node) {
     const editing = Boolean(node);
     const body = CD().openModal({
-      title: editing ? `Instalar Agent em ${node.name}` : 'Adicionar servidor',
-      subtitle: editing
-        ? 'Informe o acesso SSH. As credenciais são usadas somente nesta operação e não são salvas.'
-        : 'Informe o acesso SSH do servidor. O CobaltDeck instala e configura o Agent automaticamente e, se já existir um painel nesse servidor, importa os dados sem sobrescrever nada.',
+      title: editing ? `Configurar ${node.name}` : 'Adicionar servidor',
+      subtitle: 'O CobaltDeck conecta por SSH, instala o Agent e configura o servidor automaticamente. A senha é usada apenas nesta operação e não é salva.',
       wide: true,
       html: `<form id="infra-provision-form" class="infra-form">
+        <label class="field">IP ou hostname do servidor<input type="text" name="address" maxlength="255" required value="${esc(node?.address || '')}" placeholder="192.168.1.50 ou servidor.local" spellcheck="false" autocomplete="off"></label>
         <div class="infra-form-grid">
-          <label class="field">Nome (opcional)<input type="text" name="name" maxlength="64" value="${esc(node?.name || '')}" placeholder="Servidor do rack 02"></label>
-          <label class="field">Hostname ou IP<input type="text" name="address" maxlength="255" required value="${esc(node?.address || '')}" placeholder="10.0.0.20" spellcheck="false" autocomplete="off"></label>
-          <label class="field">Porta SSH<input type="number" name="ssh_port" min="1" max="65535" value="22" required></label>
-          <label class="field">Usuário SSH<input type="text" name="ssh_user" maxlength="32" required value="root" placeholder="root" spellcheck="false" autocomplete="username"></label>
+          <label class="field">Usuário com sudo<input type="text" name="ssh_user" maxlength="32" required value="" placeholder="root ou usuário com sudo" spellcheck="false" autocomplete="username"></label>
+          <label class="field" data-auth-password>Senha<input type="password" name="password" autocomplete="current-password"></label>
         </div>
-        <label class="field">Autenticação<select name="auth_mode">
-          <option value="password">Senha SSH</option>
-          <option value="key">Chave privada SSH</option>
-        </select></label>
-        <label class="field" data-auth-password>Senha SSH<input type="password" name="password" autocomplete="current-password"></label>
-        <div data-auth-key hidden>
-          <label class="field">Chave privada SSH<textarea name="private_key" rows="5" spellcheck="false" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea></label>
-          <label class="field">Senha da chave (opcional)<input type="password" name="key_passphrase" autocomplete="new-password"></label>
-        </div>
-        <label class="field">Senha sudo (opcional)<input type="password" name="sudo_password" autocomplete="new-password"><span class="muted">Deixe em branco se o usuário for root ou tiver sudo sem senha.</span></label>
         <details class="infra-advanced"><summary>Opções avançadas</summary>
-          <label class="field">Plataforma<input type="text" name="platform" maxlength="32" value="${esc(node?.platform || 'linux')}" placeholder="linux" spellcheck="false"></label>
+          <div class="infra-advanced-body">
+            <div class="infra-form-grid">
+              <label class="field">Nome amigável (opcional)<input type="text" name="name" maxlength="64" value="${esc(node?.name || '')}" placeholder="Servidor do rack 02"></label>
+              <label class="field">Porta SSH<input type="number" name="ssh_port" min="1" max="65535" value="22" required></label>
+            </div>
+            <label class="field">Autenticação<select name="auth_mode">
+              <option value="password">Senha SSH</option>
+              <option value="key">Chave privada SSH</option>
+            </select></label>
+            <div data-auth-key hidden>
+              <label class="field">Chave privada SSH<textarea name="private_key" rows="4" spellcheck="false" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea></label>
+              <label class="field">Senha da chave (opcional)<input type="password" name="key_passphrase" autocomplete="new-password"></label>
+            </div>
+            <label class="field">Senha sudo diferente (opcional)<input type="password" name="sudo_password" autocomplete="new-password"><span class="muted">Deixe em branco para usar a mesma senha do SSH no sudo.</span></label>
+            <label class="field">Plataforma<input type="text" name="platform" maxlength="32" value="${esc(node?.platform || 'linux')}" placeholder="linux" spellcheck="false"></label>
+          </div>
         </details>
-        <p class="note">O CobaltDeck usa OpenSSH para instalar o Agent e conectar o servidor ao Master. A senha/chave não é salva. O Agent recebe um enrollment de uso único e guarda o token permanente cifrado no próprio servidor.</p>
+        <p class="note">O painel usa OpenSSH para instalar o Agent, conectar o servidor ao Master e importar dados de um CobaltDeck que já exista nele. Nenhuma senha é salva.</p>
         <p class="form-error" id="infra-provision-error" role="alert"></p>
-        <p class="note infra-provision-progress" id="infra-provision-progress" hidden>Conectando por SSH, verificando o servidor e instalando o Agent… isso pode levar alguns minutos.</p>
+        <p class="note infra-provision-progress" id="infra-provision-progress" hidden>Conectando por SSH e configurando o servidor… isso pode levar alguns minutos.</p>
         <div class="infra-modal-actions">
-          ${editing ? '' : '<button type="button" class="btn ghost" id="infra-provision-manual">Cadastro manual</button>'}
           <button type="button" class="btn ghost" id="infra-provision-cancel">Cancelar</button>
-          <button type="submit" class="btn primary">${editing ? 'Instalar Agent' : 'Adicionar e instalar Agent'}</button>
+          <button type="submit" class="btn primary">${editing ? 'Configurar servidor' : 'Adicionar servidor'}</button>
         </div>
       </form>`,
     });
     const form = $('#infra-provision-form', body);
     const auth = form.elements.auth_mode;
+    const passwordField = $('[data-auth-password]', form);
     const syncAuth = () => {
       const useKey = auth.value === 'key';
-      $('[data-auth-password]', form).hidden = useKey;
+      passwordField.hidden = useKey;
       $('[data-auth-key]', form).hidden = !useKey;
       form.elements.password.required = !useKey;
       form.elements.private_key.required = useKey;
@@ -839,8 +843,6 @@
     auth.addEventListener('change', syncAuth);
     syncAuth();
     $('#infra-provision-cancel', body).addEventListener('click', () => CD().closeModal());
-    const manual = $('#infra-provision-manual', body);
-    if (manual) manual.addEventListener('click', () => openNodeForm(null));
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
       const submit = $('button[type=submit]', form);
@@ -884,10 +886,10 @@
   function openNodeForm(node) {
     const editing = Boolean(node);
     const body = CD().openModal({
-      title: editing ? `Editar ${node.name}` : 'Cadastro manual de servidor',
+      title: editing ? `Editar ${node.name}` : 'Cadastrar servidor manualmente',
       subtitle: editing
         ? 'Altera apenas os dados do cadastro; conexões e Agent são preservados.'
-        : 'Cadastro manual sem instalar o Agent. Para configurar tudo automaticamente, use “Adicionar servidor”.',
+        : 'Cadastro manual sem instalar o Agent.',
       html: `<form id="infra-node-form" class="infra-form">
         <label class="field">Nome amigável<input type="text" name="name" maxlength="64" required value="${esc(node?.name || '')}" placeholder="Servidor do rack 02"></label>
         <label class="field">Hostname ou IP<input type="text" name="address" maxlength="255" required value="${esc(node?.address || '')}" placeholder="10.0.0.20" spellcheck="false"></label>
@@ -918,7 +920,7 @@
           body: JSON.stringify(payload),
         });
         CD().closeModal();
-        CD().toast(editing ? 'Servidor atualizado.' : 'Servidor cadastrado. Use “Instalar Agent automaticamente” para conectá-lo.');
+        CD().toast(editing ? 'Servidor atualizado.' : 'Servidor cadastrado.');
         await reload();
       } catch (exception) {
         error.textContent = exception.message;
@@ -1069,36 +1071,6 @@
     });
   }
 
-  async function openEnrollment(node) {
-    try {
-      const [enrollment, master] = await Promise.all([
-        api(`/api/v1/infrastructure/nodes/${encodeURIComponent(node.id)}/enrollment`, {
-          method: 'POST', body: '{}',
-        }),
-        api('/api/v1/infrastructure/agent/master'),
-      ]);
-      const item = enrollment.enrollment;
-      const fingerprint = master.certificate_sha256;
-      const command = `read -rsp 'Enrollment: ' PANEL_AGENT_ENROLL_TOKEN; echo\nexport PANEL_AGENT_ENROLL_TOKEN\nsudo --preserve-env=PANEL_AGENT_ENROLL_TOKEN bash deploy/install-agent.sh --master '${location.origin}' --node-id '${node.id}'${fingerprint ? ` --fingerprint '${fingerprint}'` : ''}\nunset PANEL_AGENT_ENROLL_TOKEN`;
-      CD().openModal({
-        title: `Enrollment manual de ${node.name}`,
-        subtitle: 'Alternativa manual. O token é exibido uma única vez; não o envie por chat nem o grave em logs.',
-        wide: true,
-        html: `<div class="infra-enrollment">
-          <p class="note warn">Enrollment de uso único, válido até ${esc(fmtDate(item.expires_at))}. Ao conectar, ele deixa de funcionar.</p>
-          <label class="field">Token de enrollment<input type="text" readonly value="${esc(item.token)}" onclick="this.select()" spellcheck="false"></label>
-          ${fingerprint ? `<label class="field">Fingerprint SHA-256 do Master<input type="text" readonly value="${esc(fingerprint)}" onclick="this.select()" spellcheck="false"></label>` : '<p class="note warn">O Master não expõe um certificado TLS direto. Valide o certificado do proxy HTTPS antes de instalar o Agent.</p>'}
-          <p>Com o repositório no servidor que será monitorado, execute:</p>
-          <pre class="infra-install-command">${esc(command)}</pre>
-          <p class="muted">O instalador valida o certificado, cria um usuário de serviço sem privilégios, faz o primeiro push e ativa o systemd. O token permanente fica cifrado no servidor; no Master fica apenas o hash.</p>
-          <div class="infra-modal-actions"><button type="button" class="btn primary" data-close>Concluir</button></div>
-        </div>`,
-      });
-    } catch (error) {
-      CD().toast(error.message, true);
-    }
-  }
-
   // ---------------------------------------------------------------------
   // Ações de workloads, energia e logs
   // ---------------------------------------------------------------------
@@ -1234,12 +1206,6 @@
       if (provision) {
         const node = cache.nodes.find((item) => item.id === provision.dataset.provisionNode);
         if (node && node.kind !== 'master') openProvisionForm(node);
-        return;
-      }
-      const enroll = event.target.closest('[data-enroll-node]');
-      if (enroll) {
-        const node = cache.nodes.find((item) => item.id === enroll.dataset.enrollNode);
-        if (node && node.kind !== 'master') await openEnrollment(node);
         return;
       }
       const editConn = event.target.closest('[data-edit-connections]');
