@@ -129,7 +129,7 @@ Recurso **opcional e desligado por padrão**, ativável em **Configurações →
 - Rotas novas sob `/api/v1/infrastructure/*`; no backend Python elas não existem e a seção fica oculta
 - **Agent Rust opcional por push HTTPS**, sem porta de entrada no Node, com coleta real de CPU, RAM, rede, filesystems e hardware
 - Enrollment de uso único com validade de 15 minutos; token permanente vinculado ao servidor, apenas como hash no Master e cifrado em repouso no Agent
-- Certificado autoassinado validado por fingerprint SHA-256; nenhuma opção para desabilitar TLS por padrão
+- Certificado autoassinado validado por fingerprint SHA-256; com o pin ativo o IP/hostname de acesso pode variar, sem opção para desabilitar TLS por padrão
 - Ring limitado de métricas por servidor, detecção de dados antigos/offline, reconexão com backoff, limites de payload e taxa
 - **Docker** local e remoto: inventário, logs limitados e ciclo de vida (`start`/`stop`/`restart`/`pause`/`unpause`) auditado; operações em servidores remotos vão na fila tipada do Agent
 - **Proxmox VE** por API HTTPS (VMs/LXC, storage e ciclo de vida) e **libvirt local** via `virsh` com URI allowlist; libvirt remoto é explicitamente indisponível
@@ -146,7 +146,7 @@ Limitações reais desta versão: consoles não implementados, libvirt remoto/lo
 2. Em **Servidores**, clique em **Adicionar servidor** e informe o IP/hostname, o usuário com sudo e a senha. Em **Opções avançadas** ficam porta SSH, nome amigável, chave privada e uma senha sudo diferente (quando não for a mesma do SSH).
 3. O CobaltDeck conecta por SSH, instala o Agent, configura o serviço e, se encontrar outro painel CobaltDeck no servidor, importa os dados dele. O resultado mostra o que foi encontrado e importado. Servidores remotos sem Agent também mostram o botão **Configurar** na lista.
 
-O Agent roda com usuário sem privilégios, usa HTTPS com validação de hostname/certificado e envia snapshots ao Master. O token permanente é cifrado com ChaCha20-Poly1305 em `agent.json` (0600); a chave fica separada em `/etc/cobaltdeck-agent/agent.key` (0600). No Master, `infrastructure.json` contém somente hashes. A instalação automática usa a mesma senha SSH para `sudo` quando nenhuma senha sudo separada é informada. Para instalações manuais avançadas, o instalador `deploy/install-agent.sh` continua disponível no repositório.
+O Agent roda com usuário sem privilégios, usa HTTPS com validação de certificado e fingerprint SHA-256 (o IP/hostname de acesso pode variar quando o certificado está fixado) e envia snapshots ao Master. O token permanente é cifrado com ChaCha20-Poly1305 em `agent.json` (0600); a chave fica separada em `/etc/cobaltdeck-agent/agent.key` (0600). No Master, `infrastructure.json` contém somente hashes. A instalação automática usa a mesma senha SSH para `sudo` quando nenhuma senha sudo separada é informada. Para instalações manuais avançadas, o instalador `deploy/install-agent.sh` continua disponível no repositório.
 
 ---
 

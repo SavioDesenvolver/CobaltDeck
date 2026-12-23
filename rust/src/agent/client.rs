@@ -347,6 +347,7 @@ fn build_http_client(
     if let Some(path) = ca_cert {
         let pem = std::fs::read(path)
             .map_err(|exc| format!("não foi possível ler o certificado {path}: {exc}"))?;
+        let mut pinned = false;
         if let Some(expected) = fingerprint {
             let actual = certificate_fingerprint(&pem)?;
             if normalize_fingerprint(expected) != actual {
@@ -356,12 +357,19 @@ fn build_http_client(
                     actual
                 ));
             }
+            pinned = true;
         }
         let certificate = reqwest::Certificate::from_pem(&pem)
             .map_err(|exc| format!("certificado do Master inválido: {exc}"))?;
         // Confiamos explicitamente no certificado informado, além das CAs
-        // públicas. Não desabilitamos validação TLS nem hostname.
+        // públicas. Quando o certificado é fixado por fingerprint SHA-256, a
+        // identidade do Master já está garantida pelo pin e o IP/hostname de
+        // acesso pode variar (outro endereço da máquina, NAT, DNS interno);
+        // a cadeia e a validade do certificado continuam sendo verificadas.
         builder = builder.add_root_certificate(certificate);
+        if pinned {
+            builder = builder.danger_accept_invalid_hostnames(true);
+        }
     } else if fingerprint.is_some() {
         return Err("--fingerprint exige --ca-cert.".into());
     }
@@ -469,5 +477,102 @@ mod tests {
         assert_eq!(retry_delay(10, 0), Duration::from_secs(10));
         assert!(retry_delay(10, 1) >= Duration::from_secs(10));
         assert!(retry_delay(10, 20) <= Duration::from_millis(61_000));
+    }
+
+    #[tokio::test]
+    async fn certificado_fixado_aceita_ip_diferente_do_san() {
+        let dir = std::env::temp_dir().join(format!(
+            "cobaltdeck-agent-tls-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        let generated = tokio::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                key.to_str().unwrap(),
+                "-out",
+                cert.to_str().unwrap(),
+                "-days",
+                "1",
+                "-subj",
+                "/CN=master.invalid",
+                "-addext",
+                "subjectAltName=DNS:master.invalid",
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await;
+        let Ok(generated) = generated else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return; // openssl CLI ausente: não torna o teste obrigatório
+        };
+        assert!(
+            generated.status.success(),
+            "falha ao gerar certificado de teste: {}",
+            String::from_utf8_lossy(&generated.stderr)
+        );
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let mut child = tokio::process::Command::new("openssl")
+            .args([
+                "s_server",
+                "-quiet",
+                "-accept",
+                &format!("127.0.0.1:{port}"),
+                "-cert",
+                cert.to_str().unwrap(),
+                "-key",
+                key.to_str().unwrap(),
+                "-www",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut ready = false;
+        for _ in 0..40 {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok()
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(ready, "servidor TLS de teste não iniciou");
+        let pem = std::fs::read(&cert).unwrap();
+        let fingerprint = certificate_fingerprint(&pem).unwrap();
+        let url = format!("https://127.0.0.1:{port}/");
+        let pinned =
+            build_http_client(Some(cert.to_str().unwrap()), Some(&fingerprint)).unwrap();
+        let response = pinned.get(&url).send().await;
+        assert!(
+            response.is_ok(),
+            "certificado fixado por fingerprint deve aceitar IP fora do SAN: {:?}",
+            response.err()
+        );
+        let unpinned = build_http_client(Some(cert.to_str().unwrap()), None).unwrap();
+        let response = unpinned.get(&url).send().await;
+        assert!(
+            response.is_err(),
+            "sem fingerprint, o hostname precisa continuar sendo validado"
+        );
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

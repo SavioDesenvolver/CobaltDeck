@@ -364,10 +364,13 @@ Regras:
 - **Push HTTPS** ao Master; não abre porta de entrada, socket Docker remoto ou
   shell.
 - Coleta real via `sysinfo`: CPU, RAM, swap, load, uptime, rede e filesystems.
-- Valida hostname, certificado e, quando informado, o fingerprint SHA-256 do
+- Valida certificado e, quando informado, o fingerprint SHA-256 do
   certificado do Master. O Agent usa TLS nativo (OpenSSL) para aceitar o
   autoassinado `CA:TRUE` gerado pelo instalador; o backend/updater continuam em
-  `rustls`. Não há `danger_accept_invalid_certs`.
+  `rustls`. Com o certificado fixado por fingerprint, o IP/hostname de acesso
+  pode variar (outro endereço da máquina, NAT ou DNS interno) sem abrir mão da
+  validação da cadeia; sem fingerprint, o hostname continua obrigatório. Não há
+  `danger_accept_invalid_certs`.
 - O token permanente fica cifrado no Node com ChaCha20-Poly1305 em `agent.json`
   (0600); a chave de 32 bytes fica em `/etc/cobaltdeck-agent/agent.key` (0600).
 - Reconexão com backoff exponencial e jitter; `--once` faz um único push;
