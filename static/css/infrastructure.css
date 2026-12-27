@@ -12,7 +12,7 @@
 .infra-conn-card .panel-head-row > div { min-width: 0; }
 
 .infra-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
-.infra-stat { min-width: 0; padding: 18px 20px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface); display: grid; gap: 7px; }
+.infra-stat { min-width: 0; padding: 14px 0; border-top: 1px solid var(--line); display: grid; gap: 7px; }
 .infra-stat > span { color: var(--muted); font-size: 13px; font-weight: 600; }
 .infra-stat > b { font-size: clamp(26px, 3vw, 38px); line-height: 1.05; font-variant-numeric: tabular-nums; }
 .infra-stat > b.infra-stat-small { font-size: clamp(17px, 1.8vw, 24px); line-height: 1.35; }
@@ -20,7 +20,7 @@
 .panel.infra-panel { max-width: none; }
 .infra-table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--r-sm); }
 .infra-table { width: 100%; border-collapse: collapse; font-size: 14px; }
-.infra-table th { padding: 11px 13px; text-align: left; color: var(--muted); background: var(--surface-2); font-size: 12px; text-transform: uppercase; letter-spacing: .035em; white-space: nowrap; }
+.infra-table th { padding: 11px 13px; text-align: left; color: var(--muted); background: var(--surface-2); font-size: 13px; font-weight: 600; white-space: nowrap; }
 .infra-table td { padding: 13px; border-top: 1px solid var(--line); vertical-align: middle; }
 .infra-table tbody tr:hover { background: color-mix(in srgb, var(--surface-2) 55%, transparent); }
 .infra-table code { color: var(--muted); font-size: 11.5px; }
@@ -30,16 +30,16 @@
 .infra-status { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; color: var(--muted); font-size: 13px; }
 .infra-status i { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
 .infra-status.ok { color: var(--ok); }
-.infra-status.ok i { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 18%, transparent); }
+.infra-status.ok i { background: var(--ok); }
 .infra-status.bad { color: var(--bad); }
 .infra-status.bad i { background: var(--bad); }
 .infra-status.warn { color: var(--warn); }
 .infra-status.warn i { background: var(--warn); }
 .infra-caps { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
-.infra-cap { display: inline-flex; align-items: center; padding: 3px 8px; border: 1px solid var(--line); border-radius: 99px; color: var(--muted); background: var(--surface-2); font-size: 11px; white-space: nowrap; }
+.infra-cap { display: inline-flex; align-items: center; padding: 3px 8px; border: 1px solid var(--line); border-radius: 4px; color: var(--muted); background: var(--surface-2); font-size: 11px; white-space: nowrap; }
 .infra-cap-bad { border-color: color-mix(in srgb, var(--bad) 55%, var(--line)); color: var(--bad); }
 .infra-details { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin: 0; }
-.infra-details > div { min-width: 0; padding: 11px 13px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); }
+.infra-details > div { min-width: 0; padding: 11px 0; border-top: 1px solid var(--line); }
 .infra-details dt { color: var(--muted); font-size: 12px; margin-bottom: 5px; }
 .infra-details dd { margin: 0; overflow-wrap: anywhere; }
 .infra-details h3, .infra-panel h3 { font-size: 14px; }
@@ -74,21 +74,20 @@
 .infra-conn-details[open] > summary { border-bottom: 1px solid var(--line); }
 .infra-conn-fields { display: grid; gap: 12px; padding: 14px 16px 16px; }
 .infra-modal-actions { display: flex; justify-content: flex-end; align-items: center; gap: 10px; margin-top: 8px; flex-wrap: wrap; }
-.infra-optional { padding: 3px 8px; border: 1px solid var(--line); border-radius: 99px; color: var(--muted); font-size: 11px; }
 .infra-provision-progress { margin: 0; }
-.infra-provision-box { display: grid; gap: 8px; padding: 14px 16px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); }
+.infra-provision-box { display: grid; gap: 8px; padding: 14px 0; border-top: 1px solid var(--line); }
 .infra-provision-result { display: grid; gap: 14px; }
 .infra-node-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 10px 0; }
-.infra-node-metrics > div { min-width: 0; padding: 13px 15px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); display: grid; gap: 6px; }
+.infra-node-metrics > div { min-width: 0; padding: 13px 0; border-top: 1px solid var(--line); display: grid; gap: 6px; }
 .infra-node-metrics span, .infra-node-metrics small { color: var(--muted); font-size: 12px; }
 .infra-node-metrics b { font-size: 17px; overflow-wrap: anywhere; }
 
 /* Abas e painéis do servidor */
-.infra-tabs { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; margin: 0; padding: 4px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); }
+.infra-tabs { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; margin: 0; border-bottom: 1px solid var(--line); }
 .infra-tabs-inner { margin: 12px 0 16px; }
-.infra-tab { padding: 8px 14px; border: 0; border-radius: calc(var(--r-sm) - 2px); background: transparent; color: var(--muted); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
-.infra-tab:hover { color: var(--text); background: color-mix(in srgb, var(--surface) 70%, transparent); }
-.infra-tab.active { color: var(--text); background: var(--surface); box-shadow: 0 1px 2px color-mix(in srgb, #000 12%, transparent); }
+.infra-tab { padding: 8px 14px; margin-bottom: -1px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
+.infra-tab:hover { color: var(--text); }
+.infra-tab.active { color: var(--text); border-bottom-color: var(--accent); }
 .infra-detail-status { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .infra-caps-sep { width: 1px; height: 14px; background: var(--line); margin: 0 2px; }
 .infra-row-actions { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; white-space: nowrap; }
@@ -99,18 +98,18 @@
 .infra-connector-notes .note { margin: 0; }
 .ok-note { color: var(--ok); }
 .infra-events { display: grid; gap: 8px; margin: 12px 0; }
-.infra-event { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 12px; padding: 11px 13px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); }
+.infra-event { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 12px; padding: 11px 0; border-top: 1px solid var(--line); }
 .infra-event-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .infra-event-head small { color: var(--muted); font-size: 12px; }
 .infra-event p { margin: 3px 0 0; font-size: 13px; }
 .infra-pre { margin: 10px 0; padding: 13px; max-height: 340px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); font-size: 12px; }
 .infra-log { max-height: 60vh; white-space: pre; overflow: auto; }
 .infra-conn-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-.infra-conn-card { min-width: 0; padding: 14px 16px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface); }
-.infra-conn-card.enabled { border-color: color-mix(in srgb, var(--ok) 38%, var(--line)); }
+.infra-conn-card { min-width: 0; padding: 14px 0; border-top: 1px solid var(--line); }
+.infra-conn-card.enabled .infra-cap { font-weight: 600; color: var(--text); }
 .infra-conn-card p { margin: 5px 0; font-size: 13px; overflow-wrap: anywhere; }
 .infra-power-head { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 12px 0; }
-.infra-power-head > div { min-width: 0; padding: 13px 15px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); display: grid; gap: 7px; }
+.infra-power-head > div { min-width: 0; padding: 13px 0; border-top: 1px solid var(--line); display: grid; gap: 7px; }
 .infra-power-head span { color: var(--muted); font-size: 12px; }
 .infra-power-head b { font-size: 15px; overflow-wrap: anywhere; }
 .infra-fieldset { display: grid; gap: 12px; margin: 0; padding: 14px 16px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface); }

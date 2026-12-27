@@ -13,6 +13,18 @@
   const nf0 = new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 0 });
   const clamp = (v, lo = 0, hi = 1) => Math.min(hi, Math.max(lo, v));
 
+  const actionPaths = {
+    close: 'M5 5l10 10M15 5L5 15',
+    refresh: 'M16 7a6.5 6.5 0 1 0 .5 5M16 3v4h-4',
+    download: 'M10 4v10M5 9l5 5 5-5M4 17h12',
+    view: 'M2 10s3-5 8-5 8 5 8 5-3 5-8 5-8-5-8-5zM12 10a2 2 0 1 1-4 0 2 2 0 1 1 4 0z',
+    moveCopy: 'M3 6h14m-4-4 4 4-4 4M17 14H3m4-4-4 4 4 4',
+    rename: 'M4 12l9-9 4 4-9 9-5 1 1-5zM11 5l4 4',
+    delete: 'M3 5h14M7 5V3h6v2M5 5l1 12h8l1-12M8 8v6m4-6v6',
+    link: 'M8 12l4-4M7 9l-2 2a2.8 2.8 0 0 0 4 4l2-2m-2-6 2-2a2.8 2.8 0 0 1 4 4l-2 2',
+  };
+  const actionIcon = (name) => `<svg class="action-icon" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="${actionPaths[name]}" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+
   function fmtBytes(n) {
     if (n == null) return '—';
     const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
@@ -236,7 +248,7 @@
     constructor(canvas, opts) {
       this.canvas = canvas;
       this.ctx = canvas.getContext('2d');
-      this.o = { window: 90, max: null, fmt: String, glow: false, autoFeed: true, ...opts };
+      this.o = { window: 90, max: null, fmt: String, autoFeed: true, ...opts };
       this.rows = [];
       this.hover = null;
       this.w = 0;
@@ -312,7 +324,6 @@
         ctx.lineWidth = 2;
         ctx.lineJoin = 'round';
         ctx.strokeStyle = color;
-        if (o.glow) { ctx.shadowColor = color; ctx.shadowBlur = 12; }
         ctx.stroke();
         ctx.restore();
         ctx.lineTo(xAt(n - 1), H - padB);
@@ -366,7 +377,7 @@
       <div class="modal-card${wide ? ' wide' : ''}" role="dialog" aria-modal="true" aria-labelledby="modal-title">
         <header>
           <div><h2 id="modal-title">${esc(title)}</h2>${subtitle ? `<p>${esc(subtitle)}</p>` : ''}</div>
-          <button type="button" class="icon-btn" data-close aria-label="Fechar">✕</button>
+          <button type="button" class="icon-btn" data-close aria-label="Fechar">${actionIcon('close')}</button>
         </header>
         <div class="modal-body">${html}</div>
       </div>`;
@@ -447,7 +458,7 @@
         <div><span class="k">Carga média</span><strong id="i-load">—</strong></div>
         <div><span class="k">Processador</span><strong id="i-cpu"></strong></div>
       </section>
-      <div class="bento">
+      <div class="bento bento-overview">
         ${tileHtml({
           id: 'cpu', cls: 'tile-cpu', title: 'Processador', hint: 'cpu-hint', label: 'Processador, ver processos',
           body: `<div class="readout"><span class="num" id="cpu-val">0</span><span class="unit">%</span></div>
@@ -481,7 +492,7 @@
     const canvases = $$('canvas', root);
     const mk = (i, opts) => new LiveChart(canvases[i], opts);
     const made = [
-      mk(0, { series: [{ color: '--c-cpu' }], max: 100, fmt: fmtPct, glow: true, rowFn: (h) => [h.cpu] }),
+      mk(0, { series: [{ color: '--c-cpu' }], max: 100, fmt: fmtPct, rowFn: (h) => [h.cpu] }),
       mk(1, { series: [{ color: '--c-pow' }], fmt: fmtWatts, rowFn: (h) => [h.w || 0] }),
       mk(2, { series: [{ color: '--c-ram' }], max: 100, fmt: fmtPct, rowFn: (h) => [h.ram] }),
       mk(3, { series: [{ color: '--c-up' }, { color: '--c-down' }], fmt: fmtRate, rowFn: (h) => [h.up, h.down] }),
@@ -631,7 +642,7 @@
         <div id="d-table"></div>`,
       onOpen(body) {
         const chart = new LiveChart($('canvas', body), isCpu
-          ? { series: [{ color: '--c-cpu' }], max: 100, window: 300, fmt: fmtPct, glow: true, rowFn: (h) => [h.cpu] }
+          ? { series: [{ color: '--c-cpu' }], max: 100, window: 300, fmt: fmtPct, rowFn: (h) => [h.cpu] }
           : { series: [{ color: '--c-ram' }], max: 100, window: 300, fmt: fmtPct, rowFn: (h) => [h.ram] });
         chart.feed();
         const table = makeTable(cols, isCpu ? 'cpu' : 'rss');
@@ -675,7 +686,7 @@
         </div>
         <div class="note" id="d-note"></div>`,
       onOpen(body) {
-        const chart = new LiveChart($('canvas', body), { series: [{ color: '--c-pow' }], window: 300, fmt: fmtWatts, glow: true, rowFn: (h) => [h.w || 0] });
+        const chart = new LiveChart($('canvas', body), { series: [{ color: '--c-pow' }], window: 300, fmt: fmtWatts, rowFn: (h) => [h.w || 0] });
         chart.feed();
         const stats = (m) => {
           const vals = store.hist.map((h) => h.w || 0);
@@ -1048,10 +1059,7 @@
         <label><input type="checkbox" id="s-dns"> Mostrar o nome do host nos destinos (DNS reverso)</label>
       </section>
       <section class="panel">
-        <div class="panel-head-row">
-          <h2>Leitor de fita LTO e CD/DVD</h2>
-          <span class="beta-pill">Beta</span>
-        </div>
+        <h2>Leitor de fita LTO e CD/DVD</h2>
         <p class="muted">Adiciona a aba <b>Mídias</b> abaixo de Arquivos para detectar unidades de fita LTO (<code>/dev/nst*</code>) e gravadores/leitores de CD/DVD (<code>/dev/sr*</code>), ler/extrair e gravar mídias em segundo plano.</p>
         <label class="toggle-row"><input type="checkbox" id="s-beta-media"> <span>Ativar suporte beta a leitor de fita LTO e CD/DVD</span></label>
       </section>
@@ -1180,7 +1188,7 @@
       const job = st.job || null;
       const src = st.source || {};
       const sha = cur.sha && cur.sha !== 'desconhecido' ? `commit ${esc(cur.sha.slice(0, 7))}` : 'build sem git';
-      const tags = [`<span class="update-tag">${esc(cur.branch || '—')} · ${sha}</span>`];
+      const tags = [`<span class="update-tag">${esc(cur.branch || '—')} (${sha})</span>`];
       if (last) {
         if (last.error) {
           tags.push('<span class="update-tag">Falha ao verificar</span>');
@@ -1192,10 +1200,10 @@
       }
       let html = `<b>Versão atual</b> <span>${esc(cur.version || '—')}</span> ${tags.join(' ')}`;
       const origemBranch = src.branch ? src.branch : 'automática';
-      html += `<div class="muted">Origem: ${esc(src.repo || '—')} · branch ${esc(origemBranch)}</div>`;
+      html += `<div class="muted">Origem: ${esc(src.repo || '—')} (branch ${esc(origemBranch)})</div>`;
       if (last && last.latest && !last.error) {
         const l = last.latest;
-        const quando = last.at ? ` · verificado em ${fmtQuando(last.at)}` : '';
+        const quando = last.at ? ` (verificação em ${fmtQuando(last.at)})` : '';
         if (l.kind === 'release') {
           html += `<div class="muted">Release ${esc(l.version || '')} publicada no GitHub${quando}</div>`;
           if (l.notes) html += `<div class="muted">${esc(String(l.notes).slice(0, 400))}</div>`;
@@ -1220,17 +1228,17 @@
       upd.apply.hidden = !(last && last.update_available && (!job || job.status !== 'running'));
       if (job && job.status === 'running') {
         upd.log.hidden = false;
-        let txt = job.steps.map((s) => `▸ ${s}`).join('\n');
+        let txt = job.steps.map((s) => `- ${s}`).join('\n');
         if (job.total) txt += `\n\nBaixando: ${fmtBytes(job.downloaded)} de ${fmtBytes(job.total)}`;
         else if (job.downloaded) txt += `\n\nBaixado: ${fmtBytes(job.downloaded)}`;
         upd.log.textContent = txt;
       } else if (job && job.status === 'failed') {
         upd.log.hidden = false;
-        upd.log.innerHTML = job.steps.map((s) => `▸ ${esc(s)}`).join('\n') + `\n<span class="err">✖ ${esc(job.error || 'Falha desconhecida')}</span>`;
+        upd.log.innerHTML = job.steps.map((s) => `- ${esc(s)}`).join('\n') + `\n<span class="err">Erro: ${esc(job.error || 'Falha desconhecida')}</span>`;
       } else if (job && job.status === 'done') {
         upd.log.hidden = false;
         const message = targetRunning(st, job.target) ? 'Versão instalada em execução.' : 'Atualização aplicada. Aguardando a nova versão…';
-        upd.log.innerHTML = job.steps.map((s) => `▸ ${esc(s)}`).join('\n') + `\n<span class="ok">✔ ${message}</span>`;
+        upd.log.innerHTML = job.steps.map((s) => `- ${esc(s)}`).join('\n') + `\n<span class="ok">${message}</span>`;
       }
       upd.check.disabled = Boolean(job && job.status === 'running');
       upd.apply.disabled = upd.check.disabled;
@@ -1297,12 +1305,12 @@
       upd.apply.disabled = true;
       upd.check.disabled = true;
       upd.log.hidden = false;
-      upd.log.textContent = '▸ Iniciando atualização…';
+      upd.log.textContent = 'Iniciando atualização…';
       try {
         renderUpdate(await api('/api/update/apply', { method: 'POST', body: '{}' }));
         pollJob();
       } catch (e) {
-        upd.log.innerHTML = `<span class="err">✖ ${esc(e.message)}</span>`;
+        upd.log.innerHTML = `<span class="err">Erro: ${esc(e.message)}</span>`;
         upd.check.disabled = false;
         upd.apply.disabled = false;
       }
@@ -1364,7 +1372,7 @@
             <div class="fm-path-box">
               <input type="text" class="fm-path-input" id="fm-path-input" spellcheck="false" aria-label="Caminho atual"/>
             </div>
-            <button type="button" class="fm-btn" id="fm-refresh" title="Atualizar" aria-label="Atualizar pasta">↻</button>
+            <button type="button" class="fm-btn" id="fm-refresh" title="Atualizar" aria-label="Atualizar pasta">${actionIcon('refresh')}</button>
             <div class="fm-toolbar-sep"></div>
             <button type="button" class="fm-btn" id="fm-mkdir" title="Nova pasta" aria-label="Nova pasta">
               <svg viewBox="0 0 20 20"><path d="M3 5a2 2 0 0 1 2-2h3l2 2h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM10 9v4M8 11h4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -1385,7 +1393,7 @@
             <button type="button" class="fm-btn-sm" id="fm-sel-cut">Recortar</button>
             <button type="button" class="fm-btn-sm primary" id="fm-sel-move-to">Mover / Copiar para…</button>
             <button type="button" class="fm-btn-sm danger" id="fm-sel-del">Excluir</button>
-            <button type="button" class="fm-btn-sm" id="fm-sel-clear" aria-label="Limpar seleção">✕</button>
+            <button type="button" class="fm-btn-sm" id="fm-sel-clear" aria-label="Limpar seleção">${actionIcon('close')}</button>
           </div>
           <div class="fm-entries" id="fm-entries" role="grid" aria-label="Arquivos e pastas">
             <div class="fm-loading">Carregando…</div>
@@ -1466,7 +1474,7 @@
             <button type="button" class="fm-place" data-path="${esc(m.path)}" data-mount-id="${esc(m.id)}" data-mounted="${m.mounted}" title="${esc(m.source)}">
               ${placeIco.net}<span>${esc(m.name)}</span><small>${esc(m.kind.toUpperCase())}</small>
             </button>
-            ${m.external ? '' : `<button type="button" class="fm-mount-del" data-unmount="${esc(m.id)}" title="Desmontar / remover" aria-label="Remover ${esc(m.name)}">✕</button>`}
+            ${m.external ? '' : `<button type="button" class="fm-mount-del" data-unmount="${esc(m.id)}" title="Desmontar / remover" aria-label="Remover ${esc(m.name)}">${actionIcon('close')}</button>`}
           </li>`).join('')
         : '<li class="fm-empty-side">Nenhum SMB/FTP montado</li>';
 
@@ -1526,15 +1534,15 @@
                      aria-label="${esc(e.name)}${e.is_dir ? ', pasta' : ''}" data-name="${esc(e.name)}">
           <div class="fm-check"><input type="checkbox" aria-label="Selecionar ${esc(e.name)}" ${sel ? 'checked' : ''}></div>
           <div class="fm-icon">${fileIcon(e)}</div>
-          <div class="fm-name">${esc(e.name)}${e.is_link ? ' <span class="fm-link-badge">↗</span>' : ''}</div>
+          <div class="fm-name">${esc(e.name)}${e.is_link ? ` <span class="fm-link-badge" role="img" aria-label="Link simbólico" title="Link simbólico">${actionIcon('link')}</span>` : ''}</div>
           <div class="fm-size">${size}</div>
           <div class="fm-mtime">${mtime}</div>
           <div class="fm-actions">
-            ${!e.is_dir ? `<button type="button" class="fm-action-btn" data-action="download" title="Baixar">↓</button>` : ''}
-            ${!e.is_dir && e.viewable ? `<button type="button" class="fm-action-btn" data-action="view" title="Visualizar">👁</button>` : ''}
-            <button type="button" class="fm-action-btn" data-action="moveto" title="Mover ou copiar para…">⇄</button>
-            <button type="button" class="fm-action-btn" data-action="rename" title="Renomear">✎</button>
-            <button type="button" class="fm-action-btn danger" data-action="delete" title="Excluir">✕</button>
+            ${!e.is_dir ? `<button type="button" class="fm-action-btn" data-action="download" title="Baixar" aria-label="Baixar">${actionIcon('download')}</button>` : ''}
+            ${!e.is_dir && e.viewable ? `<button type="button" class="fm-action-btn" data-action="view" title="Visualizar" aria-label="Visualizar">${actionIcon('view')}</button>` : ''}
+            <button type="button" class="fm-action-btn" data-action="moveto" title="Mover ou copiar para…" aria-label="Mover ou copiar para…">${actionIcon('moveCopy')}</button>
+            <button type="button" class="fm-action-btn" data-action="rename" title="Renomear" aria-label="Renomear">${actionIcon('rename')}</button>
+            <button type="button" class="fm-action-btn danger" data-action="delete" title="Excluir" aria-label="Excluir">${actionIcon('delete')}</button>
           </div>
         </div>`;
       }).join('');
@@ -1698,7 +1706,7 @@
       const upHtml = uploads.map((u) => `
         <li class="fm-transfer ${u.state}">
           <div class="fm-tf-top">
-            <span class="fm-tf-name">↑ Enviando: ${esc(u.name)}</span>
+            <span class="fm-tf-name">Enviando: ${esc(u.name)}</span>
             <span class="fm-tf-pct">${esc(u.label)}</span>
           </div>
           <div class="fm-tf-bar"><i style="width:${u.pct}%"></i></div>
@@ -1707,14 +1715,14 @@
       const jobHtml = serverJobs.map((j) => {
         const pct = j.bytes_total > 0 ? Math.min(100, Math.round((j.bytes_done / j.bytes_total) * 100)) : (j.status === 'done' ? 100 : 0);
         const cls = j.status === 'done' ? 'done' : (j.status === 'error' || j.status === 'cancelled') ? 'err' : '';
-        const opLabel = j.op === 'move' ? '⇄ Mover' : '⧉ Copiar';
-        const speed = j.speed_bps ? ` · ${fmtRate(j.speed_bps)}` : '';
+        const opLabel = j.op === 'move' ? 'Mover' : 'Copiar';
+        const speed = j.speed_bps ? `, ${fmtRate(j.speed_bps)}` : '';
         const progressText = j.bytes_total ? `${fmtBytes(j.bytes_done)} / ${fmtBytes(j.bytes_total)} (${pct}%)${speed}` : (JOB_STATUS[j.status] || j.status);
         const active = j.status === 'running' || j.status === 'queued';
         return `
           <li class="fm-transfer ${cls}">
             <div class="fm-tf-top">
-              <span class="fm-tf-name">${opLabel}: ${esc(j.label)} → ${esc(j.dst_dir)}</span>
+              <span class="fm-tf-name">${opLabel} ${esc(j.label)} para ${esc(j.dst_dir)}</span>
               <span class="fm-tf-pct">${esc(j.status === 'error' ? (j.error || 'Erro') : (JOB_STATUS[j.status] || j.status))}</span>
               ${active ? `<button type="button" class="fm-btn-sm danger" data-cancel-job="${esc(j.id)}">Cancelar</button>` : ''}
             </div>
@@ -1965,12 +1973,12 @@
             renderTransfers();
           });
           rec.pct = 100;
-          rec.label = '✓';
+          rec.label = 'OK';
           rec.state = 'done';
           renderTransfers();
           toast(`${file.name} enviado.`);
         } catch (err) {
-          rec.label = '✕';
+          rec.label = 'Falha';
           rec.state = 'err';
           renderTransfers();
           toast(`${file.name}: ${err.message}`, true);
@@ -2400,7 +2408,7 @@
       btn.type = 'button';
       btn.className = 'term-tab';
       btn.dataset.id = String(id);
-      btn.innerHTML = `Terminal ${tabSeq}<span class="term-tab-close" data-close="${id}" title="Fechar aba">✕</span>`;
+      btn.innerHTML = `Terminal ${tabSeq}<span class="term-tab-close" data-close="${id}" title="Fechar aba">${actionIcon('close')}</span>`;
       tabbar.insertBefore(btn, $('#term-newtab', root));
 
       const pane = document.createElement('div');
@@ -2645,12 +2653,9 @@
     root.innerHTML = `
       <div class="media-top">
         <div class="page-head" style="margin-bottom:0;">
-          <div class="panel-head-row">
-            <p>Unidades de fita LTO (<code>/dev/nst*</code>) e gravadores/leitores de CD/DVD (<code>/dev/sr*</code>).</p>
-            <span class="beta-pill">Beta</span>
-          </div>
+          <p>Suporte em beta a unidades de fita LTO (<code>/dev/nst*</code>) e gravadores/leitores de CD/DVD (<code>/dev/sr*</code>).</p>
         </div>
-        <button type="button" class="btn" id="md-refresh">↻ Atualizar unidades</button>
+        <button type="button" class="btn" id="md-refresh">Atualizar unidades</button>
       </div>
       <div class="media-tools" id="md-tools"></div>
       <div id="md-tools-warn" class="note" hidden></div>
@@ -2696,7 +2701,7 @@
       container.innerHTML = `
         <div class="panel" style="max-width:none; margin:8px 0 0; padding:14px;">
           <div class="toolbar" style="gap:8px;">
-            <button type="button" class="fm-btn-sm" data-pk-up>↑ Acima</button>
+            <button type="button" class="fm-btn-sm" data-pk-up>Acima</button>
             <input type="text" data-pk-path style="flex:1;min-width:140px;background:var(--surface-2);border:1px solid var(--line);border-radius:var(--r-sm);padding:6px 10px;" value="${esc(curPath)}">
             <button type="button" class="fm-btn-sm" data-pk-go>Abrir</button>
           </div>
@@ -2835,7 +2840,7 @@
               <div class="media-ico lto">${MEDIA_ICO.lto}</div>
               <div style="min-width:0;">
                 <div class="media-title">${esc(d.model)}</div>
-                <div class="media-sub">${esc(d.device)}${d.rev ? ` · fw ${esc(d.rev)}` : ''}</div>
+                <div class="media-sub">${esc(d.device)}${d.rev ? ` (fw ${esc(d.rev)})` : ''}</div>
               </div>
             </div>
             <div class="tags">${tags.join('')}</div>
@@ -2874,7 +2879,7 @@
               <div class="media-ico optical">${MEDIA_ICO.optical}</div>
               <div style="min-width:0;">
                 <div class="media-title">${esc(d.model)}</div>
-                <div class="media-sub">${esc(d.device)}${d.capabilities && d.capabilities.length ? ` · ${esc(d.capabilities.join(', '))}` : ''}</div>
+                <div class="media-sub">${esc(d.device)}${d.capabilities && d.capabilities.length ? ` (${esc(d.capabilities.join(', '))})` : ''}</div>
               </div>
             </div>
             <div class="tags">${tags.join('')}</div>
@@ -2920,7 +2925,7 @@
               ${j.kind === 'lto_list' && j.entries && j.entries.length ? `<button type="button" class="fm-btn-sm primary" data-job-entries="${esc(j.id)}">Ver índice (${j.entries.length})</button>` : ''}
               ${j.logs && j.logs.length ? `<button type="button" class="fm-btn-sm" data-job-log="${esc(j.id)}">Ver log</button>` : ''}
             </div>
-            ${j.current_file || metaParts.length ? `<div class="fm-tf-meta"><span>${esc(j.current_file || '')}</span><span>${esc(metaParts.join(' · '))}</span></div>` : ''}
+            ${j.current_file || metaParts.length ? `<div class="fm-tf-meta"><span>${esc(j.current_file || '')}</span><span>${esc(metaParts.join(', '))}</span></div>` : ''}
             ${j.error && j.status === 'error' ? `<div class="form-error" style="min-height:0;">${esc(j.error)}</div>` : ''}
             <div class="fm-tf-bar"><i style="width:${pct}%"></i></div>
           </div>`;
@@ -3403,7 +3408,7 @@
                   <button type="button" class="fm-btn-sm" data-fan-pct="50">50%</button>
                   <button type="button" class="fm-btn-sm" data-fan-pct="75">75%</button>
                   <button type="button" class="fm-btn-sm" data-fan-pct="100">100%</button>
-                  <button type="button" class="fm-btn-sm" id="ip-fan-auto">↺ Automático</button>
+                  <button type="button" class="fm-btn-sm" id="ip-fan-auto">Automático</button>
                 </div>
                 <select class="fan-profile" id="ip-fan-profile" aria-label="Perfil de controle da BMC">
                   ${Object.entries(PROFILE_LABEL).filter(([k]) => k !== 'unknown').map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('')}
@@ -3449,9 +3454,9 @@
         </div>
       </div>`;
 
-    const cPow = new LiveChart($('#ip-c-pow', root), { series: [{ color: '--c-pow' }], fmt: fmtWatts, glow: true, autoFeed: false, rowFn: (h) => [h.w || 0] });
-    const cFan = new LiveChart($('#ip-c-fan', root), { series: [{ color: '--c-up' }, { color: '--c-cpu' }], fmt: fmtRpm, glow: true, autoFeed: false, rowFn: (h) => [h.fan_avg || 0, (h.fans && h.fans[0]) || 0] });
-    const cTemp = new LiveChart($('#ip-c-temp', root), { series: [{ color: '--c-pow' }, { color: '--c-ram' }], fmt: fmtTemp, glow: true, autoFeed: false, rowFn: (h) => [h.temp_max || 0, h.temp_avg || 0] });
+    const cPow = new LiveChart($('#ip-c-pow', root), { series: [{ color: '--c-pow' }], fmt: fmtWatts, autoFeed: false, rowFn: (h) => [h.w || 0] });
+    const cFan = new LiveChart($('#ip-c-fan', root), { series: [{ color: '--c-up' }, { color: '--c-cpu' }], fmt: fmtRpm, autoFeed: false, rowFn: (h) => [h.fan_avg || 0, (h.fans && h.fans[0]) || 0] });
+    const cTemp = new LiveChart($('#ip-c-temp', root), { series: [{ color: '--c-pow' }, { color: '--c-ram' }], fmt: fmtTemp, autoFeed: false, rowFn: (h) => [h.temp_max || 0, h.temp_avg || 0] });
     viewCleanup.push(() => { cPow.destroy(); cFan.destroy(); cTemp.destroy(); });
 
     const rangeEl = $('#ip-fan-range', root);
@@ -3497,7 +3502,7 @@
       lastData = d;
       const bmc = d.bmc || {};
       setText($('#ip-mfg', root), bmc.manufacturer || (d.available ? 'BMC IPMI' : 'Indisponível'));
-      setText($('#ip-fw', root), [bmc.product, bmc.firmware ? `fw ${bmc.firmware}` : null].filter(Boolean).join(' · ') || '—');
+      setText($('#ip-fw', root), [bmc.product, bmc.firmware ? `fw ${bmc.firmware}` : null].filter(Boolean).join(', ') || '—');
 
       const ctl = d.fan_control || {};
       const isManual = ctl.mode === 'manual';
@@ -3524,14 +3529,14 @@
       setText($('#ip-pow-val', root), dispPow != null ? nf1.format(dispPow) : '—');
       const dcmi = d.dcmi;
       if (dcmi && (dcmi.min_w != null || dcmi.max_w != null || dcmi.avg_w != null)) {
-        $('#ip-pow-sub', root).innerHTML = `Mín <b>${dcmi.min_w != null ? fmtWatts(dcmi.min_w) : '—'}</b> · Médio <b>${dcmi.avg_w != null ? fmtWatts(dcmi.avg_w) : '—'}</b> · Máx <b>${dcmi.max_w != null ? fmtWatts(dcmi.max_w) : '—'}</b>`;
-        setText($('#ip-pow-hint', root), 'DCMI em tempo real');
+        $('#ip-pow-sub', root).innerHTML = `Mín <b>${dcmi.min_w != null ? fmtWatts(dcmi.min_w) : '—'}</b>, Médio <b>${dcmi.avg_w != null ? fmtWatts(dcmi.avg_w) : '—'}</b>, Máx <b>${dcmi.max_w != null ? fmtWatts(dcmi.max_w) : '—'}</b>`;
+        setText($('#ip-pow-hint', root), 'DCMI');
       } else if (hasIpmiPow) {
-        const pList = (d.powers || []).slice(0, 3).map((p) => `${esc(p.name)}: <b>${p.value != null ? nf1.format(p.value) : '—'} ${esc(p.unit)}</b>`).join(' · ');
+        const pList = (d.powers || []).slice(0, 3).map((p) => `${esc(p.name)}: <b>${p.value != null ? nf1.format(p.value) : '—'} ${esc(p.unit)}</b>`).join(', ');
         $('#ip-pow-sub', root).innerHTML = pList || 'Leitura IPMI';
         setText($('#ip-pow-hint', root), 'Sensores IPMI');
       } else if (d.fallback_power) {
-        $('#ip-pow-sub', root).innerHTML = `${esc(d.fallback_power.label)} · <span>BMC não expõe DCMI</span>`;
+        $('#ip-pow-sub', root).innerHTML = `${esc(d.fallback_power.label)} (<span>BMC não expõe DCMI</span>)`;
         setText($('#ip-pow-hint', root), d.fallback_power.estimated ? 'estimado (sistema)' : 'medido (sistema)');
       } else {
         $('#ip-pow-sub', root).innerHTML = 'Sem leitura de energia disponível';
@@ -3541,8 +3546,8 @@
       // Ventoinhas
       const fans = d.fans || [];
       setText($('#ip-fan-val', root), d.fan_avg_rpm != null ? nf0.format(d.fan_avg_rpm) : '—');
-      setText($('#ip-fan-hint', root), `${plural(fans.length, 'ventoinha', 'ventoinhas')} · ${isManual ? `Manual ${ctl.target_pct}%` : 'Automático'}`);
-      $('#ip-fan-sub', root).innerHTML = fans.slice(0, 4).map((f) => `${esc(f.name)}: <b>${f.value != null ? nf0.format(f.value) : '—'} RPM</b>`).join(' · ') || 'Nenhuma ventoinha reportada';
+      setText($('#ip-fan-hint', root), `${plural(fans.length, 'ventoinha', 'ventoinhas')} (${isManual ? `Manual ${ctl.target_pct}%` : 'Automático'})`);
+      $('#ip-fan-sub', root).innerHTML = fans.slice(0, 4).map((f) => `${esc(f.name)}: <b>${f.value != null ? nf0.format(f.value) : '—'} RPM</b>`).join(', ') || 'Nenhuma ventoinha reportada';
 
       if (!fanBusy) syncInputs(ctl.target_pct || 50);
       autoBtn.classList.toggle('primary', !isManual);
@@ -3555,7 +3560,7 @@
       // Temperaturas (prioriza sensores reais antes de margens negativas)
       const temps = (d.temps || []).slice().sort((a, b) => (b.value ?? -999) - (a.value ?? -999));
       setText($('#ip-temp-val', root), d.temp_max_c != null ? nf1.format(d.temp_max_c) : '—');
-      $('#ip-temp-sub', root).innerHTML = temps.slice(0, 4).map((t) => `${esc(t.name)}: <b>${t.value != null ? nf1.format(t.value) : '—'} °C</b>`).join(' · ') || 'Sem sensores térmicos';
+      $('#ip-temp-sub', root).innerHTML = temps.slice(0, 4).map((t) => `${esc(t.name)}: <b>${t.value != null ? nf1.format(t.value) : '—'} °C</b>`).join(', ') || 'Sem sensores térmicos';
 
       // Tensões
       const volts = d.voltages || [];
@@ -3831,7 +3836,7 @@
 
     const canvases = $$('canvas', root);
     const live = new LiveChart(canvases[0], {
-      series: [{ color: '--c-pow' }], fmt: fmtW, glow: true, rowFn: (h) => [h.w || 0],
+      series: [{ color: '--c-pow' }], fmt: fmtW, rowFn: (h) => [h.w || 0],
     });
     const bars = new BarChart(canvases[1], { fmtMax: (v) => fmtKwh(v) });
     const prof = new BarChart(canvases[2], { fmtMax: (v) => fmtKwh(v), highlight: -1 });
@@ -3899,7 +3904,7 @@
       const primeiro = points.length ? fmtDate(points[0].t) : '—';
       const ultimo = points.length ? fmtDate(points[points.length - 1].t + 86399) : '—';
       setText($('#en-bars-note', root), points.length
-        ? `Total ${primeiro.slice(0, 5)}–${ultimo.slice(0, 5)}: ${fmtKwh(total.kwh)} • ${fmtMoney(total.cost)} — pico de ${fmtW(peakW)}`
+        ? `Total ${primeiro.slice(0, 5)}–${ultimo.slice(0, 5)}: ${fmtKwh(total.kwh)} (${fmtMoney(total.cost)}), pico de ${fmtW(peakW)}`
         : 'Sem dados coletados ainda — o contador começa a registrar assim que o painel fica ligado.');
     }
 
@@ -3948,7 +3953,7 @@
 
     bars.o.fmtTip = (r) => [
       grouping === 'day' ? fmtDate(r.t) : xLabel(r, r.key),
-      `${fmtMoney(r.cost)} • ${fmtKwh(r.kwh)}`,
+      `${fmtMoney(r.cost)} (${fmtKwh(r.kwh)})`,
       r.wmax ? `pico ${fmtW(r.wmax)}` : '',
     ].filter(Boolean);
     prof.o.fmtTip = (r) => [
@@ -4071,10 +4076,12 @@
   let socketTimer = null;
   let socketDelay = 1000;
 
-  function setLive(ok) {
+  function setLive(state) {
     const el = $('#live');
-    el.className = `live ${ok ? 'ok' : 'bad'}`;
-    setText($('span', el), ok ? 'Ao vivo' : 'Reconectando');
+    if (!el) return;
+    el.className = state === 'bad' ? 'live bad' : 'live';
+    el.hidden = state === 'ok';
+    setText(el, state === 'bad' ? 'Desconectado' : 'Conectando');
   }
 
   function onSample(m) {
@@ -4095,7 +4102,7 @@
       if (m.type === 'hello') {
         store.sys = m.system;
         store.hist = m.history.map((h) => ({ ...h }));
-        setLive(true);
+        setLive('ok');
         refreshCharts();
         hooks.hello.slice().forEach((fn) => fn());
       } else if (m.type === 'sample') {
@@ -4103,7 +4110,7 @@
       }
     };
     socket.onclose = (ev) => {
-      setLive(false);
+      setLive('bad');
       if (!store.active) return;
       if (ev.code === 4401) { showLogin(); return; }
       socketTimer = setTimeout(connectSocket, socketDelay);
@@ -4150,6 +4157,7 @@
     setText($('#brand-host'), store.sys.hostname);
     setText($('#who'), store.user);
     if (!location.hash) history.replaceState(null, '', '#/overview');
+    setLive('connecting');
     connectSocket();
     route();
   }

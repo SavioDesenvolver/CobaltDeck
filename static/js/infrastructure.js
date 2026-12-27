@@ -83,7 +83,7 @@
     if (p.agent_installed) parts.push('Agent instalado');
     if (p.panel_found) parts.push(`Painel existente${p.panel_path ? ` em ${p.panel_path}` : ''}`);
     if (p.imported_nodes) parts.push(`${Number(p.imported_nodes)} servidor(es) importado(s)`);
-    return parts.join(' · ');
+    return parts.join(', ');
   }
 
   function provisioningOrigin(node) {
@@ -219,9 +219,9 @@
         <div><span>CPU</span><b>${m.cpu_pct == null ? '—' : `${CD().nf1.format(m.cpu_pct)}%`}</b></div>
         <div><span>RAM</span><b>${CD().fmtBytes(m.ram_used)} / ${CD().fmtBytes(m.ram_total)}</b><small>${ramPct}</small></div>
         <div><span>Armazenamento</span><b>${m.disks ? `${CD().fmtBytes(m.storage_used_bytes)} / ${CD().fmtBytes(m.storage_total_bytes)}` : '—'}</b><small>${m.disks == null ? 'Sem dados' : `${Number(m.disks)} sistemas de arquivos`}</small></div>
-        <div><span>Rede</span><b>↑ ${rate(m.net_up_bps)}</b><small>↓ ${rate(m.net_down_bps)}</small></div>
+        <div><span>Rede</span><b>Envio: ${rate(m.net_up_bps)}</b><small>Recebimento: ${rate(m.net_down_bps)}</small></div>
       </div>
-      <p class="muted">Coletado em ${esc(fmtDate(m.received_at))}${node.status === 'online' ? '' : ' · dados antigos, não representam o estado atual'}.</p>
+      <p class="muted">Coletado em ${esc(fmtDate(m.received_at))}.${node.status === 'online' ? '' : ' Os dados são antigos e não representam o estado atual.'}</p>
     </div>`;
   }
 
@@ -230,7 +230,7 @@
     return `<div class="panel-head-row">
         <div>
           <h2>${esc(node.name)}</h2>
-          <p class="muted">${esc(node.address || 'Este Master')} · <code>${esc(node.id)}</code></p>
+          <p class="muted">${esc(node.address || 'Este Master')} (<code>${esc(node.id)}</code>)</p>
         </div>
         <div class="infra-detail-status">${statusBadge(node.status)}${isLocal ? '<span class="infra-cap">Servidor local (Master)</span>' : ''}</div>
       </div>
@@ -378,7 +378,7 @@
       ${vmRows ? `<div class="infra-table-wrap"><table class="infra-table"><thead><tr><th>Nome</th><th>Tipo/imagem</th><th>Host</th><th>Estado</th><th>CPU</th><th>RAM</th><th>Ações</th></tr></thead><tbody>${vmRows}</tbody></table></div>` : '<p class="note">Nenhuma VM reportada pelos conectores habilitados.</p>'}
       <div class="panel-head-row"><h3>Containers</h3><span class="muted">${(data.containers || []).length} encontrados</span></div>
       ${containerRows ? `<div class="infra-table-wrap"><table class="infra-table"><thead><tr><th>Nome</th><th>Tipo/imagem</th><th>Host</th><th>Estado</th><th>CPU</th><th>RAM</th><th>Ações</th></tr></thead><tbody>${containerRows}</tbody></table></div>` : '<p class="note">Nenhum container reportado. Em servidores remotos, o Agent precisa estar instalado com acesso ao Docker local.</p>'}
-      ${operations.length ? `<h3>Últimas operações</h3><div class="infra-events">${operations.map((item) => `<div class="infra-event"><span>${item.ok ? '✓' : '✕'}</span><div><b>${esc(item.id)}</b><p>${esc(item.detail || '')}</p><small>${esc(fmtDate(item.finished_at))}</small></div></div>`).join('')}</div>` : ''}
+      ${operations.length ? `<h3>Últimas operações</h3><div class="infra-events">${operations.map((item) => `<div class="infra-event"><span>${item.ok ? 'OK' : 'Falha'}</span><div><b>${esc(item.id)}</b><p>${esc(item.detail || '')}</p><small>${esc(fmtDate(item.finished_at))}</small></div></div>`).join('')}</div>` : ''}
       <p class="note">Ações são executadas pelo Master quando o conector é local. Em servidores remotos, a operação entra numa fila tipada entregue no próximo contato do Agent; o resultado aparece acima. Nenhuma porta Docker, SSH ou VNC é exposta.</p>`;
   }
 
@@ -423,7 +423,7 @@
       </div>
       <p class="note">${esc(data.detail || '')}</p>
       <p class="muted">O estado de energia é sempre exibido separado do estado de rede/OS. Um servidor pode estar ligado e sem Agent, ou desligado e ainda respondendo ao BMC.</p>
-      ${wol.enabled ? `<p class="note">Wake-on-LAN: MAC <code>${esc(wol.mac || '—')}</code>, broadcast <code>${esc(wol.broadcast || '—')}</code>${wol.configured ? ' · senha SecureOn configurada' : ''}.</p>` : ''}
+      ${wol.enabled ? `<p class="note">Wake-on-LAN: MAC <code>${esc(wol.mac || '—')}</code>, broadcast <code>${esc(wol.broadcast || '—')}</code>${wol.configured ? ', senha SecureOn configurada' : ''}.</p>` : ''}
       <div class="infra-actions">${actions || '<span class="muted">Nenhuma ação de energia disponível para este servidor ou para o seu papel.</span>'}</div>
       <p class="note">Ações destrutivas exigem confirmação explícita. O envio de Wake-on-LAN não garante que o servidor ligue: depende de BIOS, NIC e configuração de rede.</p>`;
   }
@@ -491,12 +491,12 @@
       if (!document.contains(container)) return;
       const events = data.events || [];
       container.innerHTML = `
-        <div class="panel-head-row"><h2>Eventos</h2><span class="muted">${events.length} eventos · retenção de ${Number(data.retention_hours || 0)}h</span></div>
+        <div class="panel-head-row"><h2>Eventos</h2><span class="muted">${events.length} eventos (retenção de ${Number(data.retention_hours || 0)}h)</span></div>
         <p class="note">Eventos operacionais do Data Center Mode. A auditoria administrativa completa fica disponível apenas para administradores na API <code>/audit</code>.</p>
         ${events.length ? `<div class="infra-events">${events.map((event) => `<div class="infra-event">
           <div>${severityBadge(event.severity)}</div>
           <div><div class="infra-event-head"><b>${esc(event.message || event.kind)}</b><small>${esc(fmtDate(event.at))}</small></div>
-          <p class="muted">${esc(event.kind)}${event.node_id ? ` · Servidor <code>${esc(event.node_id)}</code>` : ''}</p></div>
+          <p class="muted">${esc(event.kind)}${event.node_id ? `, servidor <code>${esc(event.node_id)}</code>` : ''}</p></div>
         </div>`).join('')}</div>` : '<p class="note">Nenhum evento dentro da janela de retenção.</p>'}`;
     } catch (error) {
       if (document.contains(container)) container.innerHTML = `<div class="note warn">${esc(error.message)}</div>`;
@@ -587,7 +587,7 @@
 
   function exportRow(job) {
     const last = job.last_result
-      ? `${job.last_result.result === 'ok' ? 'OK' : 'Falha'} · ${CD().fmtBytes(job.last_result.bytes || 0)} · ${esc(fmtDate(job.last_run_at))}`
+      ? `${job.last_result.result === 'ok' ? 'OK' : 'Falha'}, ${CD().fmtBytes(job.last_result.bytes || 0)}, ${esc(fmtDate(job.last_run_at))}`
       : 'Nunca executada';
     const interval = Number(job.interval_secs || 0) === 0
       ? 'Manual'
@@ -772,7 +772,7 @@
         <p class="note ok-note"><b>${esc(node.name || probe.hostname || 'Servidor')}</b>${node.address ? ` (${esc(node.address)})` : ''} está cadastrado e com o Agent ativo.</p>
         <dl class="infra-details">
           <div><dt>Hostname remoto</dt><dd>${esc(probe.hostname || '—')}</dd></div>
-          <div><dt>Sistema</dt><dd>${esc([probe.os, probe.arch].filter(Boolean).join(' · ') || '—')}</dd></div>
+          <div><dt>Sistema</dt><dd>${esc([probe.os, probe.arch].filter(Boolean).join(', ') || '—')}</dd></div>
           <div><dt>Agent</dt><dd>Instalado e ativo</dd></div>
         </dl>
         ${probe.panel_found
@@ -1198,8 +1198,8 @@
     const ram = local.ram_used == null ? '—' : `${CD().fmtBytes(local.ram_used)} de ${CD().fmtBytes(local.ram_total)}`;
     container.innerHTML = `
       <section class="infra-stats" aria-label="Resumo dos servidores">
-        <div class="infra-stat"><span>Servidores cadastrados</span><b>${Number(counts.total || 0)}</b><small>${Number(counts.online || 0)} online · ${Number(counts.offline || 0)} offline</small></div>
-        <div class="infra-stat"><span>Precisam de atenção</span><b>${Number(counts.unknown || 0) + Number(counts.degraded || 0)}</b><small>${Number(counts.unknown || 0)} desconhecidos · ${Number(counts.degraded || 0)} com dados antigos</small></div>
+        <div class="infra-stat"><span>Servidores cadastrados</span><b>${Number(counts.total || 0)}</b><small>${Number(counts.online || 0)} online, ${Number(counts.offline || 0)} offline</small></div>
+        <div class="infra-stat"><span>Precisam de atenção</span><b>${Number(counts.unknown || 0) + Number(counts.degraded || 0)}</b><small>${Number(counts.unknown || 0)} desconhecidos, ${Number(counts.degraded || 0)} com dados antigos</small></div>
         <div class="infra-stat"><span>CPU deste servidor</span><b>${cpu}</b><small>Valor do Master, não uma soma entre servidores</small></div>
         <div class="infra-stat"><span>RAM deste servidor</span><b class="infra-stat-small">${ram}</b><small>${local.ram_pct == null ? 'Sem amostra' : `${CD().nf1.format(local.ram_pct)}% utilizada`}</small></div>
       </section>
@@ -1383,6 +1383,7 @@
     if (!isCurrent()) return;
     cache = { nodes: nodesData.nodes || [], overview };
     const tab = activeParams.get('tab') || 'nodes';
+    const user = config.access?.user;
     root.innerHTML = `
       <div class="infra-page">
         <div class="infra-toolbar">
@@ -1390,7 +1391,7 @@
             <p class="muted">O Master é o servidor que hospeda este painel.</p>
           </div>
           <div class="infra-actions">
-            <span class="infra-cap" title="Papel efetivo do usuário">${esc(config.access?.user || '')} · ${esc(currentRole)}</span>
+            <span class="infra-cap" title="Papel efetivo do usuário">${user ? `${esc(user)} (${esc(currentRole)})` : esc(currentRole)}</span>
             <button type="button" class="btn ghost" id="infra-refresh">Atualizar</button>
             ${can('admin') ? '<button type="button" class="btn primary" id="infra-add">Adicionar servidor</button>' : ''}
           </div>
@@ -1438,8 +1439,8 @@
     const canManage = (ROLE_RANK[config.access?.role] || 1) >= ROLE_RANK.admin;
     section.hidden = false;
     section.innerHTML = `
-      <div class="panel-head-row"><h2>Gerenciamento de servidores</h2><span class="infra-optional">Opcional · Data Center Mode</span></div>
-      <p class="muted">Adicione outros servidores informando o acesso SSH; o CobaltDeck instala o Agent automaticamente e importa os dados de um painel que já exista neles.</p>
+      <h2>Gerenciamento de servidores</h2>
+      <p class="muted">Recurso opcional do Data Center Mode. Adicione outros servidores informando o acesso SSH; o CobaltDeck instala o Agent automaticamente e importa os dados de um painel que já exista neles.</p>
       <label class="toggle-row"><input type="checkbox" id="s-infra-enabled" ${canManage ? '' : 'disabled'}><span>Ativar gerenciamento de servidores</span></label>
       ${canManage ? '' : '<p class="muted">Somente administradores podem alterar o modo. A seção de servidores continua disponível conforme o seu papel.</p>'}
       <p class="muted">Ao desativar, a seção de servidores é ocultada. Servidores, configurações, credenciais e históricos são preservados; nenhum servidor remoto é desligado ou alterado.</p>
