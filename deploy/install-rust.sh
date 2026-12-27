@@ -35,9 +35,10 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 # Runtime (PAM via dlopen, ferramentas de disco/rede/mídia). Sem Python.
 apt-get install -y -qq libpam0g iproute2 util-linux smartmontools mdadm lvm2 \
-  cifs-utils file openssl ipmitool mt-st xorriso eject
+  cifs-utils file openssl openssh-client ipmitool mt-st xorriso eject
 
 BIN="$SRC/rust/target/release/cobaltdeck"
+AGENT_BIN="$SRC/rust/target/release/cobaltdeck-agent"
 CARGO_BIN=""
 CARGO_HOME_SAVED=""
 RUSTUP_HOME_SAVED=""
@@ -61,14 +62,13 @@ cargo_ok() {
 # inclusive quando o auto update compila em segundo plano sob systemd).
 selecionar_cargo() {
   local cargo="$1" bin_dir cargo_home rustup_home real
-  cargo_ok "$cargo" || return 1
-  CARGO_BIN="$cargo"
+  [[ -n "$cargo" && -x "$cargo" ]] || return 1
   bin_dir="$(dirname "$cargo")"
   real="$(readlink -f "$cargo" 2>/dev/null || echo "$cargo")"
   CARGO_HOME_SAVED=""
   RUSTUP_HOME_SAVED=""
-  if [[ "$(basename "$real")" == "rustup" ]]; then
-    cargo_home="$(dirname "$bin_dir")"
+  if [[ "$(basename "$real")" == "rustup" || "$cargo" -ef "$bin_dir/rustup" ]]; then
+    cargo_home="${CARGO_HOME:-$(dirname "$bin_dir")}"
     if [[ "$cargo_home" == "$RUST_DIR" ]]; then
       rustup_home="$RUSTUP_DIR"
     elif [[ "$cargo_home" == */.cargo ]]; then
@@ -76,14 +76,19 @@ selecionar_cargo() {
     else
       rustup_home="$(dirname "$cargo_home")/rustup"
     fi
+    rustup_home="${RUSTUP_HOME:-$rustup_home}"
     if [[ ! -d "$rustup_home" ]]; then
       # Proxy do rustup sem o toolchain correspondente: não serve.
       CARGO_BIN=""
       return 1
     fi
+    CARGO_HOME="$cargo_home" RUSTUP_HOME="$rustup_home" cargo_ok "$cargo" || return 1
     CARGO_HOME_SAVED="$cargo_home"
     RUSTUP_HOME_SAVED="$rustup_home"
+  else
+    cargo_ok "$cargo" || return 1
   fi
+  CARGO_BIN="$cargo"
   return 0
 }
 
@@ -128,7 +133,7 @@ if [[ $BUILD -eq 1 ]]; then
     CARGO_BIN="$RUST_DIR/bin/cargo"
     CARGO_HOME_SAVED="$RUST_DIR"
     RUSTUP_HOME_SAVED="$RUSTUP_DIR"
-    if ! cargo_ok "$CARGO_BIN"; then
+    if ! CARGO_HOME="$RUST_DIR" RUSTUP_HOME="$RUSTUP_DIR" cargo_ok "$CARGO_BIN"; then
       echo "O rustup terminou mas $CARGO_BIN não executou corretamente." >&2
       exit 1
     fi
@@ -148,12 +153,21 @@ if [[ $BUILD -eq 1 ]]; then
   echo "Compilando o backend Rust (release${BUILD_VERSION:+ $BUILD_VERSION}) com $("$CARGO_BIN" --version | awk '{print "cargo " $2}')…"
   ( cd "$SRC/rust" && PANEL_BUILD_VERSION="$BUILD_VERSION" "$CARGO_BIN" build --release --locked )
 else
+  # O pacote de release traz os dois executáveis no diretório raiz.
+  if [[ ! -x "$BIN" && -x "$SRC/cobaltdeck" ]]; then
+    BIN="$SRC/cobaltdeck"
+    AGENT_BIN="$SRC/cobaltdeck-agent"
+  fi
   # Sem compilar agora: ainda registra uma toolchain existente para o auto
   # update conseguir usar o modo fonte depois (sem baixar nada neste momento).
   procurar_cargo || true
 fi
 if [[ ! -x "$BIN" ]]; then
   echo "Binário não encontrado: $BIN" >&2
+  exit 1
+fi
+if [[ ! -f "$SRC/static/index.html" ]]; then
+  echo "Frontend não encontrado: $SRC/static/index.html" >&2
   exit 1
 fi
 
@@ -168,12 +182,15 @@ fi
 if [[ -d "$DATA" ]] && [[ -n "$(find "$DATA" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]]; then
   mkdir -p /var/backups
   BACKUP="/var/backups/painel-pre-rust-$(date +%Y%m%d-%H%M%S).tar.gz"
-  tar -C "$DATA" -czf "$BACKUP" .
+  ( umask 077; tar -C "$DATA" -czf "$BACKUP" . )
   echo "Backup dos dados: $BACKUP"
 fi
 
-# 3. Instala binário e frontend (o frontend NÃO é alterado).
+# 3. Instala binários e frontend.
 install -Dm755 "$BIN" "$DEST/cobaltdeck"
+if [[ -x "$AGENT_BIN" ]]; then
+  install -Dm755 "$AGENT_BIN" "$DEST/cobaltdeck-agent"
+fi
 rm -rf "$DEST/static"
 cp -r "$SRC/static" "$DEST/static"
 
@@ -204,11 +221,11 @@ persistir_env() {
   local key="$1" value="$2" file=/etc/painel/painel.env
   touch "$file"
   if grep -q "^${key}=" "$file"; then
-    awk -v k="$key" -v v="$value" '
+    ( umask 077; awk -v k="$key" -v v="$value" '
       $0 ~ "^" k "=" { print k "=" v; achou = 1; next }
       { print }
       END { if (!achou) print k "=" v }
-    ' "$file" > "$file.tmp"
+    ' "$file" > "$file.tmp" )
     mv "$file.tmp" "$file"
   else
     printf '%s=%s\n' "$key" "$value" >> "$file"

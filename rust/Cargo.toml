@@ -2,6 +2,7 @@
 name = "cobaltdeck"
 version = "2.0.0-migration.1"
 edition = "2021"
+rust-version = "1.88"
 description = "CobaltDeck: painel de administração de servidores Linux — backend em Rust"
 license = "MIT"
 
@@ -28,6 +29,9 @@ sha2 = "0.10"
 chacha20poly1305 = "0.10"
 suppaftp = { version = "6", features = ["rustls"] }
 webpki-roots = "0.26"
+openssl = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tempfile = "3"
 
 [profile.release]
 opt-level = 3

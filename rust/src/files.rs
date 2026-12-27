@@ -568,25 +568,12 @@ fn ftp_rm_recursive(ftp: &mut crate::mounts::FtpSessao, remote: &str) -> Result<
     ftp.rmdir(remote)
 }
 
-/// Nome de temporário no padrão do `tempfile.mkstemp(prefix="painel-ftp-")`.
-fn nome_temp_ftp() -> PathBuf {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    std::env::temp_dir().join(format!("painel-ftp-{}-{}-{}", std::process::id(), nanos, seq))
-}
-
-/// `ftp_download_to_temp`: baixa um arquivo FTP para um temporário para servir
-/// via FileResponse. Ok((caminho_temp, nome_arquivo, mime)); em qualquer
-/// falha apaga o temporário e devolve Err.
+/// Baixa o FTP em um arquivo anônimo, removido quando o descritor fecha.
 pub fn ftp_download_to_temp(
     uri: &str,
     mounts: &crate::mounts::MountManager,
-) -> Result<(std::path::PathBuf, String, String), String> {
-    use std::io::Write;
+) -> Result<(std::fs::File, String, String), String> {
+    use std::io::{Seek, Write};
     let (mount_id, remote) = parse_ftp_uri(uri)?;
     let name = Path::new(&remote)
         .file_name()
@@ -594,23 +581,13 @@ pub fn ftp_download_to_temp(
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| "arquivo".into());
     let mime = get_mime(&name, false);
-    let tmp_path = nome_temp_ftp();
+    let mut tmp = tempfile::tempfile().map_err(|e| e.to_string())?;
     let mut ftp = mounts.open_ftp(&mount_id)?;
-    let resultado = (|| -> Result<(), String> {
-        let mut fh = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
-        // mkstemp do Python cria com 0600
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-        // retrbinary(..., blocksize=65536)
-        ftp.retr(&remote, 65536, |chunk| fh.write_all(chunk))?;
-        Ok(())
-    })();
+    let resultado = ftp.retr(&remote, 65536, |chunk| tmp.write_all(chunk));
     ftp.quit();
-    if let Err(e) = resultado {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    Ok((tmp_path, name, mime))
+    resultado?;
+    tmp.rewind().map_err(|e| e.to_string())?;
+    Ok((tmp, name, mime))
 }
 
 /// `ftp_upload_file`: STOR do temporário local em blocos de 65536;
@@ -618,16 +595,15 @@ pub fn ftp_download_to_temp(
 pub fn ftp_upload_file(
     dir_uri: &str,
     filename: &str,
-    local_tmp: &std::path::Path,
+    local_tmp: &mut std::fs::File,
     mounts: &crate::mounts::MountManager,
 ) -> Result<String, String> {
     let (mount_id, remote_dir) = parse_ftp_uri(dir_uri)?;
     let remote_file = join_remote(&remote_dir, filename);
     let mut ftp = mounts.open_ftp(&mount_id)?;
     let resultado = (|| -> Result<String, String> {
-        let mut fh = std::fs::File::open(local_tmp).map_err(|e| e.to_string())?;
         // storbinary(..., blocksize=65536)
-        ftp.stor(&remote_file, &mut fh, 65536, |_chunk: &[u8]| Ok(()))?;
+        ftp.stor(&remote_file, local_tmp, 65536, |_chunk: &[u8]| Ok(()))?;
         Ok(join_ftp_uri(&mount_id, &remote_file))
     })();
     ftp.quit();

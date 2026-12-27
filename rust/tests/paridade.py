@@ -24,6 +24,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import base64
 import urllib.error
@@ -32,7 +33,7 @@ import urllib.request
 from pathlib import Path
 
 RAIZ = Path(__file__).resolve().parent.parent.parent
-PY_PORT, RS_PORT = 9445, 9444
+CHECAGENS = 0
 FALHAS: list[str] = []
 
 
@@ -181,20 +182,20 @@ def secao_files(porta: int, cookie: str, base: str) -> dict:
     r["download_cd"] = hdrs.get("Content-Disposition", "")
     r["download_ct"] = hdrs.get("Content-Type", "")
     r["view_status"] = req_raw(porta, f"/api/files/view?path={base}/nota.txt", cookie)[0]
+    unicode_name = "relatório técnico.txt"
+    Path(base, unicode_name).write_text("conteúdo")
+    st, raw, headers = req_raw(porta, f"/api/files/download?path={urllib.parse.quote(f'{base}/{unicode_name}')}", cookie)
+    disposition = next((value for key, value in headers.items() if key.lower() == "content-disposition"), "")
+    r["download_nome_acentuado"] = (st, raw.decode(), disposition)
+    Path(base, unicode_name).unlink()
+    st, raw, _ = req_multipart(porta, f"/api/files/upload?path={base}/inexistente", cookie, "nota.txt", b"x")
+    r["upload_pasta_inexistente"] = (st, json.loads(raw))
     r["download_inexistente"] = req(porta, f"/api/files/download?path={base}/fantasma.bin", cookie)
     r["delete"] = req(porta, "/api/files/delete", cookie, "POST", {"path": f"{base}/nota.txt"})[1]
     r["delete_dir"] = req(porta, "/api/files/delete", cookie, "POST", {"path": f"{base}/renomeada"})[1]
     r["delete_raiz"] = req(porta, "/api/files/delete", cookie, "POST", {"path": "/"})[1]
     r["list_final"] = sem_volatile(req(porta, f"/api/files/list?path={base}", cookie)[1])
     return r
-
-
-XFER_SRC = "/tmp/opencode/paridade-xfer-src"
-XFER_DST = "/tmp/opencode/paridade-xfer-dst"
-XFER_MOV = "/tmp/opencode/paridade-xfer-mov"
-XFER_MOV_DST = "/tmp/opencode/paridade-xfer-mov-dst"
-XFER_GRANDE = "/tmp/opencode/paridade-xfer-grande"
-XFER_GRANDE_DST = "/tmp/opencode/paridade-xfer-grande-dst"
 
 
 def _arvore(raiz: str) -> dict:
@@ -223,8 +224,14 @@ def _nub_job(j: dict, *extras: str) -> dict:
     return j
 
 
-def secao_transfers(porta: int, cookie: str) -> dict:
+def secao_transfers(porta: int, cookie: str, work: Path) -> dict:
     """Mesma sequência de transferências; devolve respostas normalizadas."""
+    XFER_SRC = str(work / "paridade-xfer-src")
+    XFER_DST = str(work / "paridade-xfer-dst")
+    XFER_MOV = str(work / "paridade-xfer-mov")
+    XFER_MOV_DST = str(work / "paridade-xfer-mov-dst")
+    XFER_GRANDE = str(work / "paridade-xfer-grande")
+    XFER_GRANDE_DST = str(work / "paridade-xfer-grande-dst")
     def seed_xfer():
         shutil.rmtree(XFER_SRC, ignore_errors=True)
         shutil.rmtree(XFER_DST, ignore_errors=True)
@@ -328,9 +335,6 @@ def secao_transfers(porta: int, cookie: str) -> dict:
 # --------------------------------------------------------------------------
 # 10f. Montagens FTP: mini servidor FTP de teste + mesma sequência nos dois
 # --------------------------------------------------------------------------
-FTP_RAIZ = "/tmp/opencode/paridade-ftp-raiz"        # raiz do servidor FTP
-FTP_DESTINO = "/tmp/opencode/paridade-ftp-destino"  # dst do copy ftp → local
-FTP_ORIGEM = "/tmp/opencode/paridade-ftp-origem"    # src do copy local → ftp
 FTP_ARQUIVO = "relatorio.txt"
 FTP_RENOMEADO = "relatorio-v2.txt"
 FTP_BINARIO = "dados.bin"
@@ -400,8 +404,10 @@ def _espera_ftp(porta: int, timeout: float = 8.0) -> bool:
     return False
 
 
-def secao_ftp(porta: int, cookie: str, ftp_porta: int) -> dict:
+def secao_ftp(porta: int, cookie: str, ftp_porta: int, work: Path) -> dict:
     """Mesma sequência de operações sobre um mount FTP; devolve respostas normalizadas."""
+    FTP_DESTINO = str(work / "paridade-ftp-destino")
+    FTP_ORIGEM = str(work / "paridade-ftp-origem")
     r: dict = {campo: None for campo in FTP_CAMPOS}
     q = urllib.parse.quote
 
@@ -682,6 +688,8 @@ def _espera_porta(porta: int, timeout: float = 60.0) -> bool:
 
 
 def checar(nome: str, cond: bool, detalhe: str = "") -> None:
+    global CHECAGENS
+    CHECAGENS += 1
     marca = "✅" if cond else "❌"
     print(f"{marca} {nome}" + (f" — {detalhe}" if detalhe and not cond else ""))
     if not cond:
@@ -981,16 +989,16 @@ def secao_processos(porta: int, cookie: str) -> dict:
             return None
         return None
 
-    divergentes, exatos = [], 0
+    divergentes, exatos, lidos = [], 0, 0
     for pid, r in por_pid.items():
         real = threads_proc(pid)
         if real is None:
             continue
+        lidos += 1
         if r.get("threads") == real:
             exatos += 1
         elif abs(r.get("threads", 0) - real) > 1:
             divergentes.append((pid, r.get("threads"), real))
-    total = max(1, len(por_pid))
     return {
         "linhas": por_pid,
         "nao_sao_processos": sorted(p for p in por_pid if not os.path.isdir(f"/proc/{p}")),
@@ -1001,7 +1009,7 @@ def secao_processos(porta: int, cookie: str) -> dict:
             if not isinstance(r.get("threads"), int) or r["threads"] < 1
         ),
         "threads_fora_do_proc": divergentes,
-        "threads_exatos_pct": exatos / total,
+        "threads_exatos_pct": exatos / max(1, lidos),
     }
 
 
@@ -1282,9 +1290,26 @@ def secao_tls(porta: int) -> dict:
     return r
 
 
+def parar(proc: subprocess.Popen) -> None:
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
 def main() -> int:
-    py_dir = Path("/tmp/opencode/paridade-py")
-    rs_dir = Path("/tmp/opencode/paridade-rust")
+    with tempfile.TemporaryDirectory(prefix="cobaltdeck-paridade-") as temp:
+        return run(Path(temp))
+
+
+def run(work: Path) -> int:
+    PY_PORT, RS_PORT = _porta_livre(), _porta_livre()
+    while RS_PORT == PY_PORT:
+        RS_PORT = _porta_livre()
+    py_dir = (work / "paridade-py")
+    rs_dir = (work / "paridade-rust")
     for d in (py_dir, rs_dir):
         shutil.rmtree(d, ignore_errors=True)
         d.mkdir(parents=True)
@@ -1295,11 +1320,11 @@ def main() -> int:
             "beta_media_drives": False, "energy_price_per_kwh": 0.85, "energy_currency": "R$",
         }))
         (d / "users.json").write_text(json.dumps({"dev": {"accent": "#36d6c0"}}))
-    fixture = Path("/tmp/opencode/paridade-mock-ipmi.json")
+    fixture = (work / "paridade-mock-ipmi.json")
     fixture.write_text(json.dumps(MOCK_IPMI))
-    disks_fixture = Path("/tmp/opencode/paridade-mock-disks.json")
+    disks_fixture = (work / "paridade-mock-disks.json")
     disks_fixture.write_text(json.dumps(MOCK_DISKS))
-    media_fixture = Path("/tmp/opencode/paridade-mock-media.json")
+    media_fixture = (work / "paridade-mock-media.json")
     media_fixture.write_text(json.dumps({
         "tools": {"mt": True, "tar": True, "xorriso": True, "growisofs": False,
                   "wodim": False, "genisoimage": True, "eject": True,
@@ -1316,21 +1341,41 @@ def main() -> int:
         **os.environ, "PANEL_DEV_AUTH": "dev:dev", "PANEL_HOST": "127.0.0.1",
         "PANEL_MOCK_IPMI": str(fixture), "PANEL_MOCK_DISKS": str(disks_fixture),
         "PANEL_MOCK_MEDIA": str(media_fixture),
+        "PANEL_TLS_CERT": str(work / "sem-cert.pem"),
+        "PANEL_TLS_KEY": str(work / "sem-key.pem"),
+        "PANEL_MOUNT_ROOT": str(work / "mnt"),
+        "PANEL_UPDATE_INTERVAL": "0",
+        "PANEL_UPDATE_AUTO_APPLY": "0",
+        "NO_PROXY": "127.0.0.1,localhost",
+        "no_proxy": "127.0.0.1,localhost",
         # Independe do cwd do processo: o binário de release pode ter sido
         # compilado em outro caminho e o harness sempre valida este static/.
         "PANEL_STATIC_DIR": str(RAIZ / "static"),
     }
-    py_bin = os.environ.get("PANEL_PYTHON", "/tmp/opencode/cobaltdeck-venv/bin/python")
-    py = subprocess.Popen(
-        [py_bin, str(RAIZ / "run.py")],
-        env={**env_comum, "PANEL_PORT": str(PY_PORT), "PANEL_DATA_DIR": str(py_dir)},
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-    rs = subprocess.Popen(
-        [str(RAIZ / "rust" / "target" / "release" / "cobaltdeck")],
-        env={**env_comum, "PANEL_PORT": str(RS_PORT), "PANEL_DATA_DIR": str(rs_dir)},
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+    configured_python = os.environ.get("PANEL_PYTHON", sys.executable)
+    python_path = shutil.which(configured_python)
+    if not python_path:
+        sys.exit(f"Interpretador Python não encontrado: {configured_python}")
+    py_bin = str(Path(python_path).absolute())
+    rs_bin = Path(os.environ.get("PANEL_RUST_BIN", RAIZ / "rust" / "target" / "release" / "cobaltdeck")).absolute()
+    if not os.access(rs_bin, os.X_OK):
+        sys.exit(f"Compile o backend Rust ou indique o executável em PANEL_RUST_BIN: {rs_bin}")
+    logs = [work / name for name in ("python.log", "rust.log")]
+    with logs[0].open("wb") as py_log, logs[1].open("wb") as rs_log:
+        py = subprocess.Popen(
+            [py_bin, str(RAIZ / "run.py")],
+            env={**env_comum, "PANEL_PORT": str(PY_PORT), "PANEL_DATA_DIR": str(py_dir)},
+            cwd=work, stdout=py_log, stderr=subprocess.STDOUT,
+        )
+        try:
+            rs = subprocess.Popen(
+                [rs_bin],
+                env={**env_comum, "PANEL_PORT": str(RS_PORT), "PANEL_DATA_DIR": str(rs_dir)},
+                cwd=work, stdout=rs_log, stderr=subprocess.STDOUT,
+            )
+        except OSError:
+            parar(py)
+            raise
     try:
         # Espera os dois backends aceitarem conexões (subida fria varia).
         assert _espera_porta(PY_PORT), "backend Python não subiu"
@@ -1522,15 +1567,17 @@ def main() -> int:
                    f"sem usuário: {dados['sem_usuario'][:10]}")
             checar(f"processos/{nome}: threads >= 1", dados["threads_invalidas"] == [],
                    f"threads inválidas: {dados['threads_invalidas'][:10]}")
-            # Contagem de threads bate com /proc/<pid>/status (verdade real).
-            # O bug clássico do sysinfo (tasks como processos) dava threads
-            # erradas em ~100% das linhas; aqui exigimos >= 90% exatos e
-            # tolerância de 1 para os poucos processos com churn real.
+            # A resposta e o /proc são lidos em instantes diferentes.
+            # Exige >=90% exatos nas duas leituras e sinaliza erros acima de
+            # 1 thread quando persistem no mesmo PID com o mesmo valor no /proc.
+            repetidos = {(pid, real) for pid, _, real in depois["threads_fora_do_proc"]}
+            divergentes = [linha for linha in dados["threads_fora_do_proc"]
+                           if (linha[0], linha[2]) in repetidos]
             checar(f"processos/{nome}: threads = /proc (≥90% exatos)",
-                   dados["threads_fora_do_proc"] == []
-                   and dados["threads_exatos_pct"] >= 0.9,
-                   f"fora do /proc: {dados['threads_fora_do_proc'][:6]} "
-                   f"exatos={dados['threads_exatos_pct']:.0%}")
+                   divergentes == []
+                   and min(dados["threads_exatos_pct"], depois["threads_exatos_pct"]) >= 0.9,
+                   f"divergências persistentes: {divergentes[:6]} "
+                   f"exatos={dados['threads_exatos_pct']:.0%}/{depois['threads_exatos_pct']:.0%}")
 
         comuns = sorted(
             set(py_a["linhas"]) & set(rs_a["linhas"])
@@ -1562,7 +1609,7 @@ def main() -> int:
                f"py={len(py_a['linhas'])} rs={len(rs_a['linhas'])} comuns={len(comuns)}")
 
         # 10d. Arquivos: mesma sequência sobre o MESMO diretório (reset entre os dois)
-        base = "/tmp/opencode/paridade-files"
+        base = str(work / "paridade-files")
         def reset_base():
             shutil.rmtree(base, ignore_errors=True)
             os.makedirs(base, exist_ok=True)
@@ -1581,7 +1628,7 @@ def main() -> int:
                f"py={json.dumps(py_pl)[:300]} rs={json.dumps(rs_pl)[:300]}")
 
         # 10d-bis. /api/files/copy e /api/files/move pela ponte HTTP.
-        base_extra = "/tmp/opencode/paridade-files-extra"
+        base_extra = str(work / "paridade-files-extra")
         py_fx = secao_arquivos_extra(PY_PORT, py_ck, base_extra)
         rs_fx = secao_arquivos_extra(RS_PORT, rs_ck, base_extra)
         for campo in py_fx:
@@ -1590,8 +1637,8 @@ def main() -> int:
                    f"\n  rs={json.dumps(rs_fx[campo], ensure_ascii=False, default=str)[:400]}")
 
         # 10e. Transferências: copy/move em segundo plano, erros e cancelamento
-        py_xf = secao_transfers(PY_PORT, py_ck)
-        rs_xf = secao_transfers(RS_PORT, rs_ck)
+        py_xf = secao_transfers(PY_PORT, py_ck, work)
+        rs_xf = secao_transfers(RS_PORT, rs_ck, work)
         for campo in py_xf:
             checar(f"transfers/{campo} idêntico", py_xf[campo] == rs_xf[campo],
                    f"\n  py={json.dumps(py_xf[campo], ensure_ascii=False, default=str)[:300]}"
@@ -1634,30 +1681,22 @@ def main() -> int:
 
         # 10f. Montagens FTP: mini servidor FTP de teste + mesma sequência nos dois
         ftp_porta = _porta_livre()
-        ftp_log = open("/tmp/opencode/paridade-ftp-servidor.log", "wb")
-        ftp_proc = subprocess.Popen(
-            [sys.executable, str(RAIZ / "rust" / "tests" / "ftp_servidor_teste.py"),
-             str(ftp_porta), FTP_RAIZ],
-            stdout=subprocess.DEVNULL, stderr=ftp_log,
-        )
+        ftp_raiz = work / "paridade-ftp-raiz"
+        ftp_raiz.mkdir()
+        with (work / "paridade-ftp-servidor.log").open("wb") as ftp_log:
+            ftp_proc = subprocess.Popen(
+                [sys.executable, str(RAIZ / "rust" / "tests" / "ftp_servidor_teste.py"),
+                 str(ftp_porta), str(ftp_raiz)],
+                stdout=subprocess.DEVNULL, stderr=ftp_log,
+            )
         try:
             ftp_ok = _espera_ftp(ftp_porta)
-            shutil.rmtree(FTP_RAIZ, ignore_errors=True)
-            os.makedirs(FTP_RAIZ)
-            py_ftp = secao_ftp(PY_PORT, py_ck, ftp_porta)
-            shutil.rmtree(FTP_RAIZ, ignore_errors=True)
-            os.makedirs(FTP_RAIZ)
-            rs_ftp = secao_ftp(RS_PORT, rs_ck, ftp_porta)
+            py_ftp = secao_ftp(PY_PORT, py_ck, ftp_porta, work)
+            shutil.rmtree(ftp_raiz)
+            ftp_raiz.mkdir()
+            rs_ftp = secao_ftp(RS_PORT, rs_ck, ftp_porta, work)
         finally:
-            ftp_proc.terminate()
-            try:
-                ftp_proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                ftp_proc.kill()
-            ftp_log.close()
-            # salvaguarda: um backend sem suporte a ftp:// pode ter tratado o
-            # caminho como relativo e criado um diretório "ftp:" no cwd
-            shutil.rmtree(Path.cwd() / "ftp:", ignore_errors=True)
+            parar(ftp_proc)
         for campo in py_ftp:
             checar(f"ftp/{campo} idêntico", py_ftp[campo] == rs_ftp[campo],
                    f"\n  py={json.dumps(py_ftp[campo], ensure_ascii=False, default=str)[:300]}"
@@ -1705,7 +1744,7 @@ def main() -> int:
                f"rs={rs_wsm['handshake']}/{rs_wsm['sem_sessao']}")
 
         # 10h. Mídias LTO/CD-DVD (beta): gate, inventário fixture e validações
-        media_base = "/tmp/opencode/paridade-media"
+        media_base = str(work / "paridade-media")
         shutil.rmtree(media_base, ignore_errors=True)
         os.makedirs(media_base)
         py_media = secao_media(PY_PORT, py_ck, media_base)
@@ -1753,7 +1792,7 @@ def main() -> int:
         if not shutil.which("openssl"):
             print("⏭  TLS: openssl ausente — seção ignorada")
         else:
-            tls_dir = Path("/tmp/opencode/paridade-tls")
+            tls_dir = (work / "paridade-tls")
             tls_dir.mkdir(parents=True, exist_ok=True)
             cert, key = tls_dir / "cert.pem", tls_dir / "key.pem"
             if not (cert.is_file() and key.is_file()):
@@ -1764,8 +1803,8 @@ def main() -> int:
                      "-keyout", str(key), "-out", str(cert)],
                     check=True, capture_output=True,
                 )
-            py_tls_dir = Path("/tmp/opencode/paridade-py-tls")
-            rs_tls_dir = Path("/tmp/opencode/paridade-rust-tls")
+            py_tls_dir = (work / "paridade-py-tls")
+            rs_tls_dir = (work / "paridade-rust-tls")
             for d in (py_tls_dir, rs_tls_dir):
                 shutil.rmtree(d, ignore_errors=True)
                 d.mkdir(parents=True)
@@ -1784,12 +1823,12 @@ def main() -> int:
             py_t = subprocess.Popen(
                 [py_bin, str(RAIZ / "run.py")],
                 env={**env_tls, "PANEL_PORT": str(py_tls_port), "PANEL_DATA_DIR": str(py_tls_dir)},
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             rs_t = subprocess.Popen(
-                [str(RAIZ / "rust" / "target" / "release" / "cobaltdeck")],
+                [rs_bin],
                 env={**env_tls, "PANEL_PORT": str(rs_tls_port), "PANEL_DATA_DIR": str(rs_tls_dir)},
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             try:
                 assert _espera_https(py_tls_port), "backend Python TLS não subiu"
@@ -1807,21 +1846,21 @@ def main() -> int:
                        f"py={py_tls['index']} rs={rs_tls['index']}")
             finally:
                 for proc in (py_t, rs_t):
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
+                    parar(proc)
 
         print()
         if FALHAS:
             print(f"❌ {len(FALHAS)} divergência(ões): {FALHAS}")
             return 1
-        print("✅ Paridade total nos endpoints validados.")
+        print(f"✅ Paridade total em {CHECAGENS} checagens.")
         return 0
+    except Exception:
+        for path in logs:
+            print(f"--- {path.name} ---\n{path.read_text(errors='replace')[-4000:]}", file=sys.stderr)
+        raise
     finally:
-        py.terminate()
-        rs.terminate()
+        parar(py)
+        parar(rs)
 
 
 if __name__ == "__main__":

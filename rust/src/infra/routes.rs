@@ -13,7 +13,6 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use base64::Engine as _;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -167,6 +166,13 @@ pub async fn node_provision(
         Ok(request) => request,
         Err(message) => return api_error(StatusCode::BAD_REQUEST, &message),
     };
+    if request.node_id.as_deref() == Some(LOCAL_NODE_ID) {
+        return infra_error(InfraError::Forbidden("O Master não pode ser provisionado por SSH.".into()));
+    }
+    let _reservation = match state.infra.reserve_provision(&request.address, request.node_id.as_deref()) {
+        Ok(reservation) => reservation,
+        Err(error) => return infra_error(error),
+    };
     let master_url = match provision::resolve_master_url(&headers, state.tls) {
         Ok(url) => url,
         Err(message) => return api_error(StatusCode::BAD_REQUEST, &message),
@@ -217,7 +223,10 @@ pub async fn node_provision(
     };
     let probe = match session.probe().await {
         Ok(probe) => probe,
-        Err(message) => return api_error(StatusCode::BAD_GATEWAY, &message),
+        Err(message) => {
+            state.infra.audit(&actor, "provision.probe", session.request().node_id.as_deref(), "error", Value::Null);
+            return api_error(StatusCode::BAD_GATEWAY, &message);
+        }
     };
     if let Err(message) = probe.validate_environment() {
         return api_error(StatusCode::BAD_REQUEST, &message);
@@ -1008,14 +1017,8 @@ pub async fn prometheus_export(
 }
 
 pub(super) fn certificate_fingerprint(pem: &[u8]) -> Result<String, String> {
-    let text = std::str::from_utf8(pem).map_err(|_| "certificado PEM inválido".to_string())?;
-    let encoded: String = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with("-----"))
-        .collect();
-    let der = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
+    let der = openssl::x509::X509::from_pem(pem)
+        .and_then(|cert| cert.to_der())
         .map_err(|_| "certificado PEM inválido".to_string())?;
     Ok(format!("{:x}", Sha256::digest(der)))
 }

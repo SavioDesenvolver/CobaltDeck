@@ -3,6 +3,8 @@ import os
 import time
 from pathlib import Path
 
+import pytest
+
 from app import files as fm
 from app.mounts import MountManager, is_ftp_path, join_ftp_uri, parse_ftp_uri
 from app.transfers import TransferManager
@@ -13,6 +15,17 @@ def test_ftp_uri_helpers():
     assert not is_ftp_path("/srv/dados")
     assert parse_ftp_uri("ftp://ftp-nas/a/b/../c") == ("ftp-nas", "/a/b/../c")
     assert join_ftp_uri("ftp-nas", "sub/file.txt") == "ftp://ftp-nas/sub/file.txt"
+
+
+def test_ftp_download_connection_failure_leaves_no_tempfile(tmp_path, monkeypatch):
+    class UnavailableMount:
+        def open_ftp(self, _id):
+            raise OSError("FTP indisponível")
+
+    monkeypatch.setattr(fm.tempfile, "tempdir", str(tmp_path))
+    with pytest.raises(OSError, match="FTP indisponível"):
+        fm.ftp_download_to_temp("ftp://teste/exemplo.txt", UnavailableMount())
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_local_file_ops(tmp_path):

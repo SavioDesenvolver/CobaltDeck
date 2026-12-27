@@ -158,7 +158,7 @@ impl Pty {
         let (ngroups, groups_ptr) = (info.groups.len() as c_int, info.groups.as_ptr());
 
         // --- abre o mestre do PTY ---
-        let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
         if master < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -307,12 +307,12 @@ fn exit_code(status: c_int) -> i32 {
     }
 }
 
-/// Monta o ambiente do shell: cópia do ambiente + os mesmos overrides do
-/// Python (HOME/USER/LOGNAME/SHELL/TERM/COLORTERM/LANG/PATH).
+/// Ambiente de login. Mantém o locale e evita repassar credenciais do serviço.
 fn build_env(info: &UserInfo, user: &str) -> Vec<CString> {
     use std::collections::BTreeMap;
     let mut env: BTreeMap<String, String> = std::env::vars_os()
         .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+        .filter(|(k, _)| matches!(k.as_str(), "LANG" | "LANGUAGE" | "TZ") || k.starts_with("LC_"))
         .collect();
     let lang = env.get("LANG").cloned().unwrap_or_else(|| "pt_BR.UTF-8".to_string());
     let overrides = [

@@ -369,16 +369,16 @@ def ftp_download_to_temp(uri: str, mounts: MountManager) -> tuple[Path, str, str
     mount_id, remote = parse_ftp_uri(uri)
     name = posixpath.basename(remote) or "arquivo"
     mime = get_mime(name, probe_content=False)
-    fd, tmp_path = tempfile.mkstemp(prefix="painel-ftp-")
-    os.close(fd)
     ftp = mounts.open_ftp(mount_id)
     try:
-        with open(tmp_path, "wb") as fh:
-            ftp.retrbinary(f"RETR {remote}", fh.write, blocksize=65536)
-        return Path(tmp_path), name, mime
-    except Exception:
-        Path(tmp_path).unlink(missing_ok=True)
-        raise
+        fd, tmp_path = tempfile.mkstemp(prefix="painel-ftp-")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                ftp.retrbinary(f"RETR {remote}", fh.write, blocksize=65536)
+            return Path(tmp_path), name, mime
+        except Exception:
+            Path(tmp_path).unlink(missing_ok=True)
+            raise
     finally:
         try:
             ftp.quit()

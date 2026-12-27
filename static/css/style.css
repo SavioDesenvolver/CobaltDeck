@@ -879,7 +879,7 @@ main:has(.term-layout) { padding: 0; overflow: hidden; }
   .topbar { padding: 12px 14px; gap: 10px; }
   .topbar-tools { gap: 8px; }
   .who, .live span { display: none; }
-  .topbar h1 { white-space: nowrap; font-size: 19px; }
+  .topbar h1 { min-width: 0; overflow-wrap: anywhere; font-size: 19px; }
   .accent-quick-menu { right: -48px; }
   .detail-top { grid-template-columns: minmax(0, 1fr); }
   .modal { padding: 10px; }
@@ -896,12 +896,13 @@ main:has(.term-layout) { padding: 0; overflow: hidden; }
   .fm-sidebar {
     position: absolute; top: 0; bottom: 0; left: 0; width: 260px; max-width: 82vw; z-index: 15;
     box-shadow: var(--shadow);
-    transform: translateX(-105%); transition: transform 0.18s ease;
+    visibility: hidden; transform: translateX(-105%); transition: transform 0.18s ease;
   }
-  .fm-sidebar.open { transform: translateX(0); }
-  .fm-row { grid-template-columns: 34px 32px minmax(0,1fr) 74px 72px; min-height: 46px; }
+  .fm-sidebar.open { visibility: visible; transform: translateX(0); }
+  .fm-row { grid-template-columns: 30px 28px minmax(0,1fr) 70px 120px; min-height: 46px; }
   .fm-mtime { display: none; }
   .fm-actions { opacity: 1; }
+  .fm-action-btn { min-width: 28px; min-height: 34px; padding: 3px; }
   .fm-status { display: none; }
 
   .term-layout { height: calc(100vh - 126px); }
@@ -910,7 +911,10 @@ main:has(.term-layout) { padding: 0; overflow: hidden; }
 }
 @media (max-width: 620px) {
   .tile-pow, .tile-ram { grid-column: span 12; }
-  .fm-row { grid-template-columns: 34px 30px minmax(0,1fr) 72px; }
+  .fm-row { grid-template-columns: 26px 22px minmax(0,1fr) 120px; }
+  .fm-toolbar { padding-inline: 8px; }
+  .fm-path-box { min-width: 100px; }
+  .fm-toolbar-sep { display: none; }
   .fm-size { display: none; }
   .themes { padding: 3px; gap: 4px; }
   .themes button { width: 19px; height: 19px; }

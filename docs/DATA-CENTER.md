@@ -126,10 +126,9 @@ Conceitos separados, sem confundir conectividade, energia e disponibilidade:
 - O token permanente do Agent fica **somente como hash** no Master.
 - Enrollment guarda apenas `token_hash`, `expires_at` e `node_id`, com TTL de
   15 minutos e uso único.
-- Credenciais SSH (senha, chave privada, passphrase e senha sudo) existem só em
-  memória durante a requisição e em arquivos temporários `0600` dentro de
-  `DATA_DIR/.provision-*`, removidos no `Drop`; nunca entram no JSON, logs,
-  auditoria ou linha de comando.
+- Credenciais SSH e scripts de provisionamento usam entrada padrão e arquivos
+  temporários `0600` em `/dev/shm` (tmpfs). O helper de `SSH_ASKPASS` em
+  `DATA_DIR/.provision-helper-*` contém somente código.
 - `DATA_DIR/infrastructure_known_hosts` (0600) persiste as chaves de host SSH
   aceitas (`StrictHostKeyChecking=accept-new`), permitindo detectar mudanças
   posteriores.
@@ -238,9 +237,9 @@ Todas as conexões são validadas no backend antes de serem persistidas.
   controle, sem opções disfarçadas de host/usuário e porta 1–65535. Scripts
   remotos, binário do Agent e token de enrollment vão por **stdin**; segredos
   nunca aparecem em `argv`.
-- Senha SSH e passphrase usam `SSH_ASKPASS` com arquivo temporário `0600`;
-  chave privada também fica em arquivo temporário `0600`. Tudo é removido no
-  `Drop`, inclusive em timeout; o processo SSH é encerrado ao expirar.
+- Senha SSH, passphrase e chave privada ficam em arquivos temporários `0600`
+  no tmpfs do Master. O encerramento da sessão remove os arquivos. O
+  provisionamento requer `/dev/shm` em tmpfs no Master e no Node.
 - O diagnóstico remoto roda como root quando o login já é root, ou via
   `sudo -n`/`sudo -S` (senha em stdin; se `sudo_password` não for informado,
   usa a mesma senha SSH). Ele exige Linux e systemd,
@@ -253,7 +252,7 @@ Todas as conexões são validadas no backend antes de serem persistidas.
   deduplicados por endereço e marcados com `provisioning.method = "imported"`.
 - O install script envia o Agent por stdin, confere o fingerprint TLS do
   Master, instala em `/opt/painel/cobaltdeck-agent`, cria o usuário de serviço,
-  faz o primeiro enrollment via `--once --reenroll` e ativa
+  faz o primeiro enrollment via `--once --reenroll --enroll-stdin` e ativa
   `cobaltdeck-agent.service`. Em falha, remove o upload temporário remoto.
 - A URL do Master vem de `PANEL_PUBLIC_URL` (HTTPS) ou do cabeçalho `Host`
   quando o Master está em TLS; o fingerprint vem de
@@ -364,13 +363,12 @@ Regras:
 - **Push HTTPS** ao Master; não abre porta de entrada, socket Docker remoto ou
   shell.
 - Coleta real via `sysinfo`: CPU, RAM, swap, load, uptime, rede e filesystems.
-- Valida certificado e, quando informado, o fingerprint SHA-256 do
-  certificado do Master. O Agent usa TLS nativo (OpenSSL) para aceitar o
-  autoassinado `CA:TRUE` gerado pelo instalador; o backend/updater continuam em
-  `rustls`. Com o certificado fixado por fingerprint, o IP/hostname de acesso
-  pode variar (outro endereço da máquina, NAT ou DNS interno) sem abrir mão da
-  validação da cadeia; sem fingerprint, o hostname continua obrigatório. Não há
-  `danger_accept_invalid_certs`.
+- Com fingerprint SHA-256, o Agent exige o certificado exato no handshake TLS,
+  verifica seu período de validade e usa o rustls para verificar a assinatura
+  do servidor. Esse modo aceita outro IP ou hostname para o mesmo certificado.
+  Sem fingerprint, o TLS nativo valida a cadeia de confiança e o hostname.
+  A troca do certificado fixado exige atualizar o certificado e o fingerprint
+  no Agent. O cliente do Agent recusa redirecionamentos.
 - O token permanente fica cifrado no Node com ChaCha20-Poly1305 em `agent.json`
   (0600); a chave de 32 bytes fica em `/etc/cobaltdeck-agent/agent.key` (0600).
 - Reconexão com backoff exponencial e jitter; `--once` faz um único push;

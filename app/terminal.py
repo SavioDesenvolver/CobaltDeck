@@ -6,14 +6,14 @@ Cada sessão executa o shell do usuário com UID/GID corretos.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
 import os
 import pty
-import select
-import shutil
 import signal
 import struct
 import termios
+import time
 from pathlib import Path
 
 
@@ -22,20 +22,6 @@ def _pick_shell(pw_shell: str | None) -> str:
         if candidate and Path(candidate).is_file() and os.access(candidate, os.X_OK):
             return candidate
     return "/bin/sh"
-
-
-def _read_pty_chunk(fd: int) -> bytes | None:
-    try:
-        r, _, _ = select.select([fd], [], [], 0.25)
-    except (OSError, ValueError):
-        return None
-    if not r:
-        return b""
-    try:
-        data = os.read(fd, 8192)
-        return data if data else None
-    except OSError:
-        return None
 
 
 def _resize_pty(fd: int, cols: int, rows: int) -> None:
@@ -74,7 +60,10 @@ async def pty_session(websocket, user: str) -> None:
     shell = _pick_shell(pw.pw_shell)
     home = pw.pw_dir if Path(pw.pw_dir).is_dir() else "/"
 
-    env = os.environ.copy()
+    env = {
+        name: value for name, value in os.environ.items()
+        if name in {"LANG", "LANGUAGE", "TZ"} or name.startswith("LC_")
+    }
     env.update({
         "HOME": home,
         "USER": user,
@@ -107,65 +96,90 @@ async def pty_session(websocket, user: str) -> None:
         os._exit(1)
 
     os.close(slave_fd)
+    os.set_blocking(master_fd, False)
     loop = asyncio.get_running_loop()
-    closed = asyncio.Event()
 
-    def _cleanup_child() -> int:
+    def reap_child() -> int:
         try:
-            os.killpg(pid, signal.SIGHUP)
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            try:
-                os.kill(pid, signal.SIGHUP)
-            except ProcessLookupError:
-                pass
-        try:
-            os.close(master_fd)
-        except OSError:
-            pass
-        try:
-            _, status = os.waitpid(pid, os.WNOHANG)
-            if status:
-                return os.waitstatus_to_exitcode(status)
-        except (ChildProcessError, ValueError):
-            pass
-        return 0
+            exited, status = os.waitpid(pid, os.WNOHANG)
+            if not exited:
+                try:
+                    os.killpg(pid, signal.SIGHUP)
+                except ProcessLookupError:
+                    # O filho pode ainda não ter criado o grupo de processo.
+                    try:
+                        os.kill(pid, signal.SIGHUP)
+                    except ProcessLookupError:
+                        pass
+                for _ in range(20):
+                    exited, status = os.waitpid(pid, os.WNOHANG)
+                    if exited:
+                        break
+                    time.sleep(0.01)
+                else:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    _, status = os.waitpid(pid, 0)
+            return os.waitstatus_to_exitcode(status)
+        except ChildProcessError:
+            return 0
 
     async def read_pty() -> None:
-        try:
-            while not closed.is_set():
-                data = await loop.run_in_executor(None, _read_pty_chunk, master_fd)
-                if data is None:
-                    break
-                if data:
-                    await websocket.send_json({"t": "d", "data": data.decode("utf-8", errors="replace")})
-        except Exception:
-            pass
-        finally:
-            closed.set()
-            code = _cleanup_child()
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        while True:
+            readable = asyncio.Event()
+            loop.add_reader(master_fd, readable.set)
             try:
-                await websocket.send_json({"t": "exit", "code": code})
-            except Exception:
-                pass
+                await readable.wait()
+            finally:
+                loop.remove_reader(master_fd)
+            try:
+                data = os.read(master_fd, 8192)
+            except BlockingIOError:
+                continue
+            except OSError:
+                data = b""
+            text = decoder.decode(data, final=not data)
+            if text:
+                await websocket.send_json({"t": "d", "data": text})
+            if not data:
+                return
 
     async def write_pty() -> None:
-        try:
-            while not closed.is_set():
-                raw = await websocket.receive_text()
+        while True:
+            raw = await websocket.receive_text()
+            try:
                 msg = json.loads(raw)
-                kind = msg.get("t")
-                if kind == "d":
-                    data = msg.get("data", "")
-                    if isinstance(data, str) and data:
-                        await loop.run_in_executor(None, os.write, master_fd, data.encode("utf-8"))
-                elif kind == "resize":
-                    _resize_pty(master_fd, int(msg.get("cols", 80)), int(msg.get("rows", 24)))
-        except Exception:
-            pass
-        finally:
-            closed.set()
-            _cleanup_child()
+            except ValueError:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            kind = msg.get("t")
+            if kind == "d" and isinstance(msg.get("data"), str):
+                remaining = memoryview(msg["data"].encode())
+                while remaining:
+                    try:
+                        remaining = remaining[os.write(master_fd, remaining):]
+                    except BlockingIOError:
+                        await asyncio.sleep(0.01)
+            elif kind == "resize":
+                cols, rows = msg.get("cols", 80), msg.get("rows", 24)
+                if type(cols) is int and type(rows) is int:
+                    _resize_pty(master_fd, cols, rows)
 
-    await asyncio.gather(read_pty(), write_pty())
+    reader = asyncio.create_task(read_pty())
+    writer = asyncio.create_task(write_pty())
+    clean_exit = False
+    try:
+        done, _ = await asyncio.wait((reader, writer), return_when=asyncio.FIRST_COMPLETED)
+        clean_exit = reader in done and reader.exception() is None
+    finally:
+        reader.cancel()
+        writer.cancel()
+        await asyncio.gather(reader, writer, return_exceptions=True)
+        os.close(master_fd)
+        code = await asyncio.to_thread(reap_child)
+    if clean_exit:
+        await websocket.send_json({"t": "exit", "code": code})

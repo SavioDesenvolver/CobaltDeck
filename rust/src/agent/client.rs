@@ -1,10 +1,19 @@
 //! Cliente HTTPS e ciclo de vida do Agent.
 
+use std::io::Read;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(test)]
 use base64::Engine as _;
 use rand::Rng;
+use openssl::asn1::Asn1Time;
+use openssl::x509::X509;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{CertificateError, DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -32,6 +41,7 @@ pub struct Options {
     pub fingerprint: Option<String>,
     pub once: bool,
     pub reenroll: bool,
+    pub enroll_stdin: bool,
 }
 
 impl Default for Options {
@@ -49,6 +59,7 @@ impl Default for Options {
             fingerprint: std::env::var("PANEL_AGENT_CA_SHA256").ok(),
             once: env_bool("PANEL_AGENT_ONCE"),
             reenroll: false,
+            enroll_stdin: false,
         }
     }
 }
@@ -75,6 +86,7 @@ impl Options {
                 "--fingerprint" => options.fingerprint = Some(value("--fingerprint")?),
                 "--once" => options.once = true,
                 "--reenroll" => options.reenroll = true,
+                "--enroll-stdin" => options.enroll_stdin = true,
                 "--help" | "-h" => return Err(help_text()),
                 other => {
                     return Err(format!(
@@ -92,7 +104,8 @@ pub fn help_text() -> String {
     "cobaltdeck-agent — Agent opcional por push HTTPS\n\n\
      Uso: cobaltdeck-agent --master https://MASTER:9443 --node-id nd_... \\\n\
        --ca-cert /caminho/master.pem --fingerprint SHA256 [--once] [--reenroll]\n\n\
-     O enrollment é lido de PANEL_AGENT_ENROLL_TOKEN (nunca o passe como argumento).\n\
+     Use --enroll-stdin para ler o enrollment da entrada padrão.\n\
+     Sem essa opção, o Agent aceita PANEL_AGENT_ENROLL_TOKEN.\n\
      HTTP só é aceito em loopback com PANEL_AGENT_ALLOW_HTTP=1 (testes locais).\n\
      Variáveis: PANEL_AGENT_MASTER, PANEL_AGENT_NODE_ID, PANEL_AGENT_DATA_DIR,\n\
      PANEL_AGENT_KEY_FILE, PANEL_AGENT_CA_CERT, PANEL_AGENT_CA_SHA256, PANEL_AGENT_ONCE."
@@ -174,10 +187,22 @@ pub async fn run(options: Options) -> Result<(), String> {
     let key = load_or_create_key(&options.key_file)?;
 
     if config.agent_token_ciphertext.is_empty() {
-        let enrollment_token = std::env::var("PANEL_AGENT_ENROLL_TOKEN")
-            .ok()
-            .filter(|token| !token.trim().is_empty())
-            .ok_or("Defina PANEL_AGENT_ENROLL_TOKEN com o enrollment gerado no Master.")?;
+        let enrollment_token = if options.enroll_stdin {
+            let mut token = String::new();
+            std::io::stdin()
+                .take(1025)
+                .read_to_string(&mut token)
+                .map_err(|_| "Não foi possível ler o enrollment da entrada padrão.")?;
+            if token.len() > 1024 || token.trim().is_empty() {
+                return Err("Token de enrollment inválido na entrada padrão.".into());
+            }
+            token.trim().to_string()
+        } else {
+            std::env::var("PANEL_AGENT_ENROLL_TOKEN")
+                .ok()
+                .filter(|token| !token.trim().is_empty())
+                .ok_or("Informe o token de enrollment pela entrada padrão ou pelo ambiente.")?
+        };
         let request = EnrollmentRequest {
             node_id: config.node_id.clone(),
             token: enrollment_token,
@@ -336,20 +361,19 @@ fn build_http_client(
     fingerprint: Option<&str>,
 ) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
-        // O instalador histórico gera certificado autoassinado CA:TRUE. O
-        // OpenSSL aceita esse certificado como raiz confiável e final, enquanto
-        // o webpki/rustls o recusa (CaUsedAsEndEntity). O backend continua em
-        // rustls; somente o Agent usa o TLS nativo, ainda validando hostname.
         .use_native_tls()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(20))
         .user_agent(format!("cobaltdeck-agent/{}", env!("CARGO_PKG_VERSION")));
     if let Some(path) = ca_cert {
         let pem = std::fs::read(path)
             .map_err(|exc| format!("não foi possível ler o certificado {path}: {exc}"))?;
-        let mut pinned = false;
         if let Some(expected) = fingerprint {
-            let actual = certificate_fingerprint(&pem)?;
+            let certificate = X509::from_pem(&pem)
+                .map_err(|_| "Certificado do Master inválido.")?;
+            let der = certificate.to_der().map_err(|_| "Certificado do Master inválido.")?;
+            let actual = format!("{:x}", Sha256::digest(&der));
             if normalize_fingerprint(expected) != actual {
                 return Err(format!(
                     "Fingerprint do certificado não confere. Esperado {}, encontrado {}.",
@@ -357,18 +381,25 @@ fn build_http_client(
                     actual
                 ));
             }
-            pinned = true;
-        }
-        let certificate = reqwest::Certificate::from_pem(&pem)
-            .map_err(|exc| format!("certificado do Master inválido: {exc}"))?;
-        // Confiamos explicitamente no certificado informado, além das CAs
-        // públicas. Quando o certificado é fixado por fingerprint SHA-256, a
-        // identidade do Master já está garantida pelo pin e o IP/hostname de
-        // acesso pode variar (outro endereço da máquina, NAT, DNS interno);
-        // a cadeia e a validade do certificado continuam sendo verificadas.
-        builder = builder.add_root_certificate(certificate);
-        if pinned {
-            builder = builder.danger_accept_invalid_hostnames(true);
+            // Mesmo provider já usado pelo Master, sem outro backend nativo.
+            #[allow(deprecated)]
+            let provider = rustls::crypto::ring::default_provider();
+            let verifier = PinnedMaster {
+                der,
+                certificate,
+                algorithms: provider.signature_verification_algorithms,
+            };
+            let tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .map_err(|exc| format!("Não foi possível configurar o TLS: {exc}"))?
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(verifier))
+                .with_no_client_auth();
+            builder = builder.use_preconfigured_tls(tls);
+        } else {
+            let certificate = reqwest::Certificate::from_pem(&pem)
+                .map_err(|exc| format!("certificado do Master inválido: {exc}"))?;
+            builder = builder.add_root_certificate(certificate);
         }
     } else if fingerprint.is_some() {
         return Err("--fingerprint exige --ca-cert.".into());
@@ -376,6 +407,53 @@ fn build_http_client(
     builder
         .build()
         .map_err(|exc| format!("não foi possível criar o cliente HTTPS: {exc}"))
+}
+
+#[derive(Debug)]
+struct PinnedMaster {
+    der: Vec<u8>,
+    certificate: X509,
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for PinnedMaster {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        if end_entity.as_ref() != self.der.as_slice() {
+            return Err(CertificateError::ApplicationVerificationFailure.into());
+        }
+        let now = Asn1Time::from_unix(now.as_secs() as i64)
+            .map_err(|_| CertificateError::BadEncoding)?;
+        if self.certificate.not_before() > now {
+            return Err(CertificateError::NotValidYet.into());
+        }
+        if self.certificate.not_after() < now {
+            return Err(CertificateError::Expired.into());
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self, message: &[u8], cert: &CertificateDer<'_>, signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(message, cert, signature, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self, message: &[u8], cert: &CertificateDer<'_>, signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(message, cert, signature, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
 }
 
 fn validate_master_url(master: &str) -> Result<String, String> {
@@ -407,6 +485,7 @@ fn validate_master_url(master: &str) -> Result<String, String> {
     Ok(master.trim_end_matches('/').to_string())
 }
 
+#[cfg(test)]
 fn certificate_fingerprint(pem: &[u8]) -> Result<String, String> {
     let text = std::str::from_utf8(pem).map_err(|_| "certificado PEM inválido".to_string())?;
     let encoded: String = text
@@ -540,6 +619,7 @@ mod tests {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
             .spawn()
             .unwrap();
         let mut ready = false;
@@ -571,6 +651,17 @@ mod tests {
             response.is_err(),
             "sem fingerprint, o hostname precisa continuar sendo validado"
         );
+        let different_certificate = openssl::x509::X509::from_pem(&pem).unwrap();
+        let verifier = PinnedMaster {
+            der: different_certificate.to_der().unwrap(),
+            certificate: different_certificate,
+            #[allow(deprecated)]
+            algorithms: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        };
+        assert!(verifier.verify_server_cert(
+            &CertificateDer::from(b"different certificate".to_vec()),
+            &[], &ServerName::try_from("master.invalid").unwrap(), &[], UnixTime::now(),
+        ).is_err());
         let _ = child.kill().await;
         let _ = child.wait().await;
         let _ = std::fs::remove_dir_all(&dir);

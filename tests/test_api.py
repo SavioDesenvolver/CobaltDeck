@@ -150,6 +150,34 @@ def test_terminal_websocket_rejects_anonymous(client):
             pass
 
 
+@pytest.mark.skipif(os.geteuid() != 0, reason="o PTY do painel assume o usuário via setuid")
+def test_terminal_reports_shell_exit_without_waiting_for_client(tmp_path, monkeypatch):
+    import asyncio
+    import pwd
+
+    from app.terminal import pty_session
+
+    user = pwd.getpwuid(os.getuid())
+    shell = tmp_path / "test-shell"
+    shell.write_text('#!/bin/sh\n[ -z "$PANEL_AUDIT_TEST_TOKEN" ] || exit 9\nprintf "saída\\n"\nexit 7\n')
+    shell.chmod(0o700)
+    identity = pwd.struct_passwd((*user[:5], str(tmp_path), str(shell)))
+    monkeypatch.setattr(pwd, "getpwnam", lambda _name: identity)
+    monkeypatch.setenv("PANEL_AUDIT_TEST_TOKEN", "valor-sintetico")
+    messages = []
+
+    class Socket:
+        async def receive_text(self):
+            await asyncio.Event().wait()
+
+        async def send_json(self, payload):
+            messages.append(payload)
+
+    asyncio.run(asyncio.wait_for(pty_session(Socket(), user.pw_name), timeout=5))
+    assert "saída" in "".join(msg["data"] for msg in messages if msg["t"] == "d")
+    assert messages[-1] == {"t": "exit", "code": 7}
+
+
 def test_media_beta_gate_and_mock_devices(client, tmp_path, monkeypatch):
     import json
     mock_file = tmp_path / "mock_media.json"

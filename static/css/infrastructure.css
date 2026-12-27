@@ -1,7 +1,6 @@
 /* Data Center Mode — componentes específicos; cores e superfícies seguem o tema. */
 .infra-page { display: grid; gap: 16px; }
 .infra-page .panel { margin-bottom: 0; }
-.infra-title { margin: 0 0 4px; }
 .infra-toolbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
 .infra-toolbar > div:first-child { min-width: 0; }
 .infra-toolbar > p { margin: 0; }
@@ -18,7 +17,6 @@
 .infra-stat > b { font-size: clamp(26px, 3vw, 38px); line-height: 1.05; font-variant-numeric: tabular-nums; }
 .infra-stat > b.infra-stat-small { font-size: clamp(17px, 1.8vw, 24px); line-height: 1.35; }
 .infra-stat > small { color: var(--muted); line-height: 1.35; }
-.infra-aggregation { font-size: 13px; }
 .panel.infra-panel { max-width: none; }
 .infra-table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--r-sm); }
 .infra-table { width: 100%; border-collapse: collapse; font-size: 14px; }

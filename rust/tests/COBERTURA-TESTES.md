@@ -52,10 +52,11 @@ diretamente, mas que o navegador consome:
 
 ```bash
 # unitários Rust
-cd rust && cargo test
+cargo test --locked --manifest-path rust/Cargo.toml
 
 # contrato HTTP/WS contra o Python (precisa do venv)
-PANEL_PYTHON=/tmp/opencode/cobaltdeck-venv/bin/python python3 rust/tests/paridade.py
+cargo build --release --locked --manifest-path rust/Cargo.toml
+/caminho/do/venv/bin/python rust/tests/paridade.py
 
 # benchmark comparativo
 PANEL_PYTHON=/tmp/opencode/cobaltdeck-venv/bin/python python3 rust/tests/benchmark.py
@@ -65,3 +66,6 @@ Observação: os testes Python usam `monkeypatch` de funções internas; no Rust
 equivalente é a injeção por ambiente/fixture (`PANEL_MOCK_IPMI`,
 `PANEL_MOCK_DISKS`, `PANEL_MOCK_MEDIA`) e o harness observando o contrato
 externo — que é o que o frontend consome.
+
+O harness usa dados, certificados, montagens e portas temporárias em loopback.
+`PANEL_RUST_BIN` permite indicar outro binário local, por exemplo o de debug.

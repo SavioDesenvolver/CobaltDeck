@@ -57,7 +57,11 @@ if [[ ! "$NODE_ID" =~ ^nd_[A-Za-z0-9_-]+$ ]]; then
   echo "Node ID inválido: $NODE_ID" >&2
   exit 2
 fi
-if [[ -z "${PANEL_AGENT_ENROLL_TOKEN:-}" && ! -f /var/lib/cobaltdeck-agent/agent.json ]]; then
+set +x
+unset enroll_token
+enroll_token="${PANEL_AGENT_ENROLL_TOKEN:-}"
+unset PANEL_AGENT_ENROLL_TOKEN
+if [[ -z "$enroll_token" && ( "$REENROLL" -eq 1 || ! -f /var/lib/cobaltdeck-agent/agent.json ) ]]; then
   echo "Defina PANEL_AGENT_ENROLL_TOKEN com o enrollment gerado no Master." >&2
   exit 2
 fi
@@ -89,17 +93,18 @@ if [[ ! -x "$BINARY" ]]; then
 fi
 
 install -d -m 755 "$DEST" /var/backups
-install -m 755 "$BINARY" "$DEST/cobaltdeck-agent"
 install -d -m 700 "$DATA" "$ETC"
+TMP_CERT=""
+trap 'if [[ -n "$TMP_CERT" ]]; then rm -f -- "$TMP_CERT"; fi' EXIT
 
 # Certificado fornecido pelo administrador ou obtido do Master com fingerprint
 # obrigatório para impedir que uma conexão interceptada escolha a raiz.
+CERT_SOURCE="$CA_CERT"
 if [[ -n "$CA_CERT" ]]; then
   if [[ ! -f "$CA_CERT" ]]; then
     echo "Certificado não encontrado: $CA_CERT" >&2
     exit 1
   fi
-  install -m 644 "$CA_CERT" "$MASTER_CERT"
 elif [[ -n "$FINGERPRINT" ]]; then
   AUTHORITY="${MASTER#https://}"
   AUTHORITY="${AUTHORITY%/}"
@@ -128,28 +133,29 @@ elif [[ -n "$FINGERPRINT" ]]; then
   fi
   echo "Obtendo a chave pública de $MASTER para conferir o fingerprint…"
   if [[ "$HOST" == *:* ]]; then CONNECT="[$HOST]:$PORT"; else CONNECT="$HOST:$PORT"; fi
-  TMP_CERT="$ETC/.master-download.pem"
+  TMP_CERT="$(mktemp "$ETC/.master-download.XXXXXX")"
   if ! timeout 20 openssl s_client -connect "$CONNECT" -servername "$HOST" -showcerts </dev/null 2>/dev/null \
       | openssl x509 -outform PEM > "$TMP_CERT"; then
     rm -f "$TMP_CERT"
     echo "Não foi possível obter/validar o certificado do Master." >&2
     exit 1
   fi
-  CA_CERT="$TMP_CERT"
-  mv "$TMP_CERT" "$MASTER_CERT"
-  chmod 644 "$MASTER_CERT"
+  CERT_SOURCE="$TMP_CERT"
 fi
 
 if [[ -n "$FINGERPRINT" ]]; then
-  ACTUAL="$(openssl x509 -in "$MASTER_CERT" -outform DER 2>/dev/null | sha256sum | awk '{print $1}')"
+  ACTUAL="$(openssl x509 -in "$CERT_SOURCE" -outform DER 2>/dev/null | sha256sum | awk '{print $1}')"
   EXPECTED="$(printf '%s' "$FINGERPRINT" | tr -d ':' | tr 'A-F' 'a-f')"
   if [[ "$ACTUAL" != "$EXPECTED" ]]; then
-    rm -f "$MASTER_CERT"
     echo "Fingerprint não confere. Esperado $EXPECTED, encontrado $ACTUAL." >&2
     exit 1
   fi
   echo "Fingerprint do Master conferido."
 fi
+if [[ -n "$CERT_SOURCE" && ! "$CERT_SOURCE" -ef "$MASTER_CERT" ]]; then
+  install -m 644 "$CERT_SOURCE" "$MASTER_CERT"
+fi
+install -m 755 "$BINARY" "$DEST/cobaltdeck-agent"
 
 ARGS=(--master "$MASTER" --node-id "$NODE_ID" --data-dir "$DATA" --key-file "$ETC/agent.key" --once)
 if [[ -n "$CA_CERT" || -n "$FINGERPRINT" ]]; then
@@ -162,10 +168,13 @@ if [[ $REENROLL -eq 1 ]]; then
   ARGS+=(--reenroll)
 fi
 
-# O primeiro processo roda com o token somente no ambiente (não em argv). Logo
-# depois, os arquivos passam ao usuário de serviço sem privilégios.
 echo "Realizando enrollment e primeiro push…"
-PANEL_AGENT_ENROLL_TOKEN="${PANEL_AGENT_ENROLL_TOKEN:-}" "$DEST/cobaltdeck-agent" "${ARGS[@]}"
+if [[ -n "$enroll_token" ]]; then
+  printf '%s\n' "$enroll_token" | "$DEST/cobaltdeck-agent" "${ARGS[@]}" --enroll-stdin
+  unset enroll_token
+else
+  "$DEST/cobaltdeck-agent" "${ARGS[@]}"
+fi
 
 if ! getent group "$USER" >/dev/null 2>&1; then
   groupadd --system "$USER"
@@ -182,5 +191,8 @@ systemctl daemon-reload
 systemctl enable cobaltdeck-agent.service >/dev/null 2>&1
 systemctl restart cobaltdeck-agent.service
 sleep 1
-systemctl --no-pager --full status cobaltdeck-agent.service | sed -n '1,12p' || true
+if ! systemctl is-active --quiet cobaltdeck-agent.service; then
+  systemctl --no-pager --full status cobaltdeck-agent.service | sed -n '1,12p' || true
+  exit 1
+fi
 echo "Agent instalado e ativo. Nenhuma porta de entrada foi aberta no Node."

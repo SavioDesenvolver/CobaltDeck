@@ -28,7 +28,7 @@
     const m = Math.floor((sec % 3600) / 60);
     if (d) return `${d} d ${h} h`;
     if (h) return `${h} h ${m} min`;
-    return `${m} min`;
+    return m ? `${m} min` : `${Math.floor(sec)} s`;
   }
   const plural = (n, one, many) => `${nf0.format(n)} ${n === 1 ? one : many}`;
   const setText = (el, text) => { if (el && el.textContent !== text) el.textContent = text; };
@@ -43,25 +43,27 @@
     toastTimer = setTimeout(() => el.classList.remove('show'), isError ? 5000 : 2600);
   }
 
+  let sessionGeneration = 0;
   async function api(path, options = {}) {
+    const generation = sessionGeneration;
     const res = await fetch(path, {
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
       ...options,
     });
     if (res.status === 401 && !path.endsWith('/login')) {
-      showLogin();
+      if (generation === sessionGeneration) showLogin();
       throw new Error('Sessão expirada. Entre de novo.');
     }
     if (!res.ok) {
-      let message = `Erro ${res.status}`;
-      try {
-        const body = await res.json();
-        if (typeof body.detail === 'string') message = body.detail;
-      } catch { /* resposta sem JSON */ }
-      throw new Error(message);
+      const body = await res.json().catch(() => null);
+      const message = typeof body?.detail === 'string' ? body.detail : `Erro ${res.status}`;
+      throw Object.assign(new Error(message), { status: res.status, body });
     }
-    return res.json();
+    const body = await res.json();
+    // As operações de arquivos retornam falhas de I/O no JSON, com HTTP 200.
+    if (path.startsWith('/api/files/') && typeof body.error === 'string') throw new Error(body.error);
+    return body;
   }
 
   // ------------------------------------------------------------------------
@@ -369,6 +371,7 @@
         <div class="modal-body">${html}</div>
       </div>`;
     root.hidden = false;
+    $('#app').inert = true;
     document.body.style.overflow = 'hidden';
     $('[data-close]', root).focus();
     const body = $('.modal-body', root);
@@ -382,13 +385,14 @@
     if (modalCleanup) modalCleanup();
     modalCleanup = null;
     root.hidden = true;
+    $('#app').inert = false;
     root.innerHTML = '';
     document.body.style.overflow = '';
     if (modalOpener && document.contains(modalOpener)) modalOpener.focus();
     modalOpener = null;
   }
 
-  $('#modal').addEventListener('mousedown', (e) => {
+  $('#modal').addEventListener('click', (e) => {
     if (e.target === e.currentTarget || e.target.closest('[data-close]')) closeModal();
   });
   document.addEventListener('keydown', (e) => {
@@ -396,7 +400,8 @@
     if (root.hidden) return;
     if (e.key === 'Escape') { closeModal(); return; }
     if (e.key === 'Tab') {
-      const items = $$('button, input, [tabindex="0"], a[href]', root).filter((x) => !x.disabled);
+      const items = $$('button, input, select, textarea, summary, [tabindex], a[href]', root)
+        .filter((x) => x.tabIndex >= 0 && !x.matches(':disabled') && x.getClientRects().length);
       if (!items.length) return;
       const first = items[0];
       const last = items[items.length - 1];
@@ -1165,6 +1170,10 @@
       if (cfg.auto_check_secs != null) upd.interval.value = Math.round(cfg.auto_check_secs / 60);
       upd.autoapply.checked = Boolean(cfg.auto_apply);
     };
+    const targetRunning = (st, target) => Boolean(target && (
+      st.current?.version?.replace(/^v/i, '') === target.replace(/^v/i, '')
+      || (/^[a-f0-9]{7}$/i.test(target) && st.current?.sha?.startsWith(target))
+    ));
     const renderUpdate = (st) => {
       const cur = st.current || {};
       const last = st.last_check || null;
@@ -1220,16 +1229,23 @@
         upd.log.innerHTML = job.steps.map((s) => `▸ ${esc(s)}`).join('\n') + `\n<span class="err">✖ ${esc(job.error || 'Falha desconhecida')}</span>`;
       } else if (job && job.status === 'done') {
         upd.log.hidden = false;
-        upd.log.innerHTML = job.steps.map((s) => `▸ ${esc(s)}`).join('\n') + '\n<span class="ok">✔ Atualização aplicada — reiniciando o painel…</span>';
+        const message = targetRunning(st, job.target) ? 'Versão instalada em execução.' : 'Atualização aplicada. Aguardando a nova versão…';
+        upd.log.innerHTML = job.steps.map((s) => `▸ ${esc(s)}`).join('\n') + `\n<span class="ok">✔ ${message}</span>`;
       }
       upd.check.disabled = Boolean(job && job.status === 'running');
       upd.apply.disabled = upd.check.disabled;
     };
-    const esperarReiniciar = async () => {
-      // O servidor reinicia: espera voltar e recarrega a página inteira.
+    const esperarReiniciar = async (target) => {
       for (let i = 0; i < 60; i += 1) {
         await new Promise((r) => setTimeout(r, 2500));
-        try { await fetch('/api/system', { credentials: 'same-origin' }); location.reload(); return; } catch { /* ainda fora do ar */ }
+        if (!root.isConnected) return;
+        try {
+          const response = await fetch('/api/update/status', { credentials: 'same-origin' });
+          if (response.ok && targetRunning(await response.json(), target)) {
+            location.reload();
+            return;
+          }
+        } catch { /* servidor reiniciando */ }
       }
       toast('O painel não voltou após a atualização. Verifique o servidor.', true);
     };
@@ -1239,7 +1255,7 @@
         let st = null;
         try { st = await api('/api/update/status'); } catch { clearInterval(upd.poll); return; }
         renderUpdate(st);
-        if (st.job && st.job.status === 'done') { clearInterval(upd.poll); esperarReiniciar(); }
+        if (st.job && st.job.status === 'done') { clearInterval(upd.poll); esperarReiniciar(st.job.target); }
         if (st.job && st.job.status === 'failed') clearInterval(upd.poll);
       }, 1500);
     };
@@ -1277,6 +1293,7 @@
       }
     });
     upd.apply.addEventListener('click', async () => {
+      if (!confirm('Instalar a atualização agora? O painel será reiniciado.')) return;
       upd.apply.disabled = true;
       upd.check.disabled = true;
       upd.log.hidden = false;
@@ -1295,7 +1312,7 @@
       upd.section.hidden = false;
       aplicarConfigUpdate(st);
       renderUpdate(st);
-      if (st.job && st.job.status === 'running') pollJob();
+      if (root.isConnected && st.job?.status === 'running') pollJob();
     } catch { /* backend Python: sem /api/update — seção permanece oculta */ }
   }
 
@@ -1312,12 +1329,16 @@
     let serverJobs = [];
     let xferOpen = false;
     let xferTimer = null;
+    let listing = null;
 
     root.innerHTML = `
       <div class="fm-layout">
         <aside class="fm-sidebar" id="fm-sidebar" aria-label="Locais e montagens">
           <div>
-            <div class="fm-side-head"><span class="fm-sidebar-title">Locais</span></div>
+            <div class="fm-side-head">
+              <span class="fm-sidebar-title">Locais</span>
+              <button type="button" class="fm-side-add fm-sidebar-toggle" id="fm-sidebar-close">Fechar locais</button>
+            </div>
             <ul class="fm-places" id="fm-places-sys"></ul>
           </div>
           <div>
@@ -1334,7 +1355,7 @@
         </aside>
         <div class="fm-main">
           <div class="fm-toolbar">
-            <button type="button" class="fm-btn fm-sidebar-toggle" id="fm-sidebar-btn" title="Locais e rede" aria-label="Abrir locais">
+            <button type="button" class="fm-btn fm-sidebar-toggle" id="fm-sidebar-btn" title="Locais e rede" aria-label="Locais e rede" aria-controls="fm-sidebar" aria-expanded="false">
               <svg viewBox="0 0 20 20"><path d="M3 5h14M3 10h14M3 15h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
             </button>
             <button type="button" class="fm-btn" id="fm-up" title="Pasta pai" aria-label="Subir um nível">
@@ -1348,15 +1369,15 @@
             <button type="button" class="fm-btn" id="fm-mkdir" title="Nova pasta" aria-label="Nova pasta">
               <svg viewBox="0 0 20 20"><path d="M3 5a2 2 0 0 1 2-2h3l2 2h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM10 9v4M8 11h4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </button>
-            <label class="fm-btn" title="Enviar arquivos" aria-label="Enviar arquivos">
+            <button type="button" class="fm-btn" id="fm-upload-btn" title="Enviar arquivos" aria-label="Enviar arquivos">
               <svg viewBox="0 0 20 20"><path d="M10 14V4M5 9l5-5 5 5M4 16h12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              <input type="file" id="fm-upload-input" multiple hidden>
-            </label>
+            </button>
+            <input type="file" id="fm-upload-input" multiple hidden>
             <button type="button" class="fm-btn" id="fm-paste" title="Colar aqui (roda no servidor)" hidden>Colar</button>
             <button type="button" class="fm-btn" id="fm-xfer-btn" title="Transferências no servidor">
               Transferências <span class="fm-badge-count" id="fm-xfer-badge" hidden>0</span>
             </button>
-            <span class="fm-status" id="fm-status"></span>
+            <span class="fm-status" id="fm-status" role="status"></span>
           </div>
           <div class="fm-sel-bar" id="fm-sel-bar" hidden>
             <span id="fm-sel-count"></span>
@@ -1380,6 +1401,7 @@
       </div>`;
 
     const sidebarEl = $('#fm-sidebar', root);
+    const sidebarBtn = $('#fm-sidebar-btn', root);
     const entriesEl = $('#fm-entries', root);
     const pathInput = $('#fm-path-input', root);
     const statusEl = $('#fm-status', root);
@@ -1390,6 +1412,10 @@
     const xferBadge = $('#fm-xfer-badge', root);
     const transfersEl = $('#fm-transfers', root);
     const transferList = $('#fm-transfer-list', root);
+    function setSidebar(open) {
+      sidebarEl.classList.toggle('open', open);
+      sidebarBtn.setAttribute('aria-expanded', String(open));
+    }
 
     const placeIco = {
       home: '<svg viewBox="0 0 20 20"><circle cx="10" cy="7" r="3.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M3 18c0-3.9 3.1-7 7-7s7 3.1 7 7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
@@ -1448,21 +1474,23 @@
     }
 
     async function navigate(path) {
+      if (!root.isConnected) return;
+      listing?.abort();
+      const request = new AbortController();
+      listing = request;
       cwd = path;
       pathInput.value = path;
       selected.clear();
+      entries = [];
+      setText(statusEl, '');
       updateSelBar();
-      sidebarEl.classList.remove('open');
+      setSidebar(false);
       markActivePlace();
       entriesEl.innerHTML = '<div class="fm-loading">Carregando…</div>';
 
       try {
-        const data = await api(`/api/files/list?path=${encodeURIComponent(path)}`);
-        if (data.error) {
-          entriesEl.innerHTML = `<div class="fm-err">${esc(data.error)}</div>`;
-          setText(statusEl, '');
-          return;
-        }
+        const data = await api(`/api/files/list?path=${encodeURIComponent(path)}`, { signal: request.signal });
+        if (request.signal.aborted) return;
         cwd = data.path || path;
         pathInput.value = cwd;
         markActivePlace();
@@ -1470,9 +1498,10 @@
         renderEntries();
         setText(statusEl, plural(entries.length, 'item', 'itens'));
       } catch (e) {
-        entriesEl.innerHTML = `<div class="fm-err">${esc(e.message)}</div>`;
+        if (!request.signal.aborted) entriesEl.innerHTML = `<div class="fm-err" role="alert">${esc(e.message)}</div>`;
       }
     }
+    viewCleanup.push(() => listing?.abort());
 
     function fileIcon(e) {
       if (e.is_dir) return '<svg viewBox="0 0 20 20"><path d="M3 5a2 2 0 0 1 2-2h3l2 2h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" fill="currentColor" opacity=".22" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>';
@@ -1532,7 +1561,7 @@
 
     // ---- Cliques na lista ----
     entriesEl.addEventListener('click', (e) => {
-      sidebarEl.classList.remove('open');
+      setSidebar(false);
       const btn = e.target.closest('[data-action]');
       if (btn) { e.stopPropagation(); handleAction(btn.dataset.action, btn.closest('.fm-row')); return; }
       const row = e.target.closest('.fm-row');
@@ -1820,14 +1849,23 @@
     });
     $('#fm-sel-move-to', root).addEventListener('click', () => openTransferModal([...selected]));
     $('#fm-sel-del', root).addEventListener('click', async () => {
-      if (!confirm(`Excluir ${selected.size} item(s)? Isso não pode ser desfeito.`)) return;
-      for (const p of selected) {
+      const paths = [...selected];
+      if (!paths.length || !confirm(`Excluir ${plural(paths.length, 'item', 'itens')}? Isso não pode ser desfeito.`)) return;
+      const button = $('#fm-sel-del', root);
+      button.disabled = true;
+      const failures = [];
+      for (const p of paths) {
+        if (!root.isConnected) break;
         try { await api('/api/files/delete', { method: 'POST', body: JSON.stringify({ path: p }) }); }
-        catch (e) { toast(e.message, true); }
+        catch (e) { failures.push(e.message); }
       }
-      selected.clear();
-      updateSelBar();
-      toast('Itens excluídos.');
+      button.disabled = false;
+      if (!root.isConnected) return;
+      if (failures.length) {
+        toast(`${paths.length - failures.length} de ${paths.length} excluídos. ${failures[0]}`, true);
+      } else {
+        toast(`${plural(paths.length, 'item excluído', 'itens excluídos')}.`);
+      }
       navigate(cwd);
     });
     $('#fm-sel-clear', root).addEventListener('click', () => {
@@ -1845,7 +1883,13 @@
     });
 
     // ---- Controles da barra e sidebar ----
-    $('#fm-sidebar-btn', root).addEventListener('click', () => sidebarEl.classList.toggle('open'));
+    const sidebarClose = $('#fm-sidebar-close', root);
+    const closeSidebar = () => { setSidebar(false); sidebarBtn.focus(); };
+    sidebarBtn.addEventListener('click', () => { setSidebar(true); sidebarClose.focus(); });
+    sidebarClose.addEventListener('click', closeSidebar);
+    sidebarEl.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && sidebarEl.classList.contains('open')) closeSidebar();
+    });
     $('#fm-add-mount', root).addEventListener('click', openMountModal);
     $('#fm-refresh', root).addEventListener('click', () => navigate(cwd));
     $('#fm-mkdir', root).addEventListener('click', async () => {
@@ -1901,18 +1945,21 @@
 
     // ---- Upload ----
     const uploadInput = $('#fm-upload-input', root);
+    $('#fm-upload-btn', root).addEventListener('click', () => uploadInput.click());
     async function runUploads(fileList) {
       const files = [...fileList];
       if (!files.length) return;
+      const target = cwd;
       xferOpen = true;
       transfersEl.hidden = false;
       xferBtn.classList.add('active');
       for (const file of files) {
+        if (!root.isConnected) break;
         const rec = { name: file.name, pct: 0, label: '0%', state: '' };
         uploads.unshift(rec);
         renderTransfers();
         try {
-          await uploadFile(file, cwd, (pct) => {
+          await uploadFile(file, target, (pct) => {
             rec.pct = pct;
             rec.label = `${pct}%`;
             renderTransfers();
@@ -1929,7 +1976,7 @@
           toast(`${file.name}: ${err.message}`, true);
         }
       }
-      navigate(cwd);
+      if (target === cwd) navigate(target);
     }
     uploadInput.addEventListener('change', async () => {
       await runUploads(uploadInput.files);
@@ -2442,6 +2489,7 @@
       };
 
       ws.onclose = () => {
+        connEl.hidden = true;
         if (!dead) {
           dead = true;
           emu.feed('\r\n\x1b[31m[Conexão encerrada]\x1b[0m\r\n');
@@ -3725,7 +3773,7 @@
       <div class="bento">
         <article class="tile tile-energy-live">
           <header><h2>Consumo agora</h2><span class="hint" id="en-hint"></span></header>
-          <div class="readout"><span class="num" id="en-w">0</span><span class="unit">W</span></div>
+          <div class="readout"><span class="num" id="en-w">—</span><span class="unit">W</span></div>
           <div class="sub" id="en-sub">Aguardando leitura…</div>
           <div class="scope"><canvas id="en-c-live"></canvas></div>
         </article>
@@ -3829,8 +3877,21 @@
       return key;
     }
 
+    let periodVersion = 0;
+    let profileVersion = 0;
     async function loadPeriod() {
-      const data = await api(`/api/energy/history?grouping=${grouping}&days=${days}`);
+      const version = ++periodVersion;
+      let data;
+      try {
+        data = await api(`/api/energy/history?grouping=${grouping}&days=${days}`);
+      } catch (error) {
+        if (version === periodVersion && root.isConnected) {
+          bars.set([]);
+          setText($('#en-bars-note', root), error.message);
+        }
+        return;
+      }
+      if (!root.isConnected || version !== periodVersion) return;
       const points = data.points || [];
       bars.set(points.map((p) => ({ ...p, v: mode === 'cost' ? p.cost : p.kwh })));
       const total = { kwh: sumList(points, 'kwh'), cost: sumList(points, 'cost') };
@@ -3843,7 +3904,18 @@
     }
 
     async function loadProfile() {
-      const data = await api(`/api/energy/profile?days=${days}`);
+      const version = ++profileVersion;
+      let data;
+      try {
+        data = await api(`/api/energy/profile?days=${Math.min(days, 365)}`);
+      } catch (error) {
+        if (version === profileVersion && root.isConnected) {
+          prof.set([], -1);
+          setText($('#en-prof-note', root), error.message);
+        }
+        return;
+      }
+      if (!root.isConnected || version !== profileVersion) return;
       const peak = data.peak;
       prof.set((data.rows || []).map((r) => ({ ...r, v: mode === 'cost' ? r.cost_avg : r.kwh_avg })), peak ? peak.hour : -1);
       setText($('#en-prof-sub', root), `Média por dia com dados nos últimos ${data.days_window} dias (${data.days} dia(s) com coleta).`);
@@ -3969,6 +4041,7 @@
   };
 
   function route() {
+    if (!store.active) return;
     const raw = location.hash.replace(/^#\//, '') || 'overview';
     const [id, query = ''] = raw.split('?');
     const params = new URLSearchParams(query);
@@ -3980,8 +4053,9 @@
     hooks.sample = [];
     hooks.hello = [];
     const view = $('#view');
-    view.replaceChildren();
-    r.render(view, params);
+    const screen = document.createElement('div');
+    view.replaceChildren(screen);
+    r.render(screen, params);
     $$('[data-route]').forEach((a) => {
       if (a.dataset.route === key) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
     });
@@ -4041,12 +4115,16 @@
   // Login e inicialização
   // ------------------------------------------------------------------------
   function showLogin() {
+    sessionGeneration += 1;
     store.active = false;
     clearTimeout(socketTimer);
     if (socket) { socket.onclose = null; socket.close(); socket = null; }
     closeModal();
     viewCleanup.forEach((fn) => fn());
     viewCleanup = [];
+    hooks.sample = [];
+    hooks.hello = [];
+    $('#view').replaceChildren();
     applyAccent(null);
     setBetaMedia(false);
     setInfrastructure(false);
@@ -4056,6 +4134,7 @@
   }
 
   async function startApp() {
+    const generation = sessionGeneration;
     store.sys = await api('/api/system');
     try { applyAccent((await api('/api/preferences')).accent); } catch { applyAccent(null); }
     try { setBetaMedia((await api('/api/settings')).settings?.beta_media_drives); } catch { setBetaMedia(false); }
@@ -4063,13 +4142,14 @@
       const infra = await api('/api/v1/infrastructure/config');
       setInfrastructure(Boolean(infra.config?.enabled));
     } catch { setInfrastructure(false); } // backend Python: recurso indisponível
+    if (generation !== sessionGeneration) return;
     store.active = true;
     store.last = null;
     $('#login').hidden = true;
     $('#app').hidden = false;
     setText($('#brand-host'), store.sys.hostname);
     setText($('#who'), store.user);
-    if (!location.hash) location.hash = '#/overview';
+    if (!location.hash) history.replaceState(null, '', '#/overview');
     connectSocket();
     route();
   }
@@ -4081,14 +4161,15 @@
     err.textContent = '';
     const btn = $('button', form);
     btn.disabled = true;
+    const credentials = { username: form.username.value, password: form.password.value };
+    form.password.value = '';
     try {
       const res = await api('/api/login', {
         method: 'POST',
-        body: JSON.stringify({ username: form.username.value, password: form.password.value }),
+        body: JSON.stringify(credentials),
       });
       store.user = res.user;
       try { store.home = (await api('/api/me')).home || '/'; } catch { store.home = '/'; }
-      form.password.value = '';
       await startApp();
     } catch (ex) {
       err.textContent = ex.message;

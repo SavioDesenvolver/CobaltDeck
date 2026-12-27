@@ -146,7 +146,7 @@ Limitações reais desta versão: consoles não implementados, libvirt remoto/lo
 2. Em **Servidores**, clique em **Adicionar servidor** e informe o IP/hostname, o usuário com sudo e a senha. Em **Opções avançadas** ficam porta SSH, nome amigável, chave privada e uma senha sudo diferente (quando não for a mesma do SSH).
 3. O CobaltDeck conecta por SSH, instala o Agent, configura o serviço e, se encontrar outro painel CobaltDeck no servidor, importa os dados dele. O resultado mostra o que foi encontrado e importado. Servidores remotos sem Agent também mostram o botão **Configurar** na lista.
 
-O Agent roda com usuário sem privilégios, usa HTTPS com validação de certificado e fingerprint SHA-256 (o IP/hostname de acesso pode variar quando o certificado está fixado) e envia snapshots ao Master. O token permanente é cifrado com ChaCha20-Poly1305 em `agent.json` (0600); a chave fica separada em `/etc/cobaltdeck-agent/agent.key` (0600). No Master, `infrastructure.json` contém somente hashes. A instalação automática usa a mesma senha SSH para `sudo` quando nenhuma senha sudo separada é informada. Para instalações manuais avançadas, o instalador `deploy/install-agent.sh` continua disponível no repositório.
+O Agent roda com usuário sem privilégios e envia snapshots por HTTPS. Com fingerprint SHA-256 configurado, exige o certificado exato no handshake e verifica sua validade. O IP ou hostname de acesso pode variar. O token permanente é cifrado em `agent.json` (0600) e a chave fica separada em `/etc/cobaltdeck-agent/agent.key` (0600). O Master guarda somente o hash do token. A instalação por SSH requer Linux com `/dev/shm` em tmpfs nos dois lados e usa a senha SSH também no `sudo` quando nenhuma senha sudo separada é informada. A instalação manual usa `deploy/install-agent.sh`.
 
 ---
 
@@ -158,7 +158,7 @@ Em **Configurações → Atualizações** o painel se atualiza sozinho a partir 
 - **Verificar atualizações**: consulta o GitHub e compara com a versão instalada; por padrão verifica a cada **6 horas**
 - **Atualizar agora**: baixa, confere o sha256, troca o binário (com backup) e **reinicia sozinha** — sob systemd via `systemctl restart painel`, ou relançando o processo com espera de porta
 - **Instalar automaticamente** (ligado por padrão): aplica assim que encontra uma versão nova — dá para desligar na mesma tela se preferir aprovar manualmente
-- Duas fontes, na ordem: **release publicada** com o binário pronto (`cobaltdeck-*-linux-<arch>.tar.gz`) ou, na falta dela, o **código-fonte da branch** compilado no servidor (exige `cargo`)
+- Duas fontes, na ordem: **release publicada** com os binários prontos (`cobaltdeck-*-linux-<arch>.tar.gz`) ou, na falta dela, o **commit verificado da branch**, compilado no servidor com `cargo build --release --locked`
 - O progresso aparece ao vivo (download, verificação, extração, troca) e o `static/` do frontend e o `cobaltdeck-agent` são atualizados junto em layout de produção
 
 Para publicar uma versão, empurre uma tag `v*` em um commit que contenha `rust/`: o workflow `.github/workflows/release-rust.yml` compila o backend Rust, empacota `cobaltdeck` + `cobaltdeck-agent` + `static/` e cria a release com o `.sha256` que o painel consome. Enquanto a branch publicada (ou `main`) não tiver `rust/` e não houver release, a checagem funciona mas a instalação pelo modo fonte recusa com uma mensagem explicativa.
@@ -232,10 +232,11 @@ unzip painel.zip -d painel && cd painel && sudo bash deploy/install-rust.sh
 > grava `PANEL_CARGO`/`CARGO_HOME`/`RUSTUP_HOME` em `/etc/painel/painel.env` e
 > compila o backend. Nas próximas execuções reaproveita a mesma toolchain.
 
-Se já houver um binário compilado em `rust/target/release/cobaltdeck` (por exemplo, baixado de uma release), pule a compilação e o Rust:
+Se já houver um binário em `rust/target/release/cobaltdeck`, use `--no-build`. Os pacotes de release que incluem o instalador também aceitam a instalação direta:
 
 ```bash
-unzip painel.zip -d painel && cd painel && sudo bash deploy/install-rust.sh --no-build
+# No diretório extraído do pacote de release
+sudo bash deploy/install-rust.sh --no-build
 ```
 
 > Sem `--no-build`, usar `--no-rust` evita qualquer download de Rust; nesse caso
@@ -338,8 +339,8 @@ PANEL_DEV_AUTH=usuario:senha PANEL_PORT=9443 PANEL_HOST=127.0.0.1 \
 cargo test
 
 # Paridade contra o backend Python (precisa do venv)
-PANEL_PYTHON=/tmp/opencode/cobaltdeck-venv/bin/python \
-  python3 tests/paridade.py
+cargo build --release --locked
+PANEL_PYTHON=/caminho/do/venv/bin/python python3 tests/paridade.py
 
 # Benchmark comparativo
 PANEL_PYTHON=/tmp/opencode/cobaltdeck-venv/bin/python \

@@ -47,12 +47,27 @@ pub struct Infrastructure {
     metrics: Mutex<HashMap<String, VecDeque<MetricPoint>>>,
     ingest_times: Mutex<HashMap<String, Instant>>,
     agent_requests: Mutex<HashMap<String, Vec<Instant>>>,
+    provisioning: Mutex<HashSet<String>>,
     /// Último inventário de containers/VMs recebido de cada Agent.
     workloads: Mutex<HashMap<String, Value>>,
     /// Fila de operações tipadas aguardando o próximo push do Agent.
     op_queue: Mutex<HashMap<String, VecDeque<Value>>>,
     /// Resultados das operações executadas pelo Agent, para auditoria/UI.
     op_results: Mutex<HashMap<String, VecDeque<Value>>>,
+}
+
+pub(super) struct ProvisionReservation<'a> {
+    pending: &'a Mutex<HashSet<String>>,
+    keys: Vec<String>,
+}
+
+impl Drop for ProvisionReservation<'_> {
+    fn drop(&mut self) {
+        let mut pending = self.pending.lock().unwrap();
+        for key in &self.keys {
+            pending.remove(key);
+        }
+    }
 }
 
 impl Infrastructure {
@@ -100,6 +115,7 @@ impl Infrastructure {
             metrics: Mutex::new(HashMap::new()),
             ingest_times: Mutex::new(HashMap::new()),
             agent_requests: Mutex::new(HashMap::new()),
+            provisioning: Mutex::new(HashSet::new()),
             workloads: Mutex::new(HashMap::new()),
             op_queue: Mutex::new(HashMap::new()),
             op_results: Mutex::new(HashMap::new()),
@@ -108,6 +124,23 @@ impl Infrastructure {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub(super) fn reserve_provision(
+        &self,
+        address: &str,
+        id: Option<&str>,
+    ) -> Result<ProvisionReservation<'_>, InfraError> {
+        let mut keys = vec![format!("host:{}", address.to_ascii_lowercase())];
+        if let Some(id) = id {
+            keys.push(format!("node:{id}"));
+        }
+        let mut pending = self.provisioning.lock().unwrap();
+        if keys.iter().any(|key| pending.contains(key)) {
+            return Err(InfraError::Conflict("Já existe um provisionamento em andamento para este servidor.".into()));
+        }
+        pending.extend(keys.iter().cloned());
+        Ok(ProvisionReservation { pending: &self.provisioning, keys })
     }
 
     fn save(&self, data: &StoreFile) -> Result<(), InfraError> {
@@ -3339,6 +3372,18 @@ mod tests {
             .unwrap();
         let agent_token = response["agent_token"].as_str().unwrap().to_string();
         (id, enrollment_token, agent_token)
+    }
+
+    #[test]
+    fn reserva_de_provisionamento_evita_corrida_por_cadastro_ou_endereco() {
+        let dir = tempfile::tempdir().unwrap();
+        let infra = Infrastructure::load(dir.path());
+        let reservation = infra.reserve_provision("Node.Test", Some("nd_a")).unwrap();
+        assert!(infra.reserve_provision("node.test", None).is_err());
+        assert!(infra.reserve_provision("outro.test", Some("nd_a")).is_err());
+        assert!(infra.reserve_provision("outro.test", Some("nd_b")).is_ok());
+        drop(reservation);
+        assert!(infra.reserve_provision("node.test", Some("nd_a")).is_ok());
     }
 
     #[test]

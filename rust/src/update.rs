@@ -298,6 +298,12 @@ struct Inner {
     job: Option<Job>,
 }
 
+fn source_commit(value: &Value) -> Result<&str, String> {
+    value["sha"].as_str()
+        .filter(|sha| sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| "SHA do commit ausente ou inválido. Verifique as atualizações novamente.".into())
+}
+
 fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -786,10 +792,7 @@ impl UpdateManager {
                 ));
             }
         };
-        let sha = commit["sha"].as_str().unwrap_or("").to_string();
-        if sha.is_empty() {
-            return Err("GitHub não devolveu o SHA do commit.".into());
-        }
+        let sha = source_commit(&commit)?;
         let built = current_sha();
         // Sem SHA embutido (build de tarball) não dá para comparar: evita
         // falsas atualizações e pede para publicar uma release.
@@ -882,12 +885,9 @@ impl UpdateManager {
             }
             return Err((StatusCode::CONFLICT, "Você já está na versão mais recente. Use \"force\" para reinstalar.".into()));
         }
-        let target = inner
-            .last_check
-            .as_ref()
-            .and_then(|c| c.latest.clone())
-            .and_then(|l| l["version"].as_str().map(str::to_string))
-            .unwrap_or_default();
+        let latest = inner.last_check.as_ref().and_then(|check| check.latest.clone())
+            .ok_or((StatusCode::CONFLICT, "Verifique as atualizações antes de aplicar.".into()))?;
+        let target = latest["version"].as_str().unwrap_or_default().to_string();
         let job = Job {
             status: JobStatus::Running,
             started_at: now_secs(),
@@ -904,13 +904,13 @@ impl UpdateManager {
         drop(inner);
         let mgr = self.clone();
         tokio::spawn(async move {
-            mgr.apply_job().await;
+            mgr.apply_job(latest).await;
         });
         Ok(snapshot)
     }
 
-    async fn apply_job(self: std::sync::Arc<Self>) {
-        let result = self.run_apply().await;
+    async fn apply_job(self: std::sync::Arc<Self>, latest: Value) {
+        let result = self.run_apply(&latest).await;
         let restart = result.is_ok();
         {
             let mut inner = self.inner.lock().unwrap();
@@ -931,31 +931,16 @@ impl UpdateManager {
             // Fecha o servidor graceful (flush de energia incluso) e reinicia.
             self.restart_flag.store(true, Ordering::SeqCst);
         }
-        // Etapa removida com sucesso ou não: não deixa temporários para trás.
-        let _ = std::fs::remove_dir_all(self.data_dir.join(".update-stage"));
     }
 
-    async fn run_apply(&self) -> Result<(), String> {
-        let stage = self.data_dir.join(".update-stage");
-        let _ = std::fs::remove_dir_all(&stage);
-        std::fs::create_dir_all(&stage).map_err(|e| format!("Não foi possível criar o diretório temporário: {e}"))?;
-
-        let latest = {
-            let inner = self.inner.lock().unwrap();
-            inner
-                .last_check
-                .as_ref()
-                .and_then(|c| c.latest.clone())
-                .ok_or_else(|| "Verifique as atualizações antes de aplicar.".to_string())?
-        };
-
+    async fn run_apply(&self, latest: &Value) -> Result<(), String> {
+        let stage = tempfile::Builder::new().prefix(".update-stage-").tempdir_in(&self.data_dir)
+            .map_err(|e| format!("Não foi possível criar o diretório temporário: {e}"))?;
         match latest["kind"].as_str() {
-            Some("release") => self.apply_release(&latest, &stage).await?,
-            Some("source") => self.apply_source(&latest, &stage).await?,
-            other => return Err(format!("Tipo de atualização desconhecido: {:?}", other)),
+            Some("release") => self.apply_release(latest, stage.path()).await,
+            Some("source") => self.apply_source(latest, stage.path()).await,
+            other => Err(format!("Tipo de atualização desconhecido: {other:?}")),
         }
-        let _ = std::fs::remove_dir_all(&stage);
-        Ok(())
     }
 
     fn step(&self, msg: &str) {
@@ -1039,7 +1024,8 @@ impl UpdateManager {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&branch_cfg);
         let repo = latest["repo"].as_str().unwrap_or(&repo_cfg);
-        let url = format!("{}/{repo}/tar.gz/{branch}", self.codeload_base);
+        let sha = source_commit(latest)?;
+        let url = format!("{}/{repo}/tar.gz/{sha}", self.codeload_base);
         let tar_path = stage.join("fonte.tar.gz");
         self.step(&format!("Baixando o código-fonte da branch '{branch}'…"));
         self.download(&url, &tar_path, None).await?;
@@ -1063,14 +1049,13 @@ impl UpdateManager {
         let mut cmd = tokio::process::Command::new(&cargo);
         cmd.arg("build")
             .arg("--release")
+            .arg("--locked")
             .current_dir(&proj)
             .env_remove("CARGO_ENCODED_RUSTFLAGS");
         // O tarball não tem `.git`: sem embutir o SHA/branch da checagem, o
         // binário novo nasceria "desconhecido" e o modo fonte pararia de
         // detectar atualizações depois da primeira instalação.
-        if let Some(sha) = latest["sha"].as_str().filter(|s| !s.is_empty()) {
-            cmd.env("PANEL_GIT_SHA", sha);
-        }
+        cmd.env("PANEL_GIT_SHA", sha);
         if let Some(branch) = latest["branch"].as_str().filter(|s| !s.is_empty()) {
             cmd.env("PANEL_GIT_BRANCH", branch);
         }
@@ -1168,60 +1153,90 @@ impl UpdateManager {
         static_src: Option<&Path>,
         agent_src: Option<&Path>,
     ) -> Result<(), String> {
-        let exe_dir = current.parent().ok_or("Executável sem diretório.")?.to_path_buf();
-
-        // Cópia atômica: mesmo filesystem, rename por cima.
-        let staged = exe_dir.join(".cobaltdeck.novo");
-        std::fs::copy(new_bin, &staged).map_err(|e| format!("Falha ao copiar o novo binário: {e}"))?;
-        set_executable(&staged)?;
-        let backup = exe_dir.join("cobaltdeck.bak");
-        let _ = std::fs::rename(current, &backup);
-        std::fs::rename(&staged, current).map_err(|e| {
-            // Restaura o backup se a troca falhar.
-            if backup.exists() {
-                let _ = std::fs::rename(&backup, current);
+        let exe_dir = current.parent().ok_or("Executável sem diretório.")?;
+        let dev_layout = exe_dir.components().any(|c| c.as_os_str() == "target");
+        let stage = tempfile::Builder::new().prefix(".update-install-").tempdir_in(exe_dir)
+            .map_err(|e| format!("Falha ao preparar a instalação: {e}"))?;
+        let mut assets = vec![("cobaltdeck", new_bin, current.to_path_buf(), false)];
+        if !dev_layout {
+            if let Some(src) = static_src {
+                assets.push(("static", src, exe_dir.join("static"), true));
             }
-            format!("Falha ao substituir o binário: {e}")
-        })?;
-        self.step("Binário substituído (backup em cobaltdeck.bak).");
-        // O reinício deve executar o binário NOVO (caminho canônico).
-        *self.restart_exe.lock().unwrap() = Some(current.to_path_buf());
-
-        let dev_layout = exe_dir
-            .components()
-            .any(|c| c.as_os_str().to_string_lossy() == "target");
-        if let Some(src) = static_src {
-            if dev_layout {
-                self.step("static/ preservado (layout de desenvolvimento).");
-            } else {
-                replace_dir_clean(src, &exe_dir.join("static"))
-                    .map_err(|e| format!("Falha ao atualizar o static/: {e}"))?;
-                self.step("Frontend (static/) atualizado.");
+            if let Some(src) = agent_src {
+                assets.push(("cobaltdeck-agent", src, exe_dir.join("cobaltdeck-agent"), false));
             }
         }
-        if let Some(src) = agent_src {
-            if dev_layout {
-                self.step("cobaltdeck-agent preservado (layout de desenvolvimento).");
+
+        // Prepara todos os arquivos no mesmo filesystem antes de tocar na versão ativa.
+        for (name, src, _, directory) in &assets {
+            let staged = stage.path().join(name);
+            if *directory {
+                copy_dir_recursive(src, &staged)?;
             } else {
-                let staged_agent = exe_dir.join(".cobaltdeck-agent.novo");
-                std::fs::copy(src, &staged_agent)
-                    .map_err(|e| format!("Falha ao copiar o novo Agent: {e}"))?;
-                set_executable(&staged_agent)?;
-                let dest_agent = exe_dir.join("cobaltdeck-agent");
-                let backup_agent = exe_dir.join("cobaltdeck-agent.bak");
-                if dest_agent.exists() {
-                    let _ = std::fs::rename(&dest_agent, &backup_agent);
-                }
-                std::fs::rename(&staged_agent, &dest_agent).map_err(|e| {
-                    if backup_agent.exists() && !dest_agent.exists() {
-                        let _ = std::fs::rename(&backup_agent, &dest_agent);
+                std::fs::copy(src, &staged).map_err(|e| format!("Falha ao preparar {name}: {e}"))?;
+                set_executable(&staged)?;
+            }
+        }
+
+        let mut changed = Vec::new();
+        for (name, _, dest, _) in &assets {
+            let previous = stage.path().join(format!("{name}.previous"));
+            let staged = stage.path().join(name);
+            let result = (|| -> std::io::Result<()> {
+                let existed = match std::fs::rename(dest, &previous) {
+                    Ok(()) => true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && *name != "cobaltdeck" => false,
+                    Err(e) => return Err(e),
+                };
+                changed.push((dest, previous, staged, existed));
+                std::fs::rename(&changed.last().unwrap().2, dest)
+            })();
+            if let Err(error) = result {
+                let mut rollback_errors = Vec::new();
+                for (dest, previous, staged, existed) in changed.into_iter().rev() {
+                    if !staged.exists() {
+                        if let Err(e) = std::fs::rename(dest, &staged) {
+                            rollback_errors.push(format!("{}: {e}", dest.display()));
+                            continue;
+                        }
                     }
-                    let _ = std::fs::remove_file(&staged_agent);
-                    format!("Falha ao substituir o binário do Agent: {e}")
-                })?;
-                self.step("Agent (cobaltdeck-agent) atualizado.");
+                    if existed {
+                        if let Err(e) = std::fs::rename(previous, dest) {
+                            rollback_errors.push(format!("{}: {e}", dest.display()));
+                        }
+                    }
+                }
+                if !rollback_errors.is_empty() {
+                    let recovery = stage.keep();
+                    return Err(format!("Falha ao instalar {name}: {error}. Restauração incompleta: {}. Arquivos em {}.",
+                        rollback_errors.join(", "), recovery.display()));
+                }
+                return Err(format!("Falha ao instalar {name}: {error}. Versão anterior restaurada."));
             }
         }
+
+        let mut backup_error = None;
+        for ((name, _, _, directory), (_, previous, _, existed)) in assets.iter().zip(&changed) {
+            if !existed {
+                continue;
+            }
+            let backup = exe_dir.join(format!("{name}.bak"));
+            let result = (|| -> std::io::Result<()> {
+                if *directory && backup.exists() {
+                    std::fs::rename(&backup, stage.path().join("static.previous-backup"))?;
+                }
+                std::fs::rename(previous, backup)
+            })();
+            if let Err(error) = result {
+                backup_error = Some(format!("Falha ao publicar backup de {name}: {error}"));
+            }
+        }
+        if let Some(error) = backup_error {
+            self.step(&format!("{error}. Backup disponível em {}.", stage.keep().display()));
+        } else {
+            self.step("Atualização instalada. Versões anteriores disponíveis nos backups .bak.");
+        }
+        *self.restart_exe.lock().unwrap() = Some(current.to_path_buf());
         Ok(())
     }
 
@@ -1469,7 +1484,8 @@ pub fn find_cargo() -> Option<PathBuf> {
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dst).map_err(|e| format!("Falha ao criar {}: {e}", dst.display()))?;
     let entries = std::fs::read_dir(src).map_err(|e| format!("Falha ao ler {}: {e}", src.display()))?;
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Falha ao ler {}: {e}", src.display()))?;
         let from = entry.path();
         let to = dst.join(entry.file_name());
         if from.is_dir() {
@@ -1478,38 +1494,6 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
             std::fs::copy(&from, &to).map_err(|e| format!("Falha ao copiar {}: {e}", from.display()))?;
         }
     }
-    Ok(())
-}
-
-/// Substitui `dst` pelo conteúdo de `src` SEM deixar arquivos antigos para
-/// trás (como o `rm -rf` + cópia do install.sh): copia para `dst.novo`,
-/// renomeia a árvore antiga para `dst.antigo`, promove a nova e apaga a
-/// antiga. Renames no mesmo filesystem, sem janela com diretório pela metade.
-fn replace_dir_clean(src: &Path, dst: &Path) -> Result<(), String> {
-    let parent = dst.parent().ok_or("static/ sem diretório pai.")?;
-    let novo = parent.join(format!(
-        ".{}.novo",
-        dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-    ));
-    let antigo = parent.join(format!(
-        ".{}.antigo",
-        dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-    ));
-    let _ = std::fs::remove_dir_all(&novo);
-    let _ = std::fs::remove_dir_all(&antigo);
-    copy_dir_recursive(src, &novo)?;
-    if dst.exists() {
-        std::fs::rename(dst, &antigo).map_err(|e| format!("Falha ao mover o static/ antigo: {e}"))?;
-    }
-    if let Err(exc) = std::fs::rename(&novo, dst) {
-        // Restaura o antigo se a promoção falhar.
-        if antigo.exists() {
-            let _ = std::fs::rename(&antigo, dst);
-        }
-        let _ = std::fs::remove_dir_all(&novo);
-        return Err(format!("Falha ao promover o static/ novo: {exc}"));
-    }
-    let _ = std::fs::remove_dir_all(&antigo);
     Ok(())
 }
 
@@ -1871,6 +1855,27 @@ mod tests {
         // O reinício precisa apontar para o binário NOVO, não para o .bak.
         assert_eq!(mgr.restart_exe_path(), Some(exe.clone()));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn falha_ao_preparar_agent_preserva_instalacao_e_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("cobaltdeck");
+        let backup = dir.path().join("cobaltdeck.bak");
+        let new = dir.path().join("novo");
+        let static_dir = dir.path().join("static");
+        std::fs::write(&exe, b"atual").unwrap();
+        std::fs::write(&backup, b"backup anterior").unwrap();
+        std::fs::write(&new, b"novo").unwrap();
+        std::fs::create_dir(&static_dir).unwrap();
+        std::fs::write(static_dir.join("index.html"), b"frontend atual").unwrap();
+        let mgr = UpdateManager::new(dir.path());
+        let result = mgr.swap_at(&exe, &new, Some(&static_dir), Some(&dir.path().join("ausente")));
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"atual");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"backup anterior");
+        assert_eq!(std::fs::read(static_dir.join("index.html")).unwrap(), b"frontend atual");
+        assert_eq!(mgr.restart_exe_path(), None);
     }
 
     #[test]

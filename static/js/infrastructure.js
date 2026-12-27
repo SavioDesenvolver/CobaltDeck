@@ -10,7 +10,8 @@
   const api = (path, options) => CD().api(path, options);
   let activeRoot = null;
   let activeParams = new URLSearchParams();
-  let currentRole = 'admin';
+  let currentRole = 'viewer';
+  let renderVersion = 0;
   let currentNodeId = null;
   let cache = { nodes: [], overview: null };
 
@@ -99,7 +100,7 @@
   }
 
   function tabButton(label, value, active, attr = 'data-main-tab') {
-    return `<button type="button" class="infra-tab${active === value ? ' active' : ''}" ${attr}="${esc(value)}">${esc(label)}</button>`;
+    return `<button type="button" class="infra-tab${active === value ? ' active' : ''}" ${attr}="${esc(value)}"${active === value ? ' aria-current="page"' : ''}>${esc(label)}</button>`;
   }
 
   function hashFor({ node = null, tab = 'nodes', ntab = 'overview' } = {}) {
@@ -157,11 +158,11 @@
     root.innerHTML = `
       <section class="panel">
         <h2>Gerenciamento de servidores está desativado</h2>
-        <p class="muted">O CobaltDeck continua funcionando normalmente como painel deste servidor. Nenhum Agent ou servidor remoto é necessário.</p>
-        <p class="muted">Ao ativar, você pode adicionar outros servidores informando apenas o acesso SSH: o painel instala o Agent e importa os dados de um CobaltDeck que já exista neles. Desativar depois não apaga os cadastros.</p>
-        <div><button type="button" class="btn primary" id="infra-enable">Ativar gerenciamento de servidores</button></div>
+        ${can('admin')
+          ? '<p class="muted">Ative para monitorar outros servidores e instalar o Agent por SSH.</p><div><button type="button" class="btn primary" id="infra-enable">Ativar gerenciamento de servidores</button></div>'
+          : '<p class="muted">Peça a um administrador para ativar este recurso.</p>'}
       </section>`;
-    $('#infra-enable', root).addEventListener('click', async (event) => {
+    $('#infra-enable', root)?.addEventListener('click', async (event) => {
       const button = event.currentTarget;
       button.disabled = true;
       try {
@@ -193,7 +194,7 @@
     const failed = node.provisioning?.last_error
       ? '<span class="infra-cap infra-cap-bad" title="Última tentativa de instalação falhou">falha na instalação</span>'
       : '';
-    const configure = node.kind !== 'master' && !node.agent?.last_seen && can('admin')
+    const configure = node.kind !== 'master' && node.enabled && !node.agent?.last_seen && can('admin')
       ? `<button type="button" class="btn primary infra-mini" data-provision-node="${id}">Configurar</button>`
       : '';
     return `<tr>
@@ -207,17 +208,18 @@
     </tr>`;
   }
 
-  function metricsHtml(node, local) {
+  function metricsHtml(node) {
     const m = node.metrics_summary;
     if (!m) return '';
-    const ramPct = m.ram_total ? CD().nf1.format((m.ram_used / m.ram_total) * 100) : '—';
+    const ramPct = m.ram_total && m.ram_used != null ? `${CD().nf1.format((m.ram_used / m.ram_total) * 100)}%` : '—';
+    const rate = (value) => value == null ? '—' : `${CD().fmtBytes(value)}/s`;
     return `<div>
       <h3>Última coleta</h3>
       <div class="infra-node-metrics">
         <div><span>CPU</span><b>${m.cpu_pct == null ? '—' : `${CD().nf1.format(m.cpu_pct)}%`}</b></div>
-        <div><span>RAM</span><b>${CD().fmtBytes(m.ram_used)} / ${CD().fmtBytes(m.ram_total)}</b><small>${ramPct}%</small></div>
-        <div><span>Storage reportado</span><b>${m.disks ? `${CD().fmtBytes(m.storage_used_bytes)} / ${CD().fmtBytes(m.storage_total_bytes)}` : '—'}</b><small>${Number(m.disks || 0)} filesystems</small></div>
-        <div><span>Rede</span><b>↑ ${CD().fmtBytes(m.net_up_bps)}/s</b><small>↓ ${CD().fmtBytes(m.net_down_bps)}/s</small></div>
+        <div><span>RAM</span><b>${CD().fmtBytes(m.ram_used)} / ${CD().fmtBytes(m.ram_total)}</b><small>${ramPct}</small></div>
+        <div><span>Armazenamento</span><b>${m.disks ? `${CD().fmtBytes(m.storage_used_bytes)} / ${CD().fmtBytes(m.storage_total_bytes)}` : '—'}</b><small>${m.disks == null ? 'Sem dados' : `${Number(m.disks)} sistemas de arquivos`}</small></div>
+        <div><span>Rede</span><b>↑ ${rate(m.net_up_bps)}</b><small>↓ ${rate(m.net_down_bps)}</small></div>
       </div>
       <p class="muted">Coletado em ${esc(fmtDate(m.received_at))}${node.status === 'online' ? '' : ' · dados antigos, não representam o estado atual'}.</p>
     </div>`;
@@ -242,14 +244,14 @@
       <div id="infra-node-tab" class="infra-node-tab"><div class="skeleton"></div></div>`;
   }
 
-  function overviewTab(node, local) {
+  function overviewTab(node) {
     const isLocal = node.kind === 'master';
     const p = node.provisioning || {};
     const agentText = isLocal
       ? 'As métricas deste servidor são coletadas pelo próprio Master. Nenhum Agent é necessário.'
       : node.agent?.last_seen
         ? `Agent ${esc(node.agent.version || 'versão não informada')}; último contato em ${esc(fmtDate(node.agent.last_seen))}.`
-        : 'Este servidor ainda não tem Agent. Clique em “Configurar servidor”, informe um usuário com sudo e a senha: o CobaltDeck conecta por SSH e faz toda a configuração automaticamente. O Agent faz push HTTPS ao Master, sem abrir porta de entrada no servidor.';
+        : 'O Master ainda não recebeu uma coleta do Agent neste servidor.';
     const provisioningInfo = !isLocal && node.provisioning ? `
       <div class="infra-provision-box">
         <h3>Instalação e dados importados</h3>
@@ -268,17 +270,17 @@
         <div><dt>Cadastrado em</dt><dd>${esc(fmtDate(node.created_at))}</dd></div>
         <div><dt>Atualizado em</dt><dd>${esc(fmtDate(node.updated_at))}</dd></div>
       </dl>
-      ${metricsHtml(node, local)}
+      ${metricsHtml(node)}
       ${provisioningInfo}
       <div><h3>Capacidades</h3><div class="infra-caps">${capabilities(node)}</div></div>
       <p class="note">${agentText}</p>
       <p class="note">Cargas, energia e consoles aparecem somente quando o conector correspondente estiver habilitado e respondendo neste servidor.</p>
       <div class="infra-actions">
-        ${can('admin') ? `<button type="button" class="btn ghost" data-edit-node="${esc(node.id)}">Editar cadastro</button>
+        ${can('admin') ? `${isLocal ? '' : `<button type="button" class="btn ghost" data-edit-node="${esc(node.id)}">Editar cadastro</button>`}
         ${isLocal ? '' : `<button type="button" class="btn ghost" data-toggle-node="${esc(node.id)}">${node.enabled ? 'Desabilitar' : 'Habilitar'}</button>
         <button type="button" class="btn infra-danger" data-delete-node="${esc(node.id)}">Remover servidor</button>`}` : ''}
         ${can('admin') ? `<button type="button" class="btn ghost" data-test-node="${esc(node.id)}">Verificar contato</button>` : ''}
-        ${!isLocal && can('admin') ? `<button type="button" class="btn primary" data-provision-node="${esc(node.id)}">${node.agent?.last_seen ? 'Reconfigurar Agent' : 'Configurar servidor'}</button>` : ''}
+        ${!isLocal && node.enabled && can('admin') ? `<button type="button" class="btn primary" data-provision-node="${esc(node.id)}">${node.agent?.last_seen ? 'Reconfigurar Agent' : 'Configurar servidor'}</button>` : ''}
         ${isLocal && can('admin') ? `<button type="button" class="btn primary" data-edit-connections="${esc(node.id)}">Configurar conexões</button>` : ''}
       </div>`;
   }
@@ -453,7 +455,7 @@
     if (!container || !document.contains(container)) return;
     try {
       if (ntab === 'overview') {
-        container.innerHTML = overviewTab(node, node.kind === 'master');
+        container.innerHTML = overviewTab(node);
         return;
       }
       if (ntab === 'connections') {
@@ -793,6 +795,8 @@
 
   function openProvisionForm(node) {
     const editing = Boolean(node);
+    let nodeId = node?.id;
+    const origin = activeRoot;
     const body = CD().openModal({
       title: editing ? `Configurar ${node.name}` : 'Adicionar servidor',
       subtitle: 'O CobaltDeck conecta por SSH, instala o Agent e configura o servidor automaticamente. A senha é usada apenas nesta operação e não é salva.',
@@ -800,14 +804,14 @@
       html: `<form id="infra-provision-form" class="infra-form">
         <label class="field">IP ou hostname do servidor<input type="text" name="address" maxlength="255" required value="${esc(node?.address || '')}" placeholder="192.168.1.50 ou servidor.local" spellcheck="false" autocomplete="off"></label>
         <div class="infra-form-grid">
-          <label class="field">Usuário com sudo<input type="text" name="ssh_user" maxlength="32" required value="" placeholder="root ou usuário com sudo" spellcheck="false" autocomplete="username"></label>
-          <label class="field" data-auth-password>Senha<input type="password" name="password" autocomplete="current-password"></label>
+          <label class="field">Usuário com sudo<input type="text" name="ssh_user" maxlength="32" required value="${esc(node?.provisioning?.ssh_user || '')}" placeholder="root ou usuário com sudo" spellcheck="false" autocomplete="off"></label>
+          <label class="field" data-auth-password>Senha SSH<input type="password" name="password" autocomplete="off"></label>
         </div>
         <details class="infra-advanced"><summary>Opções avançadas</summary>
           <div class="infra-advanced-body">
             <div class="infra-form-grid">
               <label class="field">Nome amigável (opcional)<input type="text" name="name" maxlength="64" value="${esc(node?.name || '')}" placeholder="Servidor do rack 02"></label>
-              <label class="field">Porta SSH<input type="number" name="ssh_port" min="1" max="65535" value="22" required></label>
+              <label class="field">Porta SSH<input type="number" name="ssh_port" min="1" max="65535" value="${esc(node?.provisioning?.ssh_port || 22)}" required></label>
             </div>
             <label class="field">Autenticação<select name="auth_mode">
               <option value="password">Senha SSH</option>
@@ -821,9 +825,8 @@
             <label class="field">Plataforma<input type="text" name="platform" maxlength="32" value="${esc(node?.platform || 'linux')}" placeholder="linux" spellcheck="false"></label>
           </div>
         </details>
-        <p class="note">O painel usa OpenSSH para instalar o Agent, conectar o servidor ao Master e importar dados de um CobaltDeck que já exista nele. Nenhuma senha é salva.</p>
         <p class="form-error" id="infra-provision-error" role="alert"></p>
-        <p class="note infra-provision-progress" id="infra-provision-progress" hidden>Conectando por SSH e configurando o servidor… isso pode levar alguns minutos.</p>
+        <p class="note infra-provision-progress" id="infra-provision-progress" role="status" hidden>Configurando o servidor por SSH. A operação pode levar alguns minutos e continua mesmo se você fechar esta janela.</p>
         <div class="infra-modal-actions">
           <button type="button" class="btn ghost" id="infra-provision-cancel">Cancelar</button>
           <button type="submit" class="btn primary">${editing ? 'Configurar servidor' : 'Adicionar servidor'}</button>
@@ -842,13 +845,15 @@
     };
     auth.addEventListener('change', syncAuth);
     syncAuth();
-    $('#infra-provision-cancel', body).addEventListener('click', () => CD().closeModal());
+    const close = $('#infra-provision-cancel', body);
+    close.addEventListener('click', () => CD().closeModal());
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
       const submit = $('button[type=submit]', form);
       const error = $('#infra-provision-error', form);
       const progress = $('#infra-provision-progress', form);
       submit.disabled = true;
+      close.textContent = 'Fechar';
       error.textContent = '';
       progress.hidden = false;
       const value = (name) => (form.elements[name]?.value || '').trim();
@@ -860,25 +865,44 @@
         name: value('name'),
         platform: value('platform'),
       };
-      if (editing) payload.node_id = node.id;
+      if (nodeId) payload.node_id = nodeId;
       if (auth.value === 'key') {
         payload.private_key = form.elements.private_key?.value || '';
         payload.key_passphrase = form.elements.key_passphrase?.value || '';
       } else {
         payload.password = form.elements.password?.value || '';
       }
+      for (const name of ['password', 'sudo_password', 'private_key', 'key_passphrase']) {
+        form.elements[name].value = '';
+      }
       try {
         const result = await api('/api/v1/infrastructure/nodes/provision', {
           method: 'POST',
           body: JSON.stringify(payload),
         });
-        CD().closeModal();
-        await reload();
-        openProvisionResult(result, editing);
+        const showResult = body.isConnected;
+        if (showResult) CD().closeModal();
+        if (origin.isConnected) await reload();
+        if (showResult && origin.isConnected && $('#modal').hidden) openProvisionResult(result, editing);
+        else CD().toast('Agent instalado e conectado ao Master.');
       } catch (exception) {
+        if (exception.body?.node_id) {
+          nodeId = exception.body.node_id;
+          form.elements.address.readOnly = true;
+          submit.textContent = 'Tentar instalação novamente';
+          if (origin.isConnected) reload();
+        }
+        if (!body.isConnected) {
+          CD().toast(exception.message, true);
+          return;
+        }
         error.textContent = exception.message;
+        if (exception.body?.node_id) {
+          error.textContent += ' O cadastro foi salvo. Informe as credenciais para tentar novamente.';
+        }
         progress.hidden = true;
         submit.disabled = false;
+        close.textContent = 'Cancelar';
       }
     });
   }
@@ -1179,9 +1203,7 @@
         <div class="infra-stat"><span>CPU deste servidor</span><b>${cpu}</b><small>Valor do Master, não uma soma entre servidores</small></div>
         <div class="infra-stat"><span>RAM deste servidor</span><b class="infra-stat-small">${ram}</b><small>${local.ram_pct == null ? 'Sem amostra' : `${CD().nf1.format(local.ram_pct)}% utilizada`}</small></div>
       </section>
-      <p class="note infra-aggregation">${esc(overview.aggregate?.method || 'Percentuais não são somados entre hosts.')}</p>
       <section class="panel infra-panel">
-        <div class="panel-head-row"><h2>Servidores</h2><span class="muted">${nodes.length} no total</span></div>
         <div class="infra-table-wrap"><table class="infra-table"><thead><tr><th>Servidor / ID</th><th>Endereço</th><th>Plataforma</th><th>Estado</th><th>Recursos</th><th>Último contato</th><th></th></tr></thead><tbody>${nodes.map(nodeRow).join('')}</tbody></table></div>
       </section>
       <section class="panel infra-panel" id="infra-detail" hidden></section>`;
@@ -1308,7 +1330,6 @@
             metrics_summary: {
               received_at: local.updated_at, cpu_pct: local.cpu_pct,
               ram_used: local.ram_used, ram_total: local.ram_total,
-              net_up_bps: null, net_down_bps: null, disks: 0,
             },
           }
         : selected;
@@ -1325,6 +1346,8 @@
   }
 
   async function render(root, params = new URLSearchParams()) {
+    const version = ++renderVersion;
+    const isCurrent = () => root.isConnected && version === renderVersion;
     activeRoot = root;
     activeParams = new URLSearchParams(params);
     root.innerHTML = '<div class="skeleton"></div>';
@@ -1332,13 +1355,13 @@
     try {
       config = await api('/api/v1/infrastructure/config');
     } catch (error) {
-      if (!document.contains(root)) return;
-      root.innerHTML = `<section class="panel"><h2>Servidores indisponível</h2><p class="note warn">${esc(error.message)}</p><p class="muted">Esta seção requer o backend Rust com o gerenciamento de servidores. O modo single-server não foi alterado.</p></section>`;
+      if (!isCurrent()) return;
+      root.innerHTML = `<section class="panel"><h2>Servidores indisponíveis</h2><p class="note warn">${error.status === 404 ? 'Esta seção requer o backend Rust com gerenciamento de servidores.' : esc(error.message)}</p></section>`;
       return;
     }
-    if (!document.contains(root)) return;
+    if (!isCurrent()) return;
     const enabled = Boolean(config.config?.enabled);
-    currentRole = config.access?.role || 'admin';
+    currentRole = config.access?.role || 'viewer';
     CD().setInfrastructure(enabled);
     if (!enabled) {
       renderDisabled(root);
@@ -1353,19 +1376,18 @@
         api('/api/v1/infrastructure/nodes'),
       ]);
     } catch (error) {
-      if (!document.contains(root)) return;
+      if (!isCurrent()) return;
       root.innerHTML = `<div class="note warn">${esc(error.message)}</div>`;
       return;
     }
-    if (!document.contains(root)) return;
+    if (!isCurrent()) return;
     cache = { nodes: nodesData.nodes || [], overview };
     const tab = activeParams.get('tab') || 'nodes';
     root.innerHTML = `
       <div class="infra-page">
         <div class="infra-toolbar">
           <div>
-            <h2 class="infra-title">Servidores</h2>
-            <p class="muted">Visão centralizada dos servidores. O servidor local (Master) é monitorado sem Agent.</p>
+            <p class="muted">O Master é o servidor que hospeda este painel.</p>
           </div>
           <div class="infra-actions">
             <span class="infra-cap" title="Papel efetivo do usuário">${esc(config.access?.user || '')} · ${esc(currentRole)}</span>

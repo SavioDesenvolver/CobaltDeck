@@ -2,7 +2,7 @@
 //!
 //! O Master usa o OpenSSH do sistema (`ssh`) com argumentos fixos e validação
 //! estrita de host/usuário/porta. Senhas e chaves são usadas apenas em
-//! arquivos temporários 0600 (removidos ao final) e nunca são persistidas nem
+//! arquivos temporários 0600 em tmpfs (removidos ao final) e nunca são persistidas nem
 //! colocadas em `argv`. O token de enrollment vai pelo `stdin` do SSH, nunca
 //! pela linha de comando.
 //!
@@ -21,7 +21,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use rand::RngCore;
 use serde_json::{Map, Value};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use super::model::{
@@ -629,14 +629,14 @@ fn sanitize_line(value: &str, max: usize) -> String {
         .collect()
 }
 
-/// Sessão SSH de uma operação de provisionamento. Os arquivos temporários
-/// (chave, senha do askpass, diretório) são removidos no `Drop`.
+/// Sessão SSH de uma operação de provisionamento.
 pub struct SshProvisioner {
     ctx: ProvisionContext,
     request: ProvisionRequest,
-    work_dir: PathBuf,
+    _work_dir: tempfile::TempDir,
+    askpass_dir: Option<tempfile::TempDir>,
     key_path: Option<PathBuf>,
-    askpass_path: Option<PathBuf>,
+    secret_path: Option<PathBuf>,
 }
 
 impl SshProvisioner {
@@ -647,12 +647,16 @@ impl SshProvisioner {
                 ctx.data_dir.display()
             )
         })?;
-        let work_dir = ctx
-            .data_dir
-            .join(format!(".provision-{}", random_hex(8)));
-        fs::create_dir_all(&work_dir)
-            .map_err(|exc| format!("Não foi possível criar o diretório temporário: {exc}"))?;
-        set_mode(&work_dir, 0o700)?;
+        let runtime = Path::new("/dev/shm");
+        let mut fs_info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        if unsafe { libc::statfs(c"/dev/shm".as_ptr(), fs_info.as_mut_ptr()) } != 0
+            || unsafe { fs_info.assume_init() }.f_type != libc::TMPFS_MAGIC
+        {
+            return Err("O provisionamento SSH requer /dev/shm em tmpfs para as credenciais temporárias.".into());
+        }
+        let work_dir = tempfile::Builder::new().prefix("cobaltdeck-ssh-").tempdir_in(runtime)
+            .map_err(|exc| format!("Não foi possível preparar as credenciais temporárias: {exc}"))?;
+        set_mode(work_dir.path(), 0o700)?;
 
         let known_hosts = ctx.data_dir.join("infrastructure_known_hosts");
         let mut options = OpenOptions::new();
@@ -665,10 +669,9 @@ impl SshProvisioner {
         let _ = set_mode(&known_hosts, 0o600);
 
         let mut key_path = None;
-        let mut askpass_path = None;
         let mut secret_value: Option<String> = None;
-        if !request.private_key.trim().is_empty() {
-            let path = work_dir.join("id_key");
+        if request.uses_key() {
+            let path = work_dir.path().join("id_key");
             let mut content = request.private_key.clone();
             if !content.ends_with('\n') {
                 content.push('\n');
@@ -681,31 +684,38 @@ impl SshProvisioner {
         } else {
             secret_value = Some(request.password.clone());
         }
-        if let Some(secret) = secret_value {
-            let secret_path = work_dir.join("secret");
+        let (askpass_dir, secret_path) = if let Some(secret) = secret_value {
+            let secret_path = work_dir.path().join("secret");
             let mut content = secret;
             if !content.ends_with('\n') {
                 content.push('\n');
             }
             write_private_file(&secret_path, content.as_bytes())?;
-            let askpass = work_dir.join("askpass.sh");
-            let script = format!("#!/bin/sh\ncat {}\n", shell_quote(&secret_path.to_string_lossy()));
-            write_private_file(&askpass, script.as_bytes())?;
+            // /dev/shm pode estar com noexec. O helper em disco só contém código.
+            let helper = tempfile::Builder::new().prefix(".provision-helper-").tempdir_in(&ctx.data_dir)
+                .map_err(|exc| format!("Não foi possível preparar o helper SSH: {exc}"))?;
+            set_mode(helper.path(), 0o700)?;
+            let askpass = helper.path().join("askpass.sh");
+            write_private_file(&askpass, b"#!/bin/sh\nexec cat -- \"$CD_SSH_SECRET_FILE\"\n")?;
             set_mode(&askpass, 0o700)?;
-            askpass_path = Some(askpass);
-        }
+            (Some(helper), Some(secret_path))
+        } else {
+            (None, None)
+        };
 
         Ok(Self {
             ctx,
             request,
-            work_dir,
+            _work_dir: work_dir,
             key_path,
-            askpass_path,
+            askpass_dir,
+            secret_path,
         })
     }
 
+    #[cfg(test)]
     pub fn work_dir(&self) -> &Path {
-        &self.work_dir
+        self._work_dir.path()
     }
 
     pub fn request(&self) -> &ProvisionRequest {
@@ -787,8 +797,9 @@ impl SshProvisioner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if let Some(askpass) = &self.askpass_path {
-            cmd.env("SSH_ASKPASS", askpass)
+        if let (Some(helper), Some(secret_path)) = (&self.askpass_dir, &self.secret_path) {
+            cmd.env("SSH_ASKPASS", helper.path().join("askpass.sh"))
+                .env("CD_SSH_SECRET_FILE", secret_path)
                 .env("SSH_ASKPASS_REQUIRE", "force")
                 .env("DISPLAY", ":0");
         }
@@ -805,29 +816,28 @@ impl SshProvisioner {
         let mut child = cmd.spawn().map_err(|exc| {
             format!("Não foi possível executar o OpenSSH (ssh): {exc}")
         })?;
+        let mut stdin = child.stdin.take().expect("stdin do SSH redirecionado");
+        let stdout = child.stdout.take().expect("stdout do SSH redirecionado");
+        let stderr = child.stderr.take().expect("stderr do SSH redirecionado");
         let future = async {
-            if let Some(mut stdin) = child.stdin.take() {
-                if !input.is_empty() {
-                    stdin
-                        .write_all(input)
-                        .await
-                        .map_err(|exc| format!("Falha ao enviar dados por SSH: {exc}"))?;
+            let write = async {
+                let result = stdin.write_all(input).await;
+                drop(stdin);
+                // O SSH pode recusar a conexão antes de consumir o script.
+                // Nesse caso, use o status e o diagnóstico do processo.
+                match result {
+                    Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => Err(error),
+                    _ => Ok(()),
                 }
-                let _ = stdin.shutdown().await;
-            }
-            child
-                .wait_with_output()
-                .await
-                .map_err(|exc| format!("Falha ao aguardar o SSH: {exc}"))
+            };
+            let (status, _, stdout, stderr) = tokio::try_join!(
+                child.wait(), write, read_ssh_output(stdout, 3 * 1024 * 1024),
+                read_ssh_output(stderr, 64 * 1024),
+            ).map_err(|exc| format!("Falha na comunicação por SSH: {exc}"))?;
+            Ok(SshOutput { code: status.code(), ok: status.success(), stdout, stderr })
         };
         match tokio::time::timeout(timeout, future).await {
-            Ok(Ok(output)) => Ok(SshOutput {
-                code: output.status.code(),
-                ok: output.status.success(),
-                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            }),
-            Ok(Err(error)) => Err(error),
+            Ok(result) => result,
             Err(_) => Err("Tempo limite excedido na operação SSH.".into()),
         }
     }
@@ -863,14 +873,18 @@ impl SshProvisioner {
             return Err("Binário do Agent inválido ou muito grande.".into());
         }
         let remote_path = format!("{}{}", AGENT_UPLOAD_PREFIX, random_hex(12));
-        let command = format!("umask 077; cat > {}", shell_quote(&remote_path));
-        let output = self
-            .run_ssh(&command, &bytes, UPLOAD_TIMEOUT)
-            .await?;
-        if !output.ok {
-            return Err(friendly_ssh_error(&output.stderr, output.code));
+        let path = shell_quote(&remote_path);
+        let command = format!("umask 077; set -C; cat > {path}");
+        match self.run_ssh(&command, &bytes, UPLOAD_TIMEOUT).await {
+            Ok(output) if output.ok => Ok(remote_path),
+            result => {
+                self.cleanup_upload(&remote_path).await;
+                Err(match result {
+                    Ok(output) => friendly_ssh_error(&output.stderr, output.code),
+                    Err(error) => error,
+                })
+            }
         }
-        Ok(remote_path)
     }
 
     async fn cleanup_upload(&self, remote_path: &str) {
@@ -885,7 +899,8 @@ impl SshProvisioner {
         let script = build_install_script(&self.ctx, node_id, token, &remote_path);
         let result = self.run_root_script(&script, INSTALL_TIMEOUT).await;
         let error = match result {
-            Ok(output) if output.ok => return Ok(()),
+            Ok(output) if output.ok && output.stdout.lines().any(|line| line == "__CD_INSTALL_OK=1") => return Ok(()),
+            Ok(output) if output.ok => Some("O servidor remoto não confirmou a instalação do Agent.".into()),
             Ok(output) => Some(friendly_ssh_error(&output.stderr, output.code)),
             Err(error) => Some(error),
         };
@@ -894,10 +909,13 @@ impl SshProvisioner {
     }
 }
 
-impl Drop for SshProvisioner {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.work_dir);
+async fn read_ssh_output(stream: impl AsyncRead + Unpin, limit: u64) -> std::io::Result<String> {
+    let mut bytes = Vec::new();
+    stream.take(limit + 1).read_to_end(&mut bytes).await?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::other("saída do servidor remoto excedeu o limite"));
     }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 struct SshOutput {
@@ -950,7 +968,10 @@ fn wrap_root_script(script: &str, sudo_password: &str) -> String {
         "#!/bin/bash\n\
          set -euo pipefail\n\
          umask 077\n\
-         TMP=\"$(mktemp /tmp/.cobaltdeck-XXXXXX)\"\n\
+         if [ \"$(stat -f -c %T /dev/shm)\" != tmpfs ]; then\n\
+           echo 'CobaltDeck requer /dev/shm em tmpfs' >&2; exit 1\n\
+         fi\n\
+         TMP=\"$(mktemp /dev/shm/.cobaltdeck-XXXXXX)\"\n\
          cleanup() { rm -f \"$TMP\"; }\n\
          trap cleanup EXIT\n\
          cat > \"$TMP\" <<'CD_ROOT_SCRIPT_EOF'\n",
@@ -1125,7 +1146,7 @@ if ! id "$AGENT_USER" >/dev/null 2>&1; then
   useradd --system --gid "$AGENT_USER" --home-dir "$DATA" --shell /usr/sbin/nologin "$AGENT_USER"
 fi
 ARGS=(--master "$MASTER" --node-id "$NODE_ID" --data-dir "$DATA" --key-file "$ETC/agent.key" --once --reenroll --ca-cert "$MASTER_CERT" --fingerprint "$FINGERPRINT")
-PANEL_AGENT_ENROLL_TOKEN="$ENROLL_TOKEN" "$DEST/cobaltdeck-agent" "${ARGS[@]}"
+printf '%s\n' "$ENROLL_TOKEN" | "$DEST/cobaltdeck-agent" "${ARGS[@]}" --enroll-stdin
 unset ENROLL_TOKEN
 chown -R "$AGENT_USER:$AGENT_USER" "$DATA" "$ETC"
 chmod 700 "$DATA" "$ETC"
@@ -1153,24 +1174,8 @@ printf '__CD_INSTALL_OK=1\n'
         .replace("@@UNIT@@", AGENT_UNIT)
 }
 
-fn clean_tail(text: &str, max: usize) -> String {
-    let mut out: String = text
-        .chars()
-        .map(|c| if c.is_control() && !matches!(c, '\n' | '\t') { ' ' } else { c })
-        .collect();
-    out = out.trim().to_string();
-    if out.chars().count() > max {
-        let mut short: String = out.chars().take(max).collect();
-        short.push('…');
-        short
-    } else {
-        out
-    }
-}
-
 fn friendly_ssh_error(stderr: &str, code: Option<i32>) -> String {
     let lower = stderr.to_ascii_lowercase();
-    let tail = clean_tail(stderr, 500);
     if lower.contains("host key verification failed")
         || lower.contains("remote host identification has changed")
     {
@@ -1206,10 +1211,18 @@ fn friendly_ssh_error(stderr: &str, code: Option<i32>) -> String {
         return "O usuário SSH precisa de senha sudo (ou use root / configure sudo sem senha).".into();
     }
     if lower.contains("sudo:") {
-        return format!("Falha ao usar sudo no servidor remoto: {tail}");
+        return "Falha ao usar sudo no servidor remoto. Confira a senha e as permissões do usuário.".into();
     }
-    if !tail.is_empty() {
-        return format!("Falha no servidor remoto: {tail}");
+    for (marker, message) in [
+        ("fingerprint do master não confere", "Fingerprint do Master não confere. Confira o endereço e o certificado TLS."),
+        ("não foi possível obter o certificado tls", "O servidor remoto não conseguiu obter o certificado TLS do Master."),
+        ("cobaltdeck requer /dev/shm em tmpfs", "O servidor remoto precisa de /dev/shm em tmpfs para executar o provisionamento."),
+        ("o serviço do agent não ficou ativo", "O serviço do Agent não ficou ativo. Consulte o status do serviço no servidor remoto."),
+        ("o binário do agent não executou", "O executável do Agent é incompatível com o servidor remoto."),
+    ] {
+        if lower.contains(marker) {
+            return message.into();
+        }
     }
     match code {
         Some(255) => "Não foi possível conectar por SSH ao servidor remoto.".into(),
@@ -1357,6 +1370,8 @@ mod tests {
         assert!(friendly_ssh_error("Host key verification failed.", Some(255)).contains("chave SSH do servidor mudou"));
         assert!(friendly_ssh_error("sudo: a password is required", Some(1)).contains("senha sudo"));
         assert!(friendly_ssh_error("Fingerprint do Master não confere.", Some(1)).contains("Fingerprint do Master não confere"));
+        assert!(!friendly_ssh_error("erro sudo: segredo de teste", Some(1)).contains("segredo"));
+        assert!(!friendly_ssh_error("erro remoto: cde_segredo", Some(1)).contains("segredo"));
     }
 
     fn fake_ssh(dir: &Path, body: &str) -> PathBuf {
@@ -1424,7 +1439,7 @@ mod tests {
         let ssh = fake_ssh(
             &dir,
             &format!(
-                "for a in \"$@\"; do printf '%s\\n' \"$a\"; done >> {}\nprintf '\\n---CALL---\\n' >> {}\ncat >> {}\nexit 0\n",
+                "for a in \"$@\"; do printf '%s\\n' \"$a\"; done >> {}\nprintf '\\n---CALL---\\n' >> {}\ncat >> {}\nprintf '__CD_INSTALL_OK=1\\n'\n",
                 shell_quote(&args_log.to_string_lossy()),
                 shell_quote(&stdin_log.to_string_lossy()),
                 shell_quote(&stdin_log.to_string_lossy()),
@@ -1444,6 +1459,7 @@ mod tests {
         assert!(!args.contains("segredo-forte"), "senha nunca vai em argv");
         assert!(stdin.contains("agent-binario"), "upload envia o binário pelo stdin");
         assert!(stdin.contains("cde_token_super_secreto"), "instalação envia o token pelo stdin");
+        assert!(stdin.contains("--enroll-stdin"));
         assert!(stdin.contains("sudo -S -p '' bash"));
         assert!(
             stdin.contains("printf '%s\\n' 'segredo-forte' | sudo -S -p '' bash"),

@@ -53,6 +53,7 @@ jobs:
           cp -r static "dist/${name}/static"
           mkdir -p "dist/${name}/deploy"
           cp deploy/install-agent.sh deploy/cobaltdeck-agent.service "dist/${name}/deploy/"
+          cp deploy/install-rust.sh deploy/painel-rust.service "dist/${name}/deploy/"
           cp README.md "dist/${name}/README.md"
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           ( cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256" )

@@ -870,9 +870,11 @@ async fn files_copy(State(state): State<SharedState>, headers: HeaderMap, body: 
 }
 
 /// Sobe o campo `file` do multipart para `dest` (chunks de 1 MiB, como o Python).
-async fn stream_upload_to_file(field: &mut axum::extract::multipart::Field<'_>, dest: &Path) -> Result<u64, String> {
+async fn stream_upload_to_file(
+    field: &mut axum::extract::multipart::Field<'_>,
+    file: &mut tokio::fs::File,
+) -> Result<u64, String> {
     use tokio::io::AsyncWriteExt;
-    let mut file = tokio::fs::File::create(dest).await.map_err(|e| e.to_string())?;
     let mut size: u64 = 0;
     loop {
         match field.chunk().await {
@@ -916,7 +918,7 @@ async fn files_upload(
     };
     loop {
         match multipart.next_field().await {
-            Ok(Some(field)) => {
+            Ok(Some(mut field)) => {
                 if field.name() == Some("file") {
                     // O corpo precisa ser lido dentro deste loop (streaming).
                     let safe = field
@@ -932,35 +934,39 @@ async fn files_upload(
                         None => return pyd::erro_422(erros),
                     };
                     if path.starts_with("ftp://") {
-                        let tmp = std::env::temp_dir().join(format!(
-                            "painel-up-{}-{}",
-                            std::process::id(),
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.subsec_nanos())
-                                .unwrap_or(0)
-                        ));
-                        let size = match stream_upload_to_file(&mut { field }, &tmp).await {
-                            Ok(s) => s,
-                            Err(msg) => {
-                                let _ = std::fs::remove_file(&tmp);
-                                return api_error(StatusCode::BAD_REQUEST, &msg);
-                            }
+                        use tokio::io::AsyncSeekExt;
+                        let mut tmp = match tempfile::tempfile() {
+                            Ok(file) => tokio::fs::File::from_std(file),
+                            Err(error) => return api_error(StatusCode::BAD_REQUEST, &error.to_string()),
                         };
+                        let size = match stream_upload_to_file(&mut field, &mut tmp).await {
+                            Ok(s) => s,
+                            Err(msg) => return api_error(StatusCode::BAD_REQUEST, &msg),
+                        };
+                        if let Err(error) = tmp.rewind().await {
+                            return api_error(StatusCode::BAD_REQUEST, &error.to_string());
+                        }
+                        let mut tmp = tmp.into_std().await;
                         let mounts = state.mounts.clone();
-                        let tmp2 = tmp.clone();
                         let resultado =
-                            tokio::task::spawn_blocking(move || files::ftp_upload_file(&path, &safe, &tmp2, &mounts))
+                            tokio::task::spawn_blocking(move || files::ftp_upload_file(&path, &safe, &mut tmp, &mounts))
                                 .await
                                 .unwrap_or_else(|_| Err("falha interna".into()));
-                        let _ = std::fs::remove_file(&tmp);
                         return match resultado {
                             Ok(dest_uri) => ok_json(json!({ "ok": true, "path": dest_uri, "size": size })),
                             Err(msg) => api_error(StatusCode::BAD_REQUEST, &msg),
                         };
                     }
-                    let dest = std::path::Path::new(&path).join(&safe);
-                    match stream_upload_to_file(&mut { field }, &dest).await {
+                    let dir = match tokio::fs::canonicalize(&path).await {
+                        Ok(dir) if dir.is_dir() => dir,
+                        _ => return api_error(StatusCode::NOT_FOUND, "Pasta de destino não encontrada."),
+                    };
+                    let dest = dir.join(&safe);
+                    let mut file = match tokio::fs::File::create(&dest).await {
+                        Ok(file) => file,
+                        Err(error) => return api_error(StatusCode::FORBIDDEN, &error.to_string()),
+                    };
+                    match stream_upload_to_file(&mut field, &mut file).await {
                         Ok(size) => {
                             files::chown_to_user(&dest, &user);
                             return ok_json(json!({
@@ -997,18 +1003,7 @@ async fn servir_arquivo(state: &SharedState, path: &str, anexo: bool) -> Respons
             Ok(v) => v,
             Err(msg) => return api_error(StatusCode::NOT_FOUND, &msg),
         };
-        match tokio::fs::File::open(&tmp).await {
-            Ok(file) => {
-                let stream = tokio_util::io::ReaderStream::new(file);
-                let mut resp = Response::new(axum::body::Body::from_stream(stream));
-                resp.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_str(&mime).unwrap_or(header::HeaderValue::from_static("application/octet-stream")));
-                if let Ok(v) = header::HeaderValue::from_str(&format!("{}; filename=\"{}\"", disposicao, name.replace('"', ""))) {
-                    resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
-                }
-                resp
-            }
-            Err(e) => api_error(StatusCode::FORBIDDEN, &e.to_string()),
-        }
+        file_response(tokio::fs::File::from_std(tmp), disposicao, &name, &mime)
     } else {
         let p = std::path::PathBuf::from(path);
         let Ok(meta) = tokio::fs::metadata(&p).await else {
@@ -1021,17 +1016,39 @@ async fn servir_arquivo(state: &SharedState, path: &str, anexo: bool) -> Respons
         let mime = files::get_mime(path, true);
         match tokio::fs::File::open(&p).await {
             Ok(file) => {
-                let stream = tokio_util::io::ReaderStream::new(file);
-                let mut resp = Response::new(axum::body::Body::from_stream(stream));
-                resp.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_str(&mime).unwrap_or(header::HeaderValue::from_static("application/octet-stream")));
-                if let Ok(v) = header::HeaderValue::from_str(&format!("{}; filename=\"{}\"", disposicao, name.replace('"', ""))) {
-                    resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
-                }
-                resp
+                file_response(file, disposicao, &name, &mime)
             }
             Err(e) => api_error(StatusCode::FORBIDDEN, &e.to_string()),
         }
     }
+}
+
+fn file_response(file: tokio::fs::File, disposition: &str, name: &str, mime: &str) -> Response {
+    use std::fmt::Write;
+    let stream = tokio_util::io::ReaderStream::new(file);
+    let mut response = Response::new(axum::body::Body::from_stream(stream));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(mime).unwrap_or(HeaderValue::from_static("application/octet-stream")),
+    );
+    // Mesmo nome codificado pelo FileResponse do Python.
+    let mut encoded = String::new();
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    let content_disposition = if encoded == name {
+        format!("{disposition}; filename=\"{name}\"")
+    } else {
+        format!("{disposition}; filename*=utf-8''{encoded}")
+    };
+    if let Ok(value) = HeaderValue::from_str(&content_disposition) {
+        response.headers_mut().insert(header::CONTENT_DISPOSITION, value);
+    }
+    response
 }
 
 async fn files_download(State(state): State<SharedState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
